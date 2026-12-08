@@ -6,3 +6,4 @@ pub mod tci;
 pub mod capture;
 pub mod tx;
 pub mod sim;
+pub mod spectrum;
