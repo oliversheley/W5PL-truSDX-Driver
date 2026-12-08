@@ -575,6 +575,28 @@ class TxWatchdog(unittest.TestCase):
         self.assertTrue(self.m.tx_lockout[0])
 
 
+class HeadlessAudio(unittest.TestCase):
+    def test_pcm_sink_emits_local_bytes(self):
+        import socket
+        m = load_driver()
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+            sock.bind(("127.0.0.1",0))
+            sock.settimeout(1)
+            sink=m.LocalPCMSink(sock.getsockname()[1])
+            try:
+                sink.write(b"\x80\x00\x7f")
+                self.assertEqual(sock.recv(64),b"\x80\x00\x7f")
+            finally: sink.close()
+
+    def test_headless_blocks_ptt_even_if_misconfigured(self):
+        m=load_driver(rx_pcm_port=50002)
+        radio=FakeRadio(streaming=True)
+        self.addCleanup(radio.close)
+        m.rx_seen_ts[0]=time.monotonic()
+        m.start_tx(radio,None,"test")
+        self.assertFalse(radio.tx)
+        self.assertNotIn(b"TX0;",radio.written())
+
 class StationProtection(unittest.TestCase):
     def setUp(self):
         self.m = load_driver(max_duty_percent=20.0, duty_window=600.0)

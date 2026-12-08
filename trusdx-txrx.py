@@ -36,7 +36,10 @@
 # socat -d -d pty,link=/tmp/ttyS0,echo=0,ignoreeof,b115200,raw,perm=0777 pty,link=/tmp/ttyS1,echo=0,ignoreeof,b115200,raw,perm=0777 &
 # sudo modprobe snd-aloop
 
-import pyaudio
+try:
+    import pyaudio
+except ImportError:
+    pyaudio = None  # only headless receive mode can run without PortAudio
 import serial
 import serial.tools.list_ports
 # fix: pyserial loads its socket:// handler by name at run time, so the compiled Windows driver (Nuitka) left it out:
@@ -275,6 +278,23 @@ def alive(gen):
     """True while the run() that started this thread is still the current one (see RUN_GEN)."""
     return not shutdown_requested[0] and status[2] and gen == RUN_GEN[0]
 
+class LocalPCMSink:
+    """Experimental receive-only signed PCM8 datagrams, no audio device required."""
+    def __init__(self, port):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+        self.target = ('127.0.0.1', port)
+        self.dropped = 0
+    def write(self, data):
+        try:
+            self.sock.sendto(data, self.target)
+        except OSError:
+            self.dropped += len(data)
+    def stop_stream(self): pass
+    def start_stream(self): pass
+    def close(self): self.sock.close()
+
+
 def play_receive_audio(pastream, gen=None):
     try:
         log("play_receive_audio")
@@ -299,8 +319,9 @@ def play_receive_audio(pastream, gen=None):
             # the buffer slowly drained and a ~50 ms gap (underrun + refill) came every ~30 s. Elastic buffer:
             # repeat one sample when the buffer runs low, drop one when it grows (inaudible at this rate).
             n = len(buf)
-            if n < 6 and len(d) > 1: d = d + d[-1:]
-            elif n > 30 and len(d) > 2: d = d[:-1]
+            if not isinstance(pastream, LocalPCMSink):
+                if n < 6 and len(d) > 1: d = d + d[-1:]
+                elif n > 30 and len(d) > 2: d = d[:-1]
             if not status[0]: pastream.write(d.translate(U8_TO_S8))
             STATS['played'] += len(d)
     except Exception as e:
@@ -393,7 +414,7 @@ def start_tx(ser, pastream, why, cat_session=None, session_check=None):
     """Key the trx for CAT-streamed TX audio. Shared by CAT, RTS/DTR and VOX PTT."""
     wait = 3.0 if config['serial_url'] else 1.0      # over the network RX audio can pause for a second on Wi-Fi
     if shutdown_requested[0] or not status[2]: return
-    if config['receive_only'] or tx_lockout[0] or tx_may_be_keyed[0] or status[0]:
+    if config['receive_only'] or config['rx_pcm_port'] or tx_lockout[0] or tx_may_be_keyed[0] or status[0]:
         log(f"TX refused (receive-only, watchdog lockout, or uncertain/active TX; {why})")
         return
     if not rx_seen_ts[0] or time.monotonic() - rx_seen_ts[0] > wait:
@@ -570,7 +591,7 @@ def handle_cat(pastream, ser, cat):
         if not d.endswith(b";"):
             log("Incomplete CAT command discarded")
             return
-        if (config["receive_only"] or tx_lockout[0]) and d[:2] in (b"TX", b"KY"):
+        if (config["receive_only"] or config["rx_pcm_port"] or tx_lockout[0]) and d[:2] in (b"TX", b"KY"):
             print("WARNING: transmit CAT command refused (receive-only or watchdog lockout)", file=sys.stderr)
             return
         if True and d.startswith(b'ID'):   # this is a workaround for unrealistic fast RTT expectations in hamlib for sequence RX;ID;
@@ -739,7 +760,7 @@ def transmit_audio_via_serial(pastream, ser, cat, gen=None):
             elif outage[0] and not trx_silent(now):
                 if trx_down_logged[0]: print(f"{datetime.datetime.utcnow()} (tr)uSDX responding again")
                 ua_gap[0] = 1.0; trx_down_logged[0] = False; ua_tries[0] = 0; outage[0] = False
-            if (status[0] or (config['vox'] and not config['receive_only'])) and pastream.get_read_available() >= audio_tx_rate // 50:    # read only a complete 20 ms block
+            if pastream is not None and (status[0] or (config['vox'] and not config['receive_only'])) and pastream.get_read_available() >= audio_tx_rate // 50:    # read only a complete 20 ms block
                 samples = pastream.read(audio_tx_rate // 50, exception_on_overflow = False)   # fix: 20 ms pieces, evenly spaced (was 512-sample bursts)
                 samples8 = encode_tx(samples, config['tx_gain'])   # 16 -> 8 bits, --tx-gain, no ';' in the stream
                 if alive(gen) and not check_tx_watchdog(ser, pastream, cat) and status[0] and not tx_broken[0]: write_radio(ser, samples8)
@@ -1026,12 +1047,19 @@ def run():
             raise
         
         try:
-           pa = pyaudio.PyAudio()
-           if config['verbose']: show_audio_devices(pa)
-           tx_index = find_audio_device(pa, virtual_audio_dev_out, 'input')
-           rx_index = find_audio_device(pa, virtual_audio_dev_in, 'output')
-           in_stream = pa.open(frames_per_buffer=config['block_size'], format=pyaudio.paInt16, channels=1, rate=audio_tx_rate, input=True, input_device_index=tx_index)
-           out_stream = pa.open(frames_per_buffer=0, format=pyaudio.paInt8, channels=1, rate=audio_rx_rate, output=True, output_device_index=rx_index)
+           if config['rx_pcm_port']:
+               if not config['receive_only'] or config['serial_url'] or not config['cat_tcp']:
+                   raise ValueError("headless PCM requires local USB, --receive-only and --cat-tcp")
+               out_stream = LocalPCMSink(config['rx_pcm_port'])
+               virtual_audio_dev_in, virtual_audio_dev_out = "localhost PCM8", "disabled"
+           else:
+               if pyaudio is None: raise RuntimeError("PyAudio required for conventional audio mode")
+               pa = pyaudio.PyAudio()
+               if config['verbose']: show_audio_devices(pa)
+               tx_index = find_audio_device(pa, virtual_audio_dev_out, 'input')
+               rx_index = find_audio_device(pa, virtual_audio_dev_in, 'output')
+               in_stream = pa.open(frames_per_buffer=config['block_size'], format=pyaudio.paInt16, channels=1, rate=audio_tx_rate, input=True, input_device_index=tx_index)
+               out_stream = pa.open(frames_per_buffer=0, format=pyaudio.paInt8, channels=1, rate=audio_rx_rate, output=True, output_device_index=rx_index)
         except Exception as e:
             print(f"Audio device could not be opened ({e})")
             if platform == "win32": print("  VB-Audio CABLE not found: reinstall or enable it")
@@ -1159,6 +1187,7 @@ def build_parser():
     parser.add_argument("--duty-window", type=positive_float, default=600.0, help="rolling duty measurement window in seconds")
     parser.add_argument("--min-rx-seconds", type=nonnegative_float, default=0.0, help="optional minimum cooldown after TX")
     parser.add_argument("--max-clip-percent", type=percent, default=100.0, help="optional TX clipping trip after one second of samples; 100 disables")
+    parser.add_argument("--rx-pcm-port", type=int, default=0, help="experimental local PCM8 RX sink; requires --receive-only, local USB and --cat-tcp")
     parser.add_argument("--json-status", action="store_true", help="emit local JSON diagnostic snapshots on stdout each second")
     parser.add_argument("--max-tx-seconds", type=positive_float, default=150.0, metavar="SECONDS", help="software TX duration limit (allows normal ~111 s WSPR; not a hardware interlock)")
     parser.add_argument("--receive-only", action="store_true", help="refuse driver-initiated TX and TX/KY CAT commands (not a hardware transmit interlock)")
@@ -1203,7 +1232,10 @@ def positive_float(s):
     return v
 
 if __name__ == '__main__':
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.rx_pcm_port and (not 1 <= args.rx_pcm_port <= 65535 or not args.receive_only or args.serial_url or not args.cat_tcp):
+        parser.error('--rx-pcm-port requires valid port, --receive-only, local USB and --cat-tcp')
     config = vars(args)
     audio_tx_rate = config['tx_rate']
     if config['rawlog']: RAWLOG[0] = open(config['rawlog'], 'w')
