@@ -13,18 +13,24 @@ rest of that transmission until the driver sends its own ;RX;.
 The serial port stays open while the bridge runs (opening it can restart the radio), with the same settings as the
 driver: 115200 baud, 2 stop bits (even TX byte pacing), DTR/RTS as pyserial sets them (or --rts-low).
 """
-import argparse, datetime, re, socket, threading, time, sys
+import argparse, datetime, re, socket, threading, time, sys, math
 import serial, serial.tools.list_ports
 
 p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 p.add_argument("--port", type=int, default=4532, help="TCP port to listen on")
-p.add_argument("--bind", default="0.0.0.0", help="address to listen on (0.0.0.0 = all networks)")
+p.add_argument("--bind", default="127.0.0.1", help="listen address; default loopback only")
+p.add_argument("--allow-network", action="store_true", help="explicitly permit non-loopback raw serial listener; use a private VPN and firewall")
+p.add_argument("--max-tx-seconds", type=float, default=150.0, help="host-side software TX watchdog limit")
 p.add_argument("--device", default="", help="serial device (default: the first CH340 1a86:7523, i.e. the (tr)uSDX)")
 p.add_argument("--stop-bits", type=int, choices=[1, 2], default=2, help="serial stop bits (match the driver's --stop-bits)")
 p.add_argument("--rts-low", action="store_true", help="hold RTS low (DL2MAN CAT spec); default: pyserial default (both high)")
 p.add_argument("--stall", type=float, default=1.5, help="un-key if TX audio from the laptop stops for this many seconds")
 p.add_argument("-v", "--verbose", action="store_true", help="log every client connect/TX state change")
 a = p.parse_args()
+if a.bind != '127.0.0.1' and not a.allow_network:
+    p.error('Non-loopback raw serial access requires --allow-network; prefer an SSH tunnel')
+if not all(math.isfinite(v) and v > 0 for v in (a.stall, a.max_tx_seconds)):
+    p.error('watchdog limits must be finite and positive')
 
 def log(msg): print(f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M:%S} {msg}", flush=True)
 
@@ -57,6 +63,7 @@ def track(data):
     i_rx = buf.rfind(b"RX;")
     if i_tx > i_rx and not st["tx"]:
         st["tx"] = True
+        st["tx_since"] = time.monotonic()
         if a.verbose: log("radio keyed by the driver")
     elif i_rx > i_tx and st["tx"]:
         st["tx"] = False
@@ -79,11 +86,11 @@ def serial_loop():
             log(f"cannot open {dev}: {e}"); time.sleep(3); continue
         log(f"radio port {dev} open (115200, {a.stop_bits} stop bits{', RTS low' if a.rts_low else ''})")
         with lock: st["ser"] = ser
-        last_rx = time.time(); quiet = False
+        last_rx = time.monotonic(); quiet = False
         try:
             while True:
                 d = ser.read(4096)
-                now = time.time()
+                now = time.monotonic()
                 # diagnostics: the radio streams RX audio non-stop; log when it goes quiet and comes back (crash/
                 # reboot or busy after a band change) - this tells radio problems apart from network problems
                 if d:
@@ -122,7 +129,7 @@ def client_loop(c, addr):
         if not d: break
         with lock:
             if st["client"] is not c: return   # replaced by a newer connection
-            st["last_in"] = time.time()
+            st["last_in"] = time.monotonic()
             if st["mute"]:
                 # after a safety un-key: ignore the rest of that transmission until the driver's own ;RX;
                 k = (st["tail"] + d).find(b"RX;")
@@ -152,19 +159,19 @@ def forward(ser, d, was_tx):
     if was_tx and b"RX;" not in d:                # (a complete ;RX; also ends in ';': never hold that one back)
         for p in (b";RX", b";R", b";"):           # an ;RX; split across packets: wait for the rest
             if d.endswith(p): st["hold"] = p; d = d[:-len(p)]; break
-    gap = st["gap_until"] - time.time()
+    gap = st["gap_until"] - time.monotonic()
     if gap > 0: time.sleep(gap)
     k = d.find(b"RX;") if was_tx else -1
     if k >= 0:
         j = k - 1 if k > 0 and d[k - 1:k] == b";" else k
         if j: ser.write(d[:j])
-        t_drain = time.time()
+        t_drain = time.monotonic()
         ser.flush()                                # tcdrain: the TX audio cushion has really been sent
-        t_drain = time.time() - t_drain
+        t_drain = time.monotonic() - t_drain
         time.sleep(0.2)
         ser.write(d[j:k + 3]); ser.flush()
         if a.verbose: log(f"un-key: audio drained in {t_drain * 1000:.0f} ms, 200 ms quiet, then {d[j:k + 3]!r}")
-        st["gap_until"] = time.time() + 0.1
+        st["gap_until"] = time.monotonic() + 0.1
         rest = d[k + 3:]
         if rest: time.sleep(0.1); ser.write(rest)
         return
@@ -180,22 +187,23 @@ def watchdog():
     while True:
         time.sleep(0.1)
         with lock:
-            if st["tx"] and st["client"] is not None and time.time() - st["last_in"] > a.stall:
-                unkey(f"no transmit audio from the laptop for {a.stall:.1f} s")
+            now = time.monotonic()
+            if st["tx"] and st["client"] is not None and (now - st["last_in"] > a.stall or now - st.get("tx_since", now) >= a.max_tx_seconds):
+                unkey("host watchdog: transmit inactivity or duration limit")
                 st["mute"] = True; st["tail"] = b""
-                st["retry_at"] = time.time() + 1.5; st["retry_gap"] = 1.5; st["unkey_ts"] = time.time()
+                st["retry_at"] = time.monotonic() + 1.5; st["retry_gap"] = 1.5; st["unkey_ts"] = time.monotonic()
             # after a safety un-key: if the radio doesn't stream again (it was busy, e.g. a band change mid-TX, and
             # missed the un-key), repeat ;RX; ;UA2; with back-off until it does (seen 2026-11-09: silent 57 s)
             if st.get("retry_at") and st["ser"] is not None:
                 if st.get("radio_ts", 0) > st["unkey_ts"] + 0.5:
                     log("radio streaming again after the safety un-key"); st["retry_at"] = 0
-                elif time.time() >= st["retry_at"]:
+                elif time.monotonic() >= st["retry_at"]:
                     try:
                         st["ser"].write(b";RX;"); st["ser"].flush(); time.sleep(0.1); st["ser"].write(b";UA2;"); st["ser"].flush()
                         log(f"radio still silent after the safety un-key: repeated ;RX; ;UA2;")
                     except Exception as e: log(f"repeat un-key failed ({e})")
-                    st["retry_gap"] = min(st["retry_gap"] * 2, 8.0); st["retry_at"] = time.time() + st["retry_gap"]
-                    if time.time() - st["unkey_ts"] > 120: st["retry_at"] = 0   # give up after 2 min
+                    st["retry_gap"] = min(st["retry_gap"] * 2, 8.0); st["retry_at"] = time.monotonic() + st["retry_gap"]
+                    if time.monotonic() - st["unkey_ts"] > 120: st["retry_at"] = 0   # give up after 2 min
 
 def on_stop(signum, frame):
     """Service stop/restart or Ctrl+C: never leave the radio keyed."""
@@ -218,6 +226,6 @@ while True:
     c.settimeout(20)  # a laptop that stops reading RX audio for 20 s is gone (Wi-Fi stalls of seconds happen)
     if st["client"] is not None: drop_client(f"new connection from {addr[0]}")
     with lock:
-        st["client"] = c; st["last_in"] = time.time(); st["mute"] = False; st["tail"] = b""; st["hold"] = b""
+        st["client"] = c; st["last_in"] = time.monotonic(); st["mute"] = False; st["tail"] = b""; st["hold"] = b""
     log(f"laptop connected from {addr[0]}")
     threading.Thread(target=client_loop, args=(c, addr), daemon=True).start()

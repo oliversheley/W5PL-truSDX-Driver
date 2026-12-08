@@ -29,7 +29,7 @@ def load_driver(**options):
     m.config = vars(m.build_parser().parse_args([]))
     m.config.update(options)
     m.audio_tx_rate = m.config["tx_rate"]
-    m.start_ts[0] = time.time() - 10        # skip the start-up grace period
+    m.start_ts[0] = time.monotonic() - 10        # skip the start-up grace period
     return m
 
 
@@ -52,7 +52,7 @@ class FakeRadio:
     # pyserial interface
     def write(self, data):
         with self.lock:
-            self.log.append((time.time(), bytes(data)))
+            self.log.append((time.perf_counter(), bytes(data)))
             self.pending += bytes(data)
             self._parse()
         return len(data)
@@ -125,7 +125,7 @@ class FakeCat:
 class FakeAudioIn:
     """TX audio from the app: 20 ms pieces of 16-bit samples, paced like a real input stream."""
     def __init__(self, value=0): self.value = value
-    def get_read_available(self): return 1
+    def get_read_available(self): return 10473 // 50
     def read(self, n, exception_on_overflow=False):
         time.sleep(n / 10473)
         return int(self.value).to_bytes(2, "little", signed=True) * n
@@ -143,8 +143,8 @@ class Station:
         threading.Thread(target=m.receive_serial_audio, args=(radio, self.cat, None, gen), daemon=True).start()
         threading.Thread(target=m.transmit_audio_via_serial, args=(FakeAudioIn(), radio, self.cat, gen), daemon=True).start()
     def wait(self, cond, timeout):
-        t0 = time.time()
-        while time.time() - t0 < timeout:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
             if cond(): return True
             time.sleep(0.02)
         return cond()
@@ -199,10 +199,10 @@ class UnkeyTiming(unittest.TestCase):
     def test_usb_unkey_sequence(self):
         """Measured sequence for 2.00x over USB: audio, 200 ms quiet, ;RX;, 100 ms, ;UA2;"""
         m = load_driver(); radio = FakeRadio(streaming=True)
-        m.rx_seen_ts[0] = time.time()                      # streaming, so TX is allowed
+        m.rx_seen_ts[0] = time.monotonic()                      # streaming, so TX is allowed
         m.start_tx(radio, None, "test")
         self.assertTrue(radio.tx)
-        t_audio = time.time(); radio.write(b"\x80" * 100)
+        t_audio = time.perf_counter(); radio.write(b"\x80" * 100)
         m.stop_tx(radio, None, "test")
         t_rx, t_ua = radio.times_of(b";RX;")[0], radio.times_of(b";UA2;")[0]
         self.assertGreaterEqual(t_rx - t_audio, 0.19)
@@ -213,10 +213,10 @@ class UnkeyTiming(unittest.TestCase):
 
     def test_network_unkey_leaves_timing_to_the_bridge(self):
         m = load_driver(serial_url="socket://example:4532"); radio = FakeRadio(streaming=True)
-        m.rx_seen_ts[0] = time.time()
+        m.rx_seen_ts[0] = time.monotonic()
         m.start_tx(radio, None, "test")
-        t0 = time.time(); m.stop_tx(radio, None, "test")
-        self.assertLess(time.time() - t0, 0.1)            # xara/hamlib must not wait (xara: 1 s PTT limit)
+        t0 = time.monotonic(); m.stop_tx(radio, None, "test")
+        self.assertLess(time.monotonic() - t0, 0.1)            # xara/hamlib must not wait (xara: 1 s PTT limit)
         radio.close()
 
     def test_tx_refused_when_radio_not_streaming(self):
@@ -227,6 +227,437 @@ class UnkeyTiming(unittest.TestCase):
         self.assertFalse(m.status[0])
         radio.close()
 
+
+class TransmitFailureSafety(unittest.TestCase):
+    """Faults that can leave the hardware keyed while software believes it is in RX."""
+    def setUp(self):
+        self.m = load_driver()
+        self.radio = FakeRadio(streaming=True)
+        self.addCleanup(self.radio.close)
+        self.m.rx_seen_ts[0] = time.monotonic()
+
+    def test_failure_after_tx0_still_attempts_emergency_rx(self):
+        original = self.radio.write
+        def fail_us(data):
+            if data == b"US":
+                raise OSError("simulated write failure")
+            return original(data)
+        self.radio.write = fail_us
+        with self.assertRaises(OSError):
+            self.m.start_tx(self.radio, None, "test")
+        self.assertTrue(self.radio.tx)
+        self.assertFalse(self.m.status[0])
+        self.assertTrue(self.m.tx_may_be_keyed[0])
+        self.assertTrue(self.m.emergency_unkey(self.radio))
+        self.assertFalse(self.radio.tx)
+        self.assertFalse(self.m.tx_may_be_keyed[0])
+
+    def test_failed_normal_rx_is_retried_on_teardown(self):
+        self.m.start_tx(self.radio, None, "test")
+        original = self.radio.write
+        def fail_rx(data):
+            if data == b";RX;":
+                raise OSError("simulated write failure")
+            return original(data)
+        self.radio.write = fail_rx
+        with self.assertRaises(OSError):
+            self.m.stop_tx(self.radio, None, "test")
+        self.assertFalse(self.m.status[0])
+        self.assertTrue(self.m.tx_may_be_keyed[0])
+        self.radio.write = original
+        self.assertTrue(self.m.emergency_unkey(self.radio))
+        self.assertFalse(self.radio.tx)
+
+    def test_failed_emergency_rx_keeps_latch_and_warns(self):
+        import contextlib, io
+        self.m.start_tx(self.radio, None, "test")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertFalse(self.m.emergency_unkey(None))
+        self.assertIn("may still be transmitting", err.getvalue())
+        self.assertTrue(self.m.tx_may_be_keyed[0])
+        self.assertTrue(self.m.emergency_unkey(self.radio))
+        self.assertFalse(self.radio.tx)
+
+    def test_failed_flush_after_key_keeps_latch_for_recovery(self):
+        original_flush = self.radio.flush
+        def fail_flush():
+            raise OSError("simulated flush failure")
+        self.radio.flush = fail_flush
+        with self.assertRaises(OSError):
+            self.m.start_tx(self.radio, None, "test")
+        self.assertTrue(self.radio.tx)
+        self.assertTrue(self.m.tx_may_be_keyed[0])
+        self.assertFalse(self.m.emergency_unkey(self.radio))
+        self.assertTrue(self.m.tx_may_be_keyed[0])
+        self.radio.flush = original_flush
+        self.assertTrue(self.m.emergency_unkey(self.radio))
+        self.assertFalse(self.radio.tx)
+
+    def test_short_key_write_preserves_uncertain_state(self):
+        original = self.radio.write
+        def short_key(data):
+            if data == b"TX0;":
+                original(data)  # conservative simulation: hardware saw TX despite short return
+                return len(data) - 1
+            return original(data)
+        self.radio.write = short_key
+        with self.assertRaises(self.m.serial.SerialTimeoutException):
+            self.m.start_tx(self.radio, None, "test")
+        self.assertTrue(self.radio.tx)
+        self.assertTrue(self.m.tx_may_be_keyed[0])
+        self.assertTrue(self.m.emergency_unkey(self.radio))
+        self.assertFalse(self.radio.tx)
+
+    def test_short_rx_write_does_not_clear_uncertain_state(self):
+        self.m.start_tx(self.radio, None, "test")
+        original = self.radio.write
+        self.radio.write = lambda data: 0 if data == b";RX;" else original(data)
+        self.assertFalse(self.m.emergency_unkey(self.radio))
+        self.assertTrue(self.m.tx_may_be_keyed[0])
+        self.radio.write = original
+        self.assertTrue(self.m.emergency_unkey(self.radio))
+        self.assertFalse(self.radio.tx)
+
+    def test_idle_cleanup_does_not_send_rx(self):
+        self.assertTrue(self.m.emergency_unkey(self.radio))
+        self.assertNotIn(b";RX;", self.radio.written())
+
+    def test_normal_rx_clears_latch(self):
+        self.m.start_tx(self.radio, None, "test")
+        self.assertTrue(self.m.tx_may_be_keyed[0])
+        self.m.stop_tx(self.radio, None, "test")
+        self.assertFalse(self.m.tx_may_be_keyed[0])
+        self.assertFalse(self.radio.tx)
+
+
+class ReliabilityRegression(unittest.TestCase):
+    def test_receive_only_blocks_cat_and_direct_ptt(self):
+        m = load_driver(receive_only=True)
+        radio = FakeRadio(streaming=True)
+        self.addCleanup(radio.close)
+        m.rx_seen_ts[0] = time.monotonic()
+        cat = FakeCat()
+        for cmd in (b"TX;", b"TX0;", b"KY TEST;"):
+            cat.send(cmd)
+            m.handle_cat(None, radio, cat)
+        m.start_tx(radio, None, "test")
+        self.assertFalse(radio.tx)
+        self.assertNotIn(b"TX0;", radio.written())
+        self.assertNotIn(b"KY", radio.written())
+
+    def test_reset_connection_discards_stale_state_but_preserves_ptt_latch(self):
+        m = load_driver()
+        m.rx_seen_ts[0] = time.monotonic()
+        m.reply_cache[b"FA"] = b"FA00014074000;"
+        m.after_tx.append(b"MD2;")
+        m.buf.append(b"stale")
+        m.tx_may_be_keyed[0] = True
+        m.reset_connection_state()
+        self.assertEqual(m.rx_seen_ts[0], 0)
+        self.assertFalse(m.reply_cache)
+        self.assertFalse(m.after_tx)
+        self.assertFalse(m.buf)
+        self.assertTrue(m.tx_may_be_keyed[0])
+
+    def test_rx_queue_is_bounded(self):
+        m = load_driver()
+        for i in range(1000):
+            m.queue_rx_audio(bytes([i % 256]))
+        self.assertLessEqual(len(m.buf), 80)
+        self.assertEqual(m.buf[-1], bytes([999 % 256]))
+
+    def test_audio_device_selection_requires_direction_and_unique_match(self):
+        m = load_driver()
+        devices = [
+            dict(name="BlackHole 2ch", maxInputChannels=0, maxOutputChannels=2),
+            dict(name="BlackHole 2ch", maxInputChannels=2, maxOutputChannels=0),
+            dict(name="BlackHole 16ch", maxInputChannels=16, maxOutputChannels=16),
+        ]
+        pa = types.SimpleNamespace(get_device_count=lambda: len(devices),
+                                   get_device_info_by_index=lambda i: devices[i])
+        self.assertEqual(m.find_audio_device(pa, "BlackHole 2ch", "input"), 1)
+        self.assertEqual(m.find_audio_device(pa, "BlackHole 2ch", "output"), 0)
+        self.assertIsNone(m.find_audio_device(pa, "", "input"))
+        for name in ("missing", "BlackHole"):
+            with self.assertRaises(ValueError):
+                m.find_audio_device(pa, name, "input")
+
+    def test_radio_selection_refuses_ambiguous_usb_adapters(self):
+        from unittest.mock import patch
+        m = load_driver()
+        ports = [types.SimpleNamespace(device="/dev/radio1", description="USB Serial", vid=0x1A86),
+                 types.SimpleNamespace(device="/dev/radio2", description="Other", vid=0x1A86)]
+        with patch.object(m.serial.tools.list_ports, "comports", return_value=ports):
+            with self.assertRaises(ValueError):
+                m.select_radio_port("USB Serial")
+            self.assertEqual(m.select_radio_port("USB Serial", "/dev/radio2"), "/dev/radio2")
+        with patch.object(m.serial.tools.list_ports, "comports", return_value=ports[:1]):
+            self.assertEqual(m.select_radio_port("USB Serial"), "/dev/radio1")
+
+    def test_reject_nonfinite_gain(self):
+        import contextlib, io
+        m = load_driver()
+        for value in ("nan", "inf"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                m.build_parser().parse_args(["--tx-gain", value])
+
+    def test_shutdown_refuses_live_worker(self):
+        m = load_driver()
+        event = threading.Event()
+        worker = threading.Thread(target=event.wait, daemon=True)
+        worker.start()
+        try:
+            self.assertFalse(m.join_worker(worker, timeout=0.01))
+        finally:
+            event.set()
+            worker.join(1)
+        self.assertTrue(m.join_worker(worker))
+        self.assertTrue(m.join_worker(threading.Thread(target=lambda: None)))
+
+    def test_shutdown_prevents_rekey_and_reconnect(self):
+        m = load_driver()
+        radio = FakeRadio(streaming=True)
+        self.addCleanup(radio.close)
+        m.rx_seen_ts[0] = time.monotonic()
+        m.request_shutdown()
+        self.assertFalse(m.status[2])
+        self.assertFalse(m.run())
+        m.start_tx(radio, None, "test")
+        self.assertNotIn(b"TX0;", radio.written())
+
+    def test_incomplete_cat_not_forwarded(self):
+        m = load_driver()
+        radio = FakeRadio(streaming=True)
+        self.addCleanup(radio.close)
+        cat = FakeCat()
+        cat.send(b"TX")
+        m.handle_cat(None, radio, cat)
+        self.assertNotIn(b"TX", radio.written())
+
+
+class TxWatchdog(unittest.TestCase):
+    def setUp(self):
+        self.m = load_driver()
+        self.radio = FakeRadio(streaming=True)
+        self.addCleanup(self.radio.close)
+        self.cat = FakeCat()
+        self.m.rx_seen_ts[0] = time.monotonic()
+
+    def test_ws_pr_length_does_not_trip_default_limit(self):
+        self.m.start_tx(self.radio, None, "test")
+        t0 = self.m.tx_started_at[0]
+        for offset in (0, 12.64, 30, 60, 110.592, 149.99):
+            self.assertFalse(self.m.check_tx_watchdog(self.radio, None, self.cat, t0 + offset))
+            self.assertTrue(self.radio.tx)
+        self.m.stop_tx(self.radio, None, "test")
+
+    def test_timeout_unkeys_and_requires_explicit_rx(self):
+        self.m.start_tx(self.radio, None, "test")
+        t0 = self.m.tx_started_at[0]
+        self.assertTrue(self.m.check_tx_watchdog(self.radio, None, self.cat, t0 + 151))
+        self.assertFalse(self.radio.tx)
+        self.assertTrue(self.m.tx_lockout[0])
+        self.m.rx_seen_ts[0] = time.monotonic()
+        self.m.start_tx(self.radio, None, "test")
+        self.assertFalse(self.radio.tx)
+        self.cat.send(b"RX;")
+        self.m.handle_cat(None, self.radio, self.cat)
+        self.assertFalse(self.m.tx_lockout[0])
+
+    def test_tcp_disconnect_and_replacement(self):
+        for token in (None, 2):
+            with self.subTest(token=token):
+                self.m.tx_lockout[0] = False
+                self.m.rx_seen_ts[0] = time.monotonic()
+                self.m.start_tx(self.radio, None, "test", cat_session=1)
+                cat = types.SimpleNamespace(session_token=lambda: token)
+                self.assertTrue(self.m.check_tx_watchdog(self.radio, None, cat))
+                self.assertFalse(self.radio.tx)
+                self.assertTrue(self.m.tx_lockout[0])
+
+    def test_radio_audio_error_unkeys(self):
+        self.m.start_tx(self.radio, None, "test")
+        self.m.tx_broken[0] = True
+        self.assertTrue(self.m.check_tx_watchdog(self.radio, None, self.cat))
+        self.assertFalse(self.radio.tx)
+
+    def test_repeated_ptt_does_not_extend_deadline(self):
+        self.m.start_tx(self.radio, None, "test")
+        t0 = self.m.tx_started_at[0]
+        self.m.start_tx(self.radio, None, "test")
+        self.assertEqual(t0, self.m.tx_started_at[0])
+        self.assertEqual(self.radio.written().count(b"TX0;"), 1)
+
+    def test_custom_duration_live_worker(self):
+        m = load_driver(max_tx_seconds=0.4)
+        st = Station(m, FakeRadio(streaming=True))
+        try:
+            self.assertTrue(st.wait(lambda: m.rx_seen_ts[0] > 0, 2))
+            st.cat.send(b"TX0;")
+            self.assertTrue(st.wait(lambda: st.radio.tx, 2))
+            self.assertTrue(st.wait(lambda: not st.radio.tx, 2))
+            self.assertTrue(m.tx_lockout[0])
+        finally: st.stop()
+
+    def test_tcp_fragments_are_preserved(self):
+        cat = self.m.TcpCat.__new__(self.m.TcpCat)
+        cat.cv = threading.Condition()
+        cat.buf = bytearray(b"T")
+        cat.conn = object()
+        cat.session = 1
+        self.assertEqual(cat.inWaiting(), 0)
+        self.assertEqual(cat.read_until(), b"")
+        cat.buf.extend(b"X0;RX;")
+        self.assertEqual(cat.read_until(), b"TX0;")
+        self.assertEqual(cat.read_until(), b"RX;")
+        self.assertEqual(cat.session_token(), 1)
+
+    def test_tcp_session_changes_before_keying(self):
+        self.m.start_tx(self.radio, None, "test", cat_session=1, session_check=lambda: 2)
+        self.assertFalse(self.radio.tx)
+        self.assertNotIn(b"TX0;", self.radio.written())
+
+    def test_real_tcp_client_disconnect_unkeys(self):
+        import socket
+        cat = self.m.TcpCat(0)
+        self.addCleanup(cat.shutdown)
+        client = socket.create_connection(cat.srv.getsockname(), timeout=2)
+        self.addCleanup(client.close)
+        deadline = time.monotonic() + 2
+        client.sendall(b"TX")
+        client.sendall(b"0;")
+        while not cat.inWaiting() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(cat.inWaiting())
+        self.m.handle_cat(None, self.radio, cat)
+        self.assertTrue(self.radio.tx)
+        client.shutdown(socket.SHUT_RDWR)
+        client.close()
+        deadline = time.monotonic() + 2
+        while cat.session_token() is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNone(cat.session_token())
+        self.assertTrue(self.m.check_tx_watchdog(self.radio, None, cat))
+        self.assertFalse(self.radio.tx)
+
+    def test_accelerated_ws_pr_duration_audio_blocks(self):
+        # Exercise the sample encoder, checked serial writes and watchdog across a
+        # full nominal WSPR transmission in simulated 20 ms increments, not real RF.
+        class Sink:
+            def __init__(self): self.keyed = False; self.audio_bytes = 0
+            def write(self, data):
+                if data == b"TX0;": self.keyed = True
+                elif data == b";RX;": self.keyed = False
+                elif self.keyed and data != b"US":
+                    self.audio_bytes += len(data)
+                    if b";" in data: raise AssertionError("CAT delimiter in audio")
+                return len(data)
+            def flush(self): pass
+        sink = Sink()
+        self.m.start_tx(sink, None, "test")
+        start = self.m.tx_started_at[0]
+        frames = self.m.audio_tx_rate // 50
+        samples = b"\x00\x01" * frames
+        blocks = 5530
+        prefill = sink.audio_bytes
+        for i in range(blocks):
+            self.assertFalse(self.m.check_tx_watchdog(sink, None, self.cat, start + i * 0.02))
+            self.m.write_radio(sink, self.m.encode_tx(samples))
+        self.assertEqual(sink.audio_bytes - prefill, frames * blocks)
+        self.assertTrue(sink.keyed)
+        self.m.stop_tx(sink, None, "test")
+        self.assertFalse(sink.keyed)
+
+    def test_timeout_lockout_survives_reconnect(self):
+        self.m.tx_lockout[0] = True
+        self.m.reset_connection_state()
+        self.assertTrue(self.m.tx_lockout[0])
+
+
+class HeadlessAudio(unittest.TestCase):
+    def test_pcm_sink_emits_local_bytes(self):
+        import socket
+        m = load_driver()
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+            sock.bind(("127.0.0.1",0))
+            sock.settimeout(1)
+            sink=m.LocalPCMSink(sock.getsockname()[1])
+            try:
+                sink.write(b"\x80\x00\x7f")
+                self.assertEqual(sock.recv(64),b"\x80\x00\x7f")
+            finally: sink.close()
+
+    def test_headless_blocks_ptt_even_if_misconfigured(self):
+        m=load_driver(rx_pcm_port=50002)
+        radio=FakeRadio(streaming=True)
+        self.addCleanup(radio.close)
+        m.rx_seen_ts[0]=time.monotonic()
+        m.start_tx(radio,None,"test")
+        self.assertFalse(radio.tx)
+        self.assertNotIn(b"TX0;",radio.written())
+
+class StationProtection(unittest.TestCase):
+    def setUp(self):
+        self.m = load_driver(max_duty_percent=20.0, duty_window=600.0)
+        self.radio = FakeRadio(streaming=True)
+        self.addCleanup(self.radio.close)
+        self.cat = FakeCat()
+        self.m.rx_seen_ts[0] = time.monotonic()
+
+    def test_rolling_budget_excludes_expired_intervals(self):
+        self.m.tx_history.extend([(100, 200), (450, 480)])
+        self.assertEqual(self.m.tx_used_seconds(750, 600), 80)
+        self.assertEqual(self.m.tx_used_seconds(1100, 600), 0)
+
+    def test_duty_trip_and_reconnect_persistence(self):
+        now = time.monotonic()
+        self.m.tx_history.append((now - 150, now - 40))
+        self.m.start_tx(self.radio, None, "test")
+        self.assertTrue(self.radio.tx)
+        self.assertTrue(self.m.check_tx_watchdog(self.radio, None, self.cat, now + 11))
+        self.assertFalse(self.radio.tx)
+        self.m.reset_connection_state()
+        self.assertTrue(self.m.tx_history)
+        self.assertTrue(self.m.tx_lockout[0])
+
+    def test_cooldown_and_budget_refuse_key(self):
+        self.m.config["min_rx_seconds"] = 30
+        self.m.last_tx_end[0] = time.monotonic()
+        self.m.start_tx(self.radio, None, "test")
+        self.assertFalse(self.radio.tx)
+        self.m.config["min_rx_seconds"] = 0
+        now = time.monotonic()
+        self.m.tx_history.append((now - 150, now - 20))
+        self.m.start_tx(self.radio, None, "test")
+        self.assertFalse(self.radio.tx)
+
+    def test_clipping_guard(self):
+        self.m.config["max_clip_percent"] = 2
+        self.m.start_tx(self.radio, None, "test")
+        self.m.TX_LEVEL[:] = [40000, 300, 11000]
+        self.assertTrue(self.m.check_tx_watchdog(self.radio, None, self.cat))
+        self.assertFalse(self.radio.tx)
+
+    def test_unknown_hardware_metrics_are_not_fabricated(self):
+        self.m.reply_cache[b"FA"] = b"FA00007038600;"
+        self.m.reply_cache[b"MD"] = b"MD2;"
+        out = self.m.diagnostic_snapshot()
+        self.assertEqual(out["frequency_hz_cached"], 7038600)
+        self.assertEqual(out["mode_cached"], "2")
+        self.assertEqual(out["state"], "RX_STREAMING")
+        for field in ("swr", "voltage", "rf_power_w", "firmware"):
+            self.assertIsNone(out[field])
+
+    def test_uncertain_tx_interval_survives_reconnect(self):
+        self.m.start_tx(self.radio, None, "test")
+        started = self.m.tx_started_at[0]
+        self.assertFalse(self.m.emergency_unkey(None))
+        self.m.reset_connection_state()
+        self.assertEqual(self.m.tx_started_at[0], started)
+        self.assertTrue(self.m.emergency_unkey(self.radio))
+        self.assertIsNone(self.m.tx_started_at[0])
+        self.assertTrue(self.m.tx_history)
 
 class StreamingRecovery(unittest.TestCase):
     def key_and_unkey(self, st, seconds=0.5):
@@ -306,8 +737,128 @@ class RxParsing(unittest.TestCase):
         m.handle_rx_audio(None, cat, None, b"US" + b"\x80" * 10)
         m.handle_rx_audio(None, cat, None, b"\x81" * 5 + b";")
         m.handle_rx_audio(None, cat, None, b"FA00014074000;")
-        self.assertEqual(b"".join(m.buf), b"\x80" * 10 + b"\x81" * 5 + b";")
+        self.assertEqual(b"".join(m.buf), b"\x80" * 10 + b"\x81" * 5)
         self.assertEqual(cat.replies(), b"FA00014074000;")
+
+    def test_all_split_boundaries(self):
+        wire = b"US\x80\x81;FA00014074000;US\x82\x83;MD2;"
+        for i in range(len(wire)+1):
+            with self.subTest(split=i):
+                m=load_driver(strict_rx_framing=True); cat=FakeCat(); m.status[3]=True
+                for part in (wire[:i],wire[i:]):
+                    m.handle_rx_audio(None,cat,None,part)
+                self.assertEqual(b"".join(m.buf),b"\x80\x81\x82\x83")
+                self.assertEqual(cat.replies(),b"FA00014074000;MD2;")
+
+    def test_one_byte_at_a_time_and_marker_only(self):
+        m=load_driver(strict_rx_framing=True); cat=FakeCat(); m.status[3]=True
+        for data in (b"U",b"S",b";",b";"):
+            m.handle_rx_audio(None,cat,None,data)
+        self.assertEqual(m.rx_seen_ts[0],0)
+        self.assertFalse(m.buf)
+        for byte in b"FA00014074000;US\x80\x81;":
+            m.handle_rx_audio(None,cat,None,bytes([byte]))
+        self.assertEqual(cat.replies(),b"FA00014074000;")
+        self.assertEqual(b"".join(m.buf),b"\x80\x81")
+
+    def test_partial_cat_not_forwarded_as_audio(self):
+        m=load_driver(); cat=FakeCat(); m.status[3]=True
+        m.handle_rx_audio(None,cat,None,b"FA00014")
+        self.assertFalse(m.buf)
+        self.assertEqual(cat.replies(),b"")
+        m.handle_rx_audio(None,cat,None,b"074000;")
+        self.assertEqual(cat.replies(),b"FA00014074000;")
+
+    def test_legacy_unmarked_stream_and_tx_error(self):
+        m=load_driver(); cat=FakeCat(); m.status[3]=True
+        m.handle_rx_audio(None,cat,None,b"\x80\x81;")
+        self.assertEqual(b"".join(m.buf),b"\x80\x81")
+        m.status[0]=True
+        m.handle_rx_audio(None,cat,None,b"E;")
+        self.assertTrue(m.tx_broken[0])
+
+    def test_overlong_ascii_candidate_is_bounded(self):
+        m=load_driver(strict_rx_framing=True); cat=FakeCat()
+        m.handle_rx_audio(None,cat,None,b"F"*10000)
+        self.assertLessEqual(len(m.RX_PARSER.pending),128)
+        m.handle_rx_audio(None,cat,None,b";US\x80;")
+        self.assertEqual(b"".join(m.buf),b"\x80")
+
+    def test_receive_only_rejects_undocumented_setters(self):
+        m=load_driver(receive_only=True); radio=FakeRadio(); cat=FakeCat()
+        self.addCleanup(radio.close)
+        for cmd in (b"KY TEST;",b"TX2;",b"PS1;",b"MD3;",b"tx0;"):
+            cat.send(cmd); m.handle_cat(None,radio,cat)
+        self.assertFalse(radio.written())
+        self.assertFalse(radio.tx)
+
+    def test_deferred_frequency_does_not_poison_actual_cache(self):
+        m=load_driver(); radio=FakeRadio(); cat=FakeCat()
+        self.addCleanup(radio.close)
+        m.status[0]=True
+        m.reply_cache[b"FA"]=b"FA00014074000;"
+        for i in range(200):
+            cat.send(b"FA00007074000;"); m.handle_cat(None,radio,cat)
+        self.assertEqual(m.reply_cache[b"FA"],b"FA00014074000;")
+        self.assertEqual(m.after_tx,[b"FA00007074000;"])
+
+    def test_tx_transition_does_not_swallow_error_as_audio(self):
+        m=load_driver(); radio=FakeRadio(streaming=True); cat=FakeCat()
+        self.addCleanup(radio.close)
+        m.handle_rx_audio(None,cat,None,b"US\x80")
+        self.assertTrue(m.status[1])
+        m.start_tx(radio,None,"test")
+        self.assertTrue(radio.tx)
+        m.handle_rx_audio(None,cat,None,b"E")
+        m.handle_rx_audio(None,cat,None,b";")
+        self.assertTrue(m.tx_broken[0])
+        self.assertFalse(m.buf)
+
+    def test_new_rx_marker_after_tx_is_not_audio(self):
+        m=load_driver(); radio=FakeRadio(streaming=True); cat=FakeCat()
+        self.addCleanup(radio.close)
+        m.handle_rx_audio(None,cat,None,b"US\x80")
+        m.start_tx(radio,None,"test")
+        m.stop_tx(radio,None,"test")
+        m.handle_rx_audio(None,cat,None,b"U")
+        m.handle_rx_audio(None,cat,None,b"S\x81;")
+        self.assertEqual(b"".join(m.buf),b"\x81")
+
+    def test_emergency_unkey_requires_explicit_rx_before_rekey(self):
+        m=load_driver(); radio=FakeRadio(streaming=True); cat=FakeCat()
+        self.addCleanup(radio.close)
+        m.rx_seen_ts[0]=time.monotonic()
+        m.start_tx(radio,None,"test")
+        self.assertTrue(m.emergency_unkey(radio))
+        self.assertTrue(m.tx_lockout[0])
+        m.rx_seen_ts[0]=time.monotonic()
+        m.start_tx(radio,None,"test")
+        self.assertFalse(radio.tx)
+        cat.send(b"RX;")
+        m.handle_cat(None,radio,cat)
+        self.assertFalse(m.tx_lockout[0])
+
+    def test_tcp_discards_stale_commands(self):
+        m=load_driver()
+        cat=m.TcpCat.__new__(m.TcpCat)
+        cat.cv=threading.Condition()
+        cat.buf=bytearray(b"TX0;FA;")
+        cat.discard_pending()
+        self.assertEqual(cat.inWaiting(),0)
+
+    def test_rx_rate_is_measured_only_over_continuous_audio(self):
+        from unittest.mock import patch
+        m=load_driver()
+        with patch.object(m.time,"monotonic",return_value=100.0):
+            m.queue_rx_audio(bytes(100))
+        for i in range(1,61):
+            with patch.object(m.time,"monotonic",return_value=100+i/10):
+                m.queue_rx_audio(bytes(782))
+        self.assertEqual(m.diagnostic_snapshot(106)["rx_rate_observed_hz"],7820)
+        self.assertIsNone(m.diagnostic_snapshot(107)["rx_rate_observed_hz"])
+        with patch.object(m.time,"monotonic",return_value=107):
+            m.queue_rx_audio(bytes(782))
+        self.assertIsNone(m.diagnostic_snapshot(107)["rx_rate_observed_hz"])
 
     def test_ua_echo_not_forwarded(self):
         m = load_driver(); cat = FakeCat(); m.status[3] = True

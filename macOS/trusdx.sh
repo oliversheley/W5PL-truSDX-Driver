@@ -5,7 +5,7 @@
 #   ./trusdx.sh -v               verbose log of every CAT command (for troubleshooting)
 #   ./trusdx.sh --help           all options
 # WSJT-X serial port: /tmp/trusdx  |  audio in/out: BlackHole 2ch
-# Stop it: close this window (Ctrl+C only restarts it), or run ./uninstall.sh to remove it
+# Stop it: Ctrl+C requests a graceful shutdown. Do not forcibly kill a transmitting driver.
 HERE="${0:A:h}"
 cd "$HERE"
 # Driver processes only: Python running trusdx-txrx.py (a plain "pkill -f trusdx-txrx.py" would also kill e.g. an
@@ -14,7 +14,7 @@ driver_pids() { pgrep -f 'trusdx-txrx[.]py' | while read -r p; do [[ "$(ps -o co
 [[ -x .venv/bin/python && -f .arch ]] || { echo "Run ./install.sh first (in $HERE)."; exit 1; }
 PIDS=$(driver_pids)
 if [[ -n "$PIDS" ]]; then
-  echo "Stopping a driver copy that is already running (two copies on the radio's port garble CAT)..."
-  kill ${=PIDS} 2>/dev/null; sleep 2
+  echo "A driver copy is already running. Stop it with Ctrl+C in its terminal, then try again."
+  exit 1
 fi
 exec arch -"$(cat .arch)" ./.venv/bin/python ../trusdx-txrx.py "$@"
