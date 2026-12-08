@@ -148,7 +148,7 @@ struct SpectrumCanvas: View {
         ZStack(alignment: .topLeading) {
         Canvas { ctx, size in
             let g = Scope.gutter
-            let w = size.width - g, h = size.height
+            let w = size.width - g - Scope.trailing, h = size.height
             let top: CGFloat = 22
             func x(_ hz: Double) -> CGFloat { g + w * hz / Engine.spanHz }
             func y(_ db: Double) -> CGFloat { top + (h - top) * (1 - (db - lv.lo) / max(1, lv.hi - lv.lo)) }
@@ -156,7 +156,7 @@ struct SpectrumCanvas: View {
             var db = ceil(lv.lo / 20) * 20
             while db <= lv.hi {
                 let yy = y(db)
-                ctx.stroke(Path { p in p.move(to: CGPoint(x: g, y: yy)); p.addLine(to: CGPoint(x: size.width, y: yy)) }, with: .color(.white.opacity(0.07)), lineWidth: 1)
+                ctx.stroke(Path { p in p.move(to: CGPoint(x: g, y: yy)); p.addLine(to: CGPoint(x: g + w, y: yy)) }, with: .color(.white.opacity(0.07)), lineWidth: 1)
                 if yy > top + 4 && yy < h - 7 {   // keep labels clear of the frequency axis
                     ctx.draw(Text(String(format: "%.0f dB", db)).font(.system(size: 10).monospacedDigit()).foregroundColor(.white.opacity(0.6)), at: CGPoint(x: g - 6, y: yy), anchor: .trailing)
                 }
@@ -177,17 +177,17 @@ struct SpectrumCanvas: View {
             guard trace.count > 1 else { return }
             var line = Path()
             for (i, v) in trace.enumerated() {
-                let pt = CGPoint(x: g + w * Double(i) / Double(trace.count - 1), y: min(h, max(top, y(v))))
+                let pt = CGPoint(x: g + w * (Double(i) + 0.5) / Double(trace.count), y: min(h, max(top, y(v))))
                 if i == 0 { line.move(to: pt) } else { line.addLine(to: pt) }
             }
             var fill = line
-            fill.addLine(to: CGPoint(x: size.width, y: h)); fill.addLine(to: CGPoint(x: g, y: h)); fill.closeSubpath()
+            fill.addLine(to: CGPoint(x: g + w, y: h)); fill.addLine(to: CGPoint(x: g, y: h)); fill.closeSubpath()
             ctx.fill(fill, with: .linearGradient(Gradient(colors: [Theme.blue.opacity(0.55), Theme.blue.opacity(0.05)]), startPoint: CGPoint(x: 0, y: top), endPoint: CGPoint(x: 0, y: h)))
             ctx.stroke(line, with: .color(Color(red: 0.75, green: 0.9, blue: 1)), lineWidth: 1.1)
             if peak.count == trace.count {
                 var pk = Path()
                 for (i, v) in peak.enumerated() {
-                    let pt = CGPoint(x: g + w * Double(i) / Double(peak.count - 1), y: min(h, max(top, y(v))))
+                    let pt = CGPoint(x: g + w * (Double(i) + 0.5) / Double(peak.count), y: min(h, max(top, y(v))))
                     if i == 0 { pk.move(to: pt) } else { pk.addLine(to: pt) }
                 }
                 ctx.stroke(pk, with: .color(Theme.amber.opacity(0.7)), lineWidth: 0.8)
@@ -214,11 +214,11 @@ struct SpectrumCanvas: View {
     struct Placed { let tag: Tag; let x: CGFloat; let width: CGFloat }
     /// One row of tags keeps the trace readable: longer calls first, skip any that would overlap.
     static func place(_ tags: [Tag], size: CGSize) -> [Placed] {
-        let g = Scope.gutter, w = size.width - g
+        let g = Scope.gutter, w = size.width - g - Scope.trailing
         var used: [ClosedRange<CGFloat>] = []; var out: [Placed] = []
         for t in tags {
             let cx: CGFloat = g + w * CGFloat((Double(t.df) + 25) / Engine.spanHz)
-            guard cx > g, cx < size.width else { continue }
+            guard cx > g, cx < g + w else { continue }
             let width = CGFloat(t.text.count) * 6.6 + 12
             let r = (cx - width / 2)...(cx + width / 2)
             if used.contains(where: { $0.overlaps(r) }) { continue }
@@ -727,14 +727,19 @@ struct AudioCard: View {
 
 // MARK: - Operate: band scope
 
-enum Scope { static let gutter: CGFloat = 58 }
+/// Shared horizontal frame for everything stacked in the scope (band map, spectrum, frequency axis, waterfall):
+/// the plot runs from `gutter` to `width - trailing`, so a frequency sits at the same x in each of them.
+enum Scope {
+    static let gutter: CGFloat = 58
+    static let trailing: CGFloat = 16   // room for the waterfall's colour bar
+}
 
 /// Whole-band strip above the scope: your licence's data segments, label blocks for known activity, and a yellow
 /// bracket for what the radio is hearing now. Click a block to tune to it (and pick its mode); click the scale to
 /// put that frequency in the middle of the waterfall.
 struct BandMap: View {
     @Bindable var e: Engine
-    static let rowH: CGFloat = 19, scaleH: CGFloat = 22
+    static let rowH: CGFloat = 19, scaleH: CGFloat = 22, funnelH: CGFloat = 14
     var body: some View {
         if let band = Band.of(e.dial) {
             let markers = BandMarker.on(band)
@@ -749,7 +754,7 @@ struct BandMap: View {
                     Canvas { ctx, size in
                         let top = blocksH, h = size.height
                         // band background and your licence's data segments
-                        ctx.fill(Path(CGRect(x: 0, y: top, width: size.width, height: h - top)), with: .color(Color.white.opacity(0.06)))
+                        ctx.fill(Path(CGRect(x: 0, y: top, width: size.width, height: Self.scaleH)), with: .color(Color.white.opacity(0.06)))
                         for (lo, hi) in e.license.segments where hi > band.lowHz && lo < band.highHz {
                             let a = max(0, x(max(lo, band.lowHz))), b = min(size.width, x(min(hi, band.highHz)))
                             ctx.fill(Path(CGRect(x: a, y: top, width: b - a, height: 4)), with: .color(Theme.green.opacity(0.55)))
@@ -773,9 +778,19 @@ struct BandMap: View {
                         let a = x(e.dial), b = max(a + 6, x(e.dial + UInt64(Engine.spanHz)))
                         ctx.stroke(Path { q in q.move(to: CGPoint(x: a, y: top + 9)); q.addLine(to: CGPoint(x: a, y: top + 1)); q.addLine(to: CGPoint(x: b, y: top + 1)); q.addLine(to: CGPoint(x: b, y: top + 9)) },
                                    with: .color(Theme.amber), lineWidth: 2.5)
+                        // zoom funnel: the bracket's few kHz open out to the full width of the spectrum and waterfall below
+                        let fy = top + Self.scaleH, fb = h
+                        var funnel = Path()
+                        funnel.move(to: CGPoint(x: a, y: fy)); funnel.addLine(to: CGPoint(x: b, y: fy))
+                        funnel.addLine(to: CGPoint(x: size.width, y: fb)); funnel.addLine(to: CGPoint(x: 0, y: fb)); funnel.closeSubpath()
+                        ctx.fill(funnel, with: .color(Theme.amber.opacity(0.10)))
+                        ctx.stroke(Path { q in q.move(to: CGPoint(x: a, y: fy)); q.addLine(to: CGPoint(x: 0, y: fb)); q.move(to: CGPoint(x: b, y: fy)); q.addLine(to: CGPoint(x: size.width, y: fb)) },
+                                   with: .color(Theme.amber.opacity(0.55)), lineWidth: 1)
+                        ctx.stroke(Path { q in q.move(to: CGPoint(x: a, y: top + 9)); q.addLine(to: CGPoint(x: a, y: fy)); q.move(to: CGPoint(x: b, y: top + 9)); q.addLine(to: CGPoint(x: b, y: fy)) },
+                                   with: .color(Theme.amber.opacity(0.55)), lineWidth: 1)
                         if let hv = e.bandMapHoverHz {
                             let xx = x(hv)
-                            ctx.stroke(Path { q in q.move(to: CGPoint(x: xx, y: top)); q.addLine(to: CGPoint(x: xx, y: h)) }, with: .color(.white.opacity(0.6)), lineWidth: 1)
+                            ctx.stroke(Path { q in q.move(to: CGPoint(x: xx, y: top)); q.addLine(to: CGPoint(x: xx, y: top + Self.scaleH)) }, with: .color(.white.opacity(0.6)), lineWidth: 1)
                         }
                     }
                     // click the scale to tune
@@ -804,7 +819,7 @@ struct BandMap: View {
                     }
                 }
             }
-            .frame(height: CGFloat(e.bandMapRows) * Self.rowH + 4 + Self.scaleH)
+            .frame(height: CGFloat(e.bandMapRows) * Self.rowH + 4 + Self.scaleH + Self.funnelH)
             .onPreferenceChange(RowsKey.self) { e.bandMapRows = max(1, $0) }
         }
     }
@@ -872,13 +887,13 @@ struct BandScope: View {
                 } label: { chip("Display", Engine.paletteNames[max(0, min(e.palette, Engine.paletteNames.count - 1))]) }
                 .menuStyle(.borderlessButton).fixedSize()
             }
-            BandMap(e: e)
+            BandMap(e: e).padding(.leading, Scope.gutter).padding(.trailing, Scope.trailing)
             GeometryReader { g in
                 let axis: CGFloat = 20
                 let h = g.size.height - axis
                 VStack(spacing: 0) {
                     if e.viewMode != 1 { SpectrumCanvas(e: e).frame(height: e.viewMode == 0 ? h : max(110, h * 0.36)) }
-                    FrequencyAxis(dial: e.dial).frame(height: axis).padding(.leading, Scope.gutter).padding(.trailing, 16)
+                    FrequencyAxis(dial: e.dial).frame(height: axis).padding(.leading, Scope.gutter).padding(.trailing, Scope.trailing)
                     if e.viewMode != 0 {
                         HStack(spacing: 0) {
                             TimeGutter(times: e.rowTimes).frame(width: Scope.gutter)
@@ -892,7 +907,7 @@ struct BandScope: View {
                             }
                             .clipShape(RoundedRectangle(cornerRadius: 4))
                             RoundedRectangle(cornerRadius: 3).fill(LinearGradient(gradient: Engine.gradient(e.palette), startPoint: .bottom, endPoint: .top))
-                                .frame(width: 8).padding(.leading, 8)
+                                .frame(width: Scope.trailing - 8).padding(.leading, 8)
                         }
                     }
                 }
