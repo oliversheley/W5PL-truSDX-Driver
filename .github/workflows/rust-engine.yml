@@ -16,16 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
-      - run: cargo test --all-targets
-      - run: cargo build --release
-      - name: Record dependency lockfile
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          echo CARGO_LOCK_BEGIN
-          cat Cargo.lock
-          echo CARGO_LOCK_END
-      - run: cargo run --release -- --simulate --dial-hz 7038600 --seconds 2
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked --release
+      - run: cargo run --locked --release -- --simulate --dial-hz 7038600 --seconds 2
       - uses: actions/upload-artifact@v4
         with:
           name: rust-engine-${{ matrix.os }}

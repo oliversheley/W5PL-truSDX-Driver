@@ -4,9 +4,9 @@ use trusdx_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Res
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
 type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
 const BLOCK:usize=960;
-struct Rx { queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool }
+struct Rx { queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64 }
 impl Rx {
-    fn new()->Self { Self {queue:AudioQueue::new(24000),last:None,samples:0,malformed:0,connected:false} }
+    fn new()->Self { Self {queue:AudioQueue::new(24000),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0} }
     fn frame(&mut self)->Vec<u8> {
         if self.last.map_or(true,|t|t.elapsed()>Duration::from_millis(500)) { self.queue.clear(); }
         let mut samples=[0.0;BLOCK]; self.queue.fill(&mut samples); tci_rx_frame(&samples).expect("finite bounded samples")
@@ -39,7 +39,12 @@ fn stopped(stop:&AtomicBool)->bool { stop.load(Ordering::Relaxed) }
 fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     let mut rx=shared.lock().expect("RX mutex");
     if rx.last.map_or(true,|t|t.elapsed()>Duration::from_millis(500)) { rx.queue.clear(); resample.reset(); }
-    resample.push(bytes,|s|rx.queue.push(std::iter::once(s)));
+    if rx.streaming {
+        resample.push(bytes,|s|rx.queue.push(std::iter::once(s)));
+    } else {
+        rx.idle_samples+=bytes.len() as u64;
+        resample.reset();
+    }
     rx.samples+=bytes.len() as u64;
     rx.last=Some(Instant::now());
 }
@@ -59,6 +64,7 @@ fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBo
     let mut resample=Resampler::new(rate,48000).ok_or("invalid RX rate")?;
     let mut buf=[0u8;512];
     let mut last_retry=Instant::now();
+    let mut retries=0u8;
     while !stopped(stop) {
         match serial.read(&mut buf) {
             Ok(n)=>{
@@ -75,9 +81,12 @@ fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBo
             Err(e)=>return Err(e.into()),
         }
         let stale=shared.lock().unwrap().last.map_or(true,|t|t.elapsed()>Duration::from_secs(2));
-        if stale && last_retry.elapsed()>Duration::from_secs(3) {
+        if !stale { retries=0; }
+        if stale && last_retry.elapsed()>Duration::from_secs(3u64 << retries.min(3)) {
+            if retries>=5 { return Err("No usable RX audio after bounded retries; check firmware, USB and settings".into()); }
             parser.reset();
             serial.write_all(b";UA2;")?;
+            retries+=1;
             last_retry=Instant::now();
         }
     }
@@ -101,7 +110,12 @@ fn simulated(rate:u32,shared:&Mutex<Rx>,stop:&AtomicBool) {
         thread::sleep(Duration::from_millis(5));
     }
 }
+struct SessionCleanup<'a>(&'a Mutex<Rx>);
+impl Drop for SessionCleanup<'_> {
+    fn drop(&mut self) { if let Ok(mut rx)=self.0.lock() { rx.streaming=false; rx.queue.clear(); } }
+}
 fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool)->Result<()> {
+    let _cleanup=SessionCleanup(shared);
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_millis(250)))?;
     stream.set_nodelay(true)?;
@@ -114,7 +128,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool)->Res
     },Some(cfg)).map_err(|e|format!("handshake: {e}"))?;
     ws.get_mut().set_read_timeout(Some(Duration::from_millis(5)))?;
     let mut s=Session::new(hz);
-    shared.lock().unwrap().queue.clear();
+    { let mut rx=shared.lock().unwrap(); rx.streaming=false; rx.queue.clear(); }
     for msg in s.initial() { ws.send(Message::Text(msg.into()))?; }
     let mut deadline=Instant::now();
     while !stopped(stop) {
@@ -122,7 +136,10 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool)->Res
             Ok(Message::Text(msg))=>{
                 let was_streaming=s.streaming;
                 for reply in s.commands(msg.as_str()) { ws.send(Message::Text(reply.into()))?; }
-                if !was_streaming && s.streaming { shared.lock().unwrap().queue.clear(); deadline=Instant::now(); }
+                if was_streaming != s.streaming {
+                    let mut rx=shared.lock().unwrap(); rx.streaming=s.streaming; rx.queue.clear();
+                    deadline=Instant::now();
+                }
             },
             Ok(Message::Close(_))=>break,
             Ok(_)=>{},
@@ -160,7 +177,15 @@ fn run(o:Options)->Result<()> {
     });
     println!("RX-only TCI lab: ws://127.0.0.1:{}; dial metadata {} Hz; {}",o.listen,o.hz,if o.simulate {"SIMULATED TONE"} else {"PHYSICAL RADIO"});
     let started=Instant::now();
-    let mut last_status=Instant::now();
+    let status_shared=shared.clone(); let status_stop=stop.clone();
+    let status_worker=thread::spawn(move|| {
+        while !stopped(&status_stop) {
+            { let rx=status_shared.lock().unwrap();
+              let fresh=rx.last.map_or(false,|t|t.elapsed()<Duration::from_millis(500));
+              println!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing); }
+            for _ in 0..10 { if stopped(&status_stop) {break;} thread::sleep(Duration::from_millis(100)); }
+        }
+    });
     // Time limit is managed independently so a connected client cannot defeat it.
     let timer=o.seconds.map(|secs| { let stop=stop.clone(); thread::spawn(move|| { while !stopped(&stop) && started.elapsed()<Duration::from_secs(secs) { thread::sleep(Duration::from_millis(50)); } stop.store(true,Ordering::Relaxed); }) });
     while !stopped(&stop) {
@@ -169,15 +194,12 @@ fn run(o:Options)->Result<()> {
             Err(e) if e.kind()==io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(20)),
             Err(e)=>{ eprintln!("Listener failed: {e}"); stop.store(true,Ordering::Relaxed); }
         }
-        if last_status.elapsed()>Duration::from_secs(1) {
-            let rx=shared.lock().unwrap();
-            println!("RX connected={} input_samples={} malformed={} queue={} dropped={} missing={}",rx.connected,rx.samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing);
-            last_status=Instant::now();
-        }
+
     }
     stop.store(true,Ordering::Relaxed);
     let result=worker.join().map_err(|_|"radio worker panicked")?;
     if let Some(t)=timer { let _=t.join(); }
+    status_worker.join().map_err(|_|"status worker panicked")?;
     result
 }
 fn main()->Result<()> {
@@ -249,6 +271,15 @@ mod tests {
         let _=client.close(None);
         assert!(server.join().unwrap().is_ok());
         assert!(heard);
+    }
+    #[test] fn idle_rx_is_not_an_overflow() {
+        let shared=Mutex::new(Rx::new()); let mut r=Resampler::new(7812,48000).unwrap();
+        push_audio(&shared,&mut r,&[128;1000]);
+        let mut rx=shared.lock().unwrap();
+        assert_eq!(rx.idle_samples,1000); assert_eq!(rx.queue.dropped,0); assert!(rx.queue.is_empty());
+        rx.streaming=true; drop(rx);
+        push_audio(&shared,&mut r,&[128;100]);
+        assert!(!shared.lock().unwrap().queue.is_empty());
     }
     #[test] fn stale_frame_is_silence() {
         let mut r=Rx::new(); r.queue.push([0.5;960]); r.last=Some(Instant::now()-Duration::from_secs(1));
