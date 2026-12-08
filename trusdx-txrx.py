@@ -90,6 +90,7 @@ reset_seq = [0, 0.0]   # streaming reset in progress: [step 1-3 (0 = none), time
 TX_LEVEL = [0, 0, 0]   # this transmission's TX audio: [peak after --tx-gain, clipped samples, samples]
 start_ts = [time.monotonic()]  # driver start, the watchdog waits a few seconds after startup
 RUN_GEN = [0]      # incremented on every run()/reconnect; threads from an older run exit
+shutdown_requested = [False]  # process termination, distinct from a reconnect
 tx_may_be_keyed = [False]  # conservative latch: set before writing TX0, clear only after sending RX
 tx_broken = [False]  # set when the trx answers E; during TX (left audio mode): stop sending TX audio
 reply_cache = {}  # last trx reply per CAT command (b'IF' -> b'IF...;'), answers hamlib polls during TX
@@ -260,7 +261,7 @@ def receive_serial_audio(ser, cat, pastream, gen=None):
 
 def alive(gen):
     """True while the run() that started this thread is still the current one (see RUN_GEN)."""
-    return status[2] and gen == RUN_GEN[0]
+    return not shutdown_requested[0] and status[2] and gen == RUN_GEN[0]
 
 def play_receive_audio(pastream, gen=None):
     try:
@@ -347,7 +348,7 @@ def step_stream_reset(ser, now):
 def start_tx(ser, pastream, why):
     """Key the trx for CAT-streamed TX audio. Shared by CAT, RTS/DTR and VOX PTT."""
     wait = 3.0 if config['serial_url'] else 1.0      # over the network RX audio can pause for a second on Wi-Fi
-    if not status[2]: return
+    if shutdown_requested[0] or not status[2]: return
     if config['receive_only']:
         print(f"WARNING: TX refused (--receive-only, {why})", file=sys.stderr)
         return
@@ -363,7 +364,7 @@ def start_tx(ser, pastream, why):
             # E; and can stay keyed (seen 2026-11-08 after a settings reset). Don't key it at all.
             print(f"{datetime.datetime.utcnow()} WARNING: not keying the (tr)uSDX: it is not streaming audio (TX refused, {why})")
             return
-    if not status[2]: return
+    if shutdown_requested[0] or not status[2]: return
     tx_may_be_keyed[0] = True  # a partial write or failed flush can still key the physical radio
     ser.write(b"TX0;")   # only TX0 takes TX audio over the CAT stream (plain TX; makes the trx flood "E;")
     ser.flush()
@@ -768,6 +769,7 @@ def join_worker(worker, timeout=3.0):
 
 
 def run():
+    if shutdown_requested[0]: return False
     reset_connection_state()
     log(f"run #{RUN_GEN[0]+1}: driver threads alive before start: {sorted(t.name for t in threading.enumerate() if t.name != 'MainThread')}")
     RUN_GEN[0] += 1             # threads of a previous run (before a reconnect) stop when they see this change
@@ -868,6 +870,7 @@ def run():
                 print("  run in terminal: pactl load-module module-null-sink sink_name=TRUSDX sink_properties=device.description=\"TRUSDX\" && pavucontrol  (hint: sudo modprobe snd-aloop)")
             raise
  
+        if shutdown_requested[0]: raise KeyboardInterrupt
         try:
             # fix: was write_timeout=0 (non-blocking): during TX the link is full of audio, so pieces of the
             # audio, ';', 'US' and even 'RX;' were silently dropped -> E; floods and a trx stuck in TX.
@@ -903,6 +906,7 @@ def run():
         time.sleep(3) # wait for device to start after opening serial port
         if tx_may_be_keyed[0] and not emergency_unkey(ser):
             raise RuntimeError("Cannot recover possible TX state on reconnect")
+        if shutdown_requested[0]: raise KeyboardInterrupt
         ser.write(b";MD2;UA2;" if not config['unmute'] else b";MD2;UA1;") # enable audio streaming, mute trusdx
         #status[1] = True
 
@@ -914,7 +918,7 @@ def run():
 
         print(f"(tr)uSDX driver OK! Available devices = [{virtual_audio_dev_in}, {virtual_audio_dev_out}, {cat_serial_dev}]" )
         #ts = time.monotonic()
-        while status[2]:    # wait and idle
+        while status[2] and not shutdown_requested[0]:    # wait and idle
             # display some stats every 1 seconds
             #log(f"{int(time.monotonic()-ts)} buf: {len(buf)}")
             time.sleep(1)
@@ -950,19 +954,26 @@ def run():
     except Exception as e:
         log(e)
         pass
-    if not stopping: time.sleep(1)  # avoid a tight reconnect loop on startup failures
-    return not stopping
+    if not stopping and not shutdown_requested[0]: time.sleep(1)
+    return not stopping and not shutdown_requested[0]
 
 def _force_reconnect(signum, frame):
     """Test hook (macOS/Linux): kill -USR1 <pid> ends the current run exactly like a USB disconnect does."""
     print(f"{datetime.datetime.utcnow()} SIGUSR1: forcing a reconnect (test)")
     status[2] = False
 
+def request_shutdown(signum=None, frame=None):
+    shutdown_requested[0] = True
+    status[2] = False
+
+
 def main():
-    if hasattr(__import__('signal'), 'SIGUSR1'):
-        import signal; signal.signal(signal.SIGUSR1, _force_reconnect)
-    #print("(tr)uSDX audio driver")
-    while run():
+    import signal
+    signal.signal(signal.SIGINT, request_shutdown)
+    signal.signal(signal.SIGTERM, request_shutdown)
+    if hasattr(signal, 'SIGUSR1'):
+        signal.signal(signal.SIGUSR1, _force_reconnect)
+    while not shutdown_requested[0] and run():
         pass
 
 def build_parser():

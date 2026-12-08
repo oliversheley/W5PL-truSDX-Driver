@@ -375,6 +375,17 @@ class ReliabilityRegression(unittest.TestCase):
         self.assertTrue(m.join_worker(worker))
         self.assertTrue(m.join_worker(threading.Thread(target=lambda: None)))
 
+    def test_shutdown_prevents_rekey_and_reconnect(self):
+        m = load_driver()
+        radio = FakeRadio(streaming=True)
+        self.addCleanup(radio.close)
+        m.rx_seen_ts[0] = time.monotonic()
+        m.request_shutdown()
+        self.assertFalse(m.status[2])
+        self.assertFalse(m.run())
+        m.start_tx(radio, None, "test")
+        self.assertNotIn(b"TX0;", radio.written())
+
     def test_incomplete_cat_not_forwarded(self):
         m = load_driver()
         radio = FakeRadio(streaming=True)
