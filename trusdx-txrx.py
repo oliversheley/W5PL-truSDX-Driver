@@ -50,6 +50,7 @@ import os
 import datetime
 import array
 import argparse
+import json
 import math
 from collections import deque
 import sys
@@ -91,6 +92,8 @@ TX_LEVEL = [0, 0, 0]   # this transmission's TX audio: [peak after --tx-gain, cl
 start_ts = [time.monotonic()]  # driver start, the watchdog waits a few seconds after startup
 RUN_GEN = [0]      # incremented on every run()/reconnect; threads from an older run exit
 shutdown_requested = [False]  # process termination, distinct from a reconnect
+tx_history = deque()  # completed driver-initiated TX intervals; survives reconnects
+last_tx_end = [None]
 tx_started_at = [None]  # monotonic timestamp before first TX write
 tx_lockout = [False]  # watchdog trip requires an explicit RX or process restart
 tx_cat_session = [None]  # TCP session that initiated CAT PTT
@@ -354,6 +357,38 @@ def step_stream_reset(ser, now):
     unkey_ts[0] = time.monotonic()   # filters stray ?;/UA replies and answers polls from cache while the trx settles
     if not reset_seq[0]: log("I: streaming reset done: ;UA0; ;UA; ;RX;")
 
+def tx_used_seconds(now, window=None):
+    """Conservative rolling duty-cycle accounting, including a currently keyed interval."""
+    window = config['duty_window'] if window is None else window
+    cutoff = now - window
+    while tx_history and tx_history[0][1] <= cutoff:
+        tx_history.popleft()
+    used = sum(max(0.0, min(end, now) - max(begin, cutoff))
+               for begin, end in tx_history)
+    if tx_started_at[0] is not None:
+        used += max(0.0, now - max(tx_started_at[0], cutoff))
+    return used
+
+
+def record_tx_end(now=None):
+    now = time.monotonic() if now is None else now
+    if tx_started_at[0] is not None:
+        tx_history.append((tx_started_at[0], now))
+        last_tx_end[0] = now
+        tx_used_seconds(now)
+    tx_started_at[0] = None
+
+
+def protection_reason(now):
+    if config['min_rx_seconds'] and last_tx_end[0] is not None:
+        if now - last_tx_end[0] < config['min_rx_seconds']:
+            return "minimum receive cooldown"
+    if config['max_duty_percent'] < 100:
+        if tx_used_seconds(now) >= config['duty_window'] * config['max_duty_percent'] / 100:
+            return "rolling TX duty budget exhausted"
+    return None
+
+
 def start_tx(ser, pastream, why, cat_session=None, session_check=None):
     """Key the trx for CAT-streamed TX audio. Shared by CAT, RTS/DTR and VOX PTT."""
     wait = 3.0 if config['serial_url'] else 1.0      # over the network RX audio can pause for a second on Wi-Fi
@@ -377,7 +412,13 @@ def start_tx(ser, pastream, why, cat_session=None, session_check=None):
     if session_check is not None and cat_session != session_check():
         log('TX refused: CAT session changed during startup')
         return
-    tx_started_at[0] = time.monotonic()
+    now = time.monotonic()
+    reason = protection_reason(now)
+    if reason:
+        print(f'WARNING: TX refused ({reason})', file=sys.stderr, flush=True)
+        return
+    TX_LEVEL[:] = [0, 0, 0]
+    tx_started_at[0] = now
     tx_cat_session[0] = cat_session
     tx_may_be_keyed[0] = True  # a partial write or failed flush can still key the physical radio
     write_radio(ser, b"TX0;")   # only TX0 takes TX audio over the CAT stream (plain TX; makes the trx flood "E;")
@@ -419,7 +460,7 @@ def stop_tx(ser, pastream, why):
     write_radio(ser, b";RX;")
     ser.flush()
     tx_may_be_keyed[0] = False  # command sent, not proof of RF state; existing RX watchdog still applies
-    tx_started_at[0] = None
+    record_tx_end()
     tx_cat_session[0] = None
     if not net: time.sleep(0.1)
     write_radio(ser, b";" + ua_cmd())           # trx drops RX streaming after TX: re-enable it
@@ -452,7 +493,7 @@ def emergency_unkey(ser):
               "Check the radio and switch it off if necessary.", file=sys.stderr, flush=True)
         return False
     tx_may_be_keyed[0] = False
-    tx_started_at[0] = None
+    record_tx_end()
     tx_cat_session[0] = None
     print("Driver stopping while radio may be transmitting: sent RX; (RF state not verified)")
     return True
@@ -470,6 +511,10 @@ def check_tx_watchdog(ser, pastream, cat, now=None):
         reason = "TCP CAT client disconnected or replaced"
     elif tx_broken[0]:
         reason = "radio reported TX audio mode failure"
+    elif config["max_duty_percent"] < 100 and tx_used_seconds(now) >= config["duty_window"] * config["max_duty_percent"] / 100:
+        reason = "rolling TX duty budget exhausted"
+    elif config["max_clip_percent"] < 100 and TX_LEVEL[2] >= audio_tx_rate and 100 * TX_LEVEL[1] / TX_LEVEL[2] >= config["max_clip_percent"]:
+        reason = "TX audio clipping threshold exceeded"
     if reason is None:
         return False
     tx_lockout[0] = True
@@ -848,9 +893,10 @@ def reset_connection_state():
     outage_times.clear()
     reply_cache.clear()
     start_ts[0] = time.monotonic()
-    tx_started_at[0] = None
+    # Keep the TX timestamp if emergency RX failed: recovery must account for the uncertain interval.
+    if not tx_may_be_keyed[0]: tx_started_at[0] = None
     tx_cat_session[0] = None
-    # tx_may_be_keyed and tx_lockout deliberately survive reconnects.
+    # tx_may_be_keyed, tx_lockout and duty history deliberately survive reconnects.
 
 
 def join_worker(worker, timeout=3.0):
@@ -861,6 +907,35 @@ def join_worker(worker, timeout=3.0):
               "Check the radio is not transmitting and restart the driver.", file=sys.stderr, flush=True)
         return False
     return True
+
+
+def diagnostic_snapshot(now=None):
+    """Software observations, not hardware RF/SWR/temperature measurements."""
+    now = time.monotonic() if now is None else now
+    # Copy mutable data for a best-effort snapshot; don't alter the TX history here.
+    cutoff = now - config['duty_window']
+    history = tx_history.copy()
+    started = tx_started_at[0]
+    used = sum(max(0.0, min(end, now) - max(begin, cutoff)) for begin, end in history)
+    if started is not None: used += max(0.0, now - max(started, cutoff))
+    freq = reply_cache.get(b'FA', b'')
+    mode = reply_cache.get(b'MD', b'')
+    peak, clipped, samples = TX_LEVEL[:]
+    return {
+        "schema": 1, "connection_generation": RUN_GEN[0],
+        "receive_only": config['receive_only'],
+        "state": "TX_UNCERTAIN" if tx_may_be_keyed[0] and not status[0] else
+                 "TX" if status[0] else "RX_STREAMING" if rx_seen_ts[0] and now - rx_seen_ts[0] <= silence_limit() else "NO_RX_AUDIO",
+        "tx_locked": tx_lockout[0], "tx_seconds": max(0, now - started) if started is not None else 0,
+        "duty_percent": min(100, 100 * used / config['duty_window']),
+        "frequency_hz_cached": int(freq[2:-1]) if freq[2:-1].isdigit() else None,
+        "mode_cached": mode[2:-1].decode('ascii', errors='replace') or None,
+        "rx_queue_chunks": len(buf), "rx_underruns": urs[0],
+        "rx_age_seconds": max(0, now - rx_seen_ts[0]) if rx_seen_ts[0] else None,
+        "tx_peak_percent": min(100, peak / 327.68),
+        "tx_clipped_percent": 100 * clipped / samples if samples else None,
+        "swr": None, "voltage": None, "rf_power_w": None, "firmware": None,
+    }
 
 
 def run():
@@ -1014,6 +1089,8 @@ def run():
         print(f"(tr)uSDX driver OK! Available devices = [{virtual_audio_dev_in}, {virtual_audio_dev_out}, {cat_serial_dev}]" )
         #ts = time.monotonic()
         while status[2] and not shutdown_requested[0]:    # wait and idle
+            if config['json_status']:
+                print('TRUSDX_STATUS ' + json.dumps(diagnostic_snapshot(), allow_nan=False), flush=True)
             # display some stats every 1 seconds
             #log(f"{int(time.monotonic()-ts)} buf: {len(buf)}")
             time.sleep(1)
@@ -1078,6 +1155,11 @@ def build_parser():
     """Command-line options (also used by tests/, which call build_parser().parse_args([]) for the defaults)."""
     parser = argparse.ArgumentParser(description=f"{DRIVER_NAME} (audio + CAT over USB, based on trusdx-audio)", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("-v", "--verbose", action="store_true", default=False, help="increase verbosity")
+    parser.add_argument("--max-duty-percent", type=percent, default=100.0, help="optional rolling TX duty budget; 100 disables this extra guard")
+    parser.add_argument("--duty-window", type=positive_float, default=600.0, help="rolling duty measurement window in seconds")
+    parser.add_argument("--min-rx-seconds", type=nonnegative_float, default=0.0, help="optional minimum cooldown after TX")
+    parser.add_argument("--max-clip-percent", type=percent, default=100.0, help="optional TX clipping trip after one second of samples; 100 disables")
+    parser.add_argument("--json-status", action="store_true", help="emit local JSON diagnostic snapshots on stdout each second")
     parser.add_argument("--max-tx-seconds", type=positive_float, default=150.0, metavar="SECONDS", help="software TX duration limit (allows normal ~111 s WSPR; not a hardware interlock)")
     parser.add_argument("--receive-only", action="store_true", help="refuse driver-initiated TX and TX/KY CAT commands (not a hardware transmit interlock)")
     parser.add_argument("--vox", action="store_true", default=False, help="VOX audio-triggered PTT (Linux only)")
@@ -1101,6 +1183,19 @@ def build_parser():
     parser.add_argument("--tx-gain", type=positive_float, default=1.0, metavar="X", help="scale TX audio before it goes to the trx (2 = +6 dB; louder audio clips at full scale)")
     parser.add_argument("--reset-after-tx", action="store_true", default=False, help="after every TX switch the trx's audio streaming off and on (;UA0; ;UA2; ;RX;); try this if RX audio stays broken after a transmission")
     return parser
+
+def nonnegative_float(s):
+    v = float(s)
+    if not math.isfinite(v) or v < 0:
+        raise argparse.ArgumentTypeError("must be finite and nonnegative")
+    return v
+
+
+def percent(s):
+    v = positive_float(s)
+    if v > 100: raise argparse.ArgumentTypeError("must be at most 100")
+    return v
+
 
 def positive_float(s):
     v = float(s)

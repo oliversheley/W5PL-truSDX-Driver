@@ -575,6 +575,68 @@ class TxWatchdog(unittest.TestCase):
         self.assertTrue(self.m.tx_lockout[0])
 
 
+class StationProtection(unittest.TestCase):
+    def setUp(self):
+        self.m = load_driver(max_duty_percent=20.0, duty_window=600.0)
+        self.radio = FakeRadio(streaming=True)
+        self.addCleanup(self.radio.close)
+        self.cat = FakeCat()
+        self.m.rx_seen_ts[0] = time.monotonic()
+
+    def test_rolling_budget_excludes_expired_intervals(self):
+        self.m.tx_history.extend([(100, 200), (450, 480)])
+        self.assertEqual(self.m.tx_used_seconds(750, 600), 80)
+        self.assertEqual(self.m.tx_used_seconds(1100, 600), 0)
+
+    def test_duty_trip_and_reconnect_persistence(self):
+        now = time.monotonic()
+        self.m.tx_history.append((now - 150, now - 40))
+        self.m.start_tx(self.radio, None, "test")
+        self.assertTrue(self.radio.tx)
+        self.assertTrue(self.m.check_tx_watchdog(self.radio, None, self.cat, now + 11))
+        self.assertFalse(self.radio.tx)
+        self.m.reset_connection_state()
+        self.assertTrue(self.m.tx_history)
+        self.assertTrue(self.m.tx_lockout[0])
+
+    def test_cooldown_and_budget_refuse_key(self):
+        self.m.config["min_rx_seconds"] = 30
+        self.m.last_tx_end[0] = time.monotonic()
+        self.m.start_tx(self.radio, None, "test")
+        self.assertFalse(self.radio.tx)
+        self.m.config["min_rx_seconds"] = 0
+        now = time.monotonic()
+        self.m.tx_history.append((now - 150, now - 20))
+        self.m.start_tx(self.radio, None, "test")
+        self.assertFalse(self.radio.tx)
+
+    def test_clipping_guard(self):
+        self.m.config["max_clip_percent"] = 2
+        self.m.start_tx(self.radio, None, "test")
+        self.m.TX_LEVEL[:] = [40000, 300, 11000]
+        self.assertTrue(self.m.check_tx_watchdog(self.radio, None, self.cat))
+        self.assertFalse(self.radio.tx)
+
+    def test_unknown_hardware_metrics_are_not_fabricated(self):
+        self.m.reply_cache[b"FA"] = b"FA00007038600;"
+        self.m.reply_cache[b"MD"] = b"MD2;"
+        out = self.m.diagnostic_snapshot()
+        self.assertEqual(out["frequency_hz_cached"], 7038600)
+        self.assertEqual(out["mode_cached"], "2")
+        self.assertEqual(out["state"], "RX_STREAMING")
+        for field in ("swr", "voltage", "rf_power_w", "firmware"):
+            self.assertIsNone(out[field])
+
+    def test_uncertain_tx_interval_survives_reconnect(self):
+        self.m.start_tx(self.radio, None, "test")
+        started = self.m.tx_started_at[0]
+        self.assertFalse(self.m.emergency_unkey(None))
+        self.m.reset_connection_state()
+        self.assertEqual(self.m.tx_started_at[0], started)
+        self.assertTrue(self.m.emergency_unkey(self.radio))
+        self.assertIsNone(self.m.tx_started_at[0])
+        self.assertTrue(self.m.tx_history)
+
 class StreamingRecovery(unittest.TestCase):
     def key_and_unkey(self, st, seconds=0.5):
         st.cat.send(b"TX0;")
