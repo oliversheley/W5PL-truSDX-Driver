@@ -2,6 +2,9 @@
 # Builds "truSDX.app": the SwiftUI front end plus the bundled Rust engine. Requires macOS 13+ and Xcode command line tools.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# A fresh rustup install only updates PATH for new shells.
+if ! command -v cargo >/dev/null && [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
+command -v cargo >/dev/null || { echo "Rust is not installed: see https://rustup.rs"; exit 1; }
 cargo build --locked --release
 APP="build/truSDX.app"
 rm -rf "$APP"
