@@ -118,8 +118,7 @@ enum Lookup {
     static func callook(_ call: String) async -> CallInfo? {
         // For portable calls (W5XYZ/P, VE3/W5XYZ) use the longest part, which is the licensed call.
         let parts: [String] = call.components(separatedBy: "/")
-        var base: String = call
-        for p in parts where p.count > base.count || base == call { if p.count >= (parts.map { $0.count }.max() ?? 0) { base = p } }
+        let base: String = parts.max(by: { (a: String, b: String) -> Bool in a.count < b.count }) ?? call
         guard let url = URL(string: "https://callook.info/\(base.uppercased())/json") else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
