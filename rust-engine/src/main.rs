@@ -550,6 +550,10 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner
         }
     }
     ws.get_mut().arm(Duration::from_millis(5),Duration::from_millis(100));
+    // Engine shutting down (not replaced by a newer client): tell the client the radio is off. WSJT-X ignores a
+    // closed socket and would keep showing a dead link; "stop;" makes it report a rig failure, retry once, and
+    // offer Retry, so it reconnects when the engine is back.
+    if stopped(stop) { let _=ws.send(Message::Text("stop;".into())); }
     let _=ws.close(None);
     Ok(())
 }
@@ -757,7 +761,7 @@ fn run(o:Options)->Result<()> {
     }) };
     // Time limit is managed independently so a connected client cannot defeat it.
     let timer=o.seconds.map(|secs| { let stop=stop.clone(); thread::spawn(move|| { while !stopped(&stop) && started.elapsed()<Duration::from_secs(secs) { thread::sleep(Duration::from_millis(50)); } stop.store(true,Ordering::Relaxed); }) });
-    serve_tci(&listener,o.hz,&shared,&stop);
+    serve_tci(listener,o.hz,&shared,&stop);
     let result=worker.join().map_err(|_|"radio worker panicked")?;
     if let Some(t)=timer { let _=t.join(); }
     status_worker.join().map_err(|_|"status worker panicked")?;
@@ -765,7 +769,7 @@ fn run(o:Options)->Result<()> {
 }
 /// Accept TCI clients until the engine stops. The newest client wins: the previous session notices within one
 /// read slice and cleans up before the new one starts.
-fn serve_tci(listener:&TcpListener,hz:u64,shared:&Arc<Mutex<Rx>>,stop:&Arc<AtomicBool>) {
+fn serve_tci(listener:TcpListener,hz:u64,shared:&Arc<Mutex<Rx>>,stop:&Arc<AtomicBool>) {
     let mut session_id=0u64;
     let owner=Arc::new(AtomicU64::new(0));
     let mut session:Option<thread::JoinHandle<()>>=None;
@@ -784,6 +788,7 @@ fn serve_tci(listener:&TcpListener,hz:u64,shared:&Arc<Mutex<Rx>>,stop:&Arc<Atomi
 
     }
     stop.store(true,Ordering::Relaxed);
+    drop(listener);   // refuse new connections before the session says "stop;", so a retry finds nothing half-alive
     if let Some(s)=session.take() { let _=s.join(); }
 }
 fn main()->Result<()> {
@@ -1303,7 +1308,7 @@ mod tx_end_to_end {
         let stop=Arc::new(AtomicBool::new(false));
         let listener=TcpListener::bind(("127.0.0.1",0)).unwrap(); listener.set_nonblocking(true).unwrap();
         let addr=listener.local_addr().unwrap();
-        let server={ let (sh,st)=(shared.clone(),stop.clone()); thread::spawn(move||serve_tci(&listener,14_074_000,&sh,&st)) };
+        let server={ let (sh,st)=(shared.clone(),stop.clone()); thread::spawn(move||serve_tci(listener,14_074_000,&sh,&st)) };
         let connect=|| {
             let stream=TcpStream::connect(addr).unwrap(); stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let (mut ws,_)=tungstenite::client(format!("ws://{addr}"),stream).unwrap();
@@ -1324,7 +1329,13 @@ mod tx_end_to_end {
         let mut answered=false;
         for _ in 0..20 { if let Ok(Message::Text(m))=second.read() { if m.as_str()=="vfo:0,0,14074000;" { answered=true; break; } } }
         assert!(answered,"new session answers commands");
-        let _=second.close(None); stop.store(true,Ordering::Relaxed); server.join().unwrap();
+        // Engine stopping: the client is told the radio is off, and nothing answers on the port afterwards.
+        stop.store(true,Ordering::Relaxed);
+        let mut told=false;
+        for _ in 0..200 { match second.read() { Ok(Message::Text(m)) if m.as_str()=="stop;"=>{ told=true; break; }, Ok(_)=>{}, Err(_)=>break } }
+        assert!(told,"client not told the engine stopped");
+        server.join().unwrap();
+        assert!(TcpStream::connect(addr).is_err(),"listener still open after stop");
     }
     #[test] fn app_tuning_reaches_the_radio_and_the_tci_client_but_never_while_keyed() {
         let mut st=Station::start(7_074_000,Some(License::Extra),Duration::from_secs(150));
