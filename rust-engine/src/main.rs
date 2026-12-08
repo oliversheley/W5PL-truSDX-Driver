@@ -4,12 +4,30 @@ use trusdx_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Res
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
 type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
 const BLOCK:usize=960;
-struct Rx { queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64 }
+const PREFILL:usize=3*BLOCK;
+const MAX_QUEUE:usize=12*BLOCK;
+struct Rx { queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64, primed:bool, epoch:u64, source_epoch:u64, rate_start:Option<Instant>, rate_samples:u64 }
 impl Rx {
-    fn new()->Self { Self {queue:AudioQueue::new(24000),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0} }
+    fn new()->Self { Self {queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0} }
+    fn set_streaming(&mut self, active:bool) {
+        self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear();
+    }
     fn frame(&mut self)->Vec<u8> {
-        if self.last.map_or(true,|t|t.elapsed()>Duration::from_millis(500)) { self.queue.clear(); }
-        let mut samples=[0.0;BLOCK]; self.queue.fill(&mut samples); tci_rx_frame(&samples).expect("finite bounded samples")
+        if self.last.is_none_or(|t|t.elapsed()>Duration::from_millis(500)) {
+            self.queue.clear(); self.primed=false;
+        }
+        let mut samples=[0.0;BLOCK];
+        if !self.primed && self.queue.len()>=PREFILL { self.primed=true; }
+        if self.primed {
+            self.queue.fill(&mut samples);
+            if self.queue.is_empty() { self.primed=false; }
+        } else { self.queue.waiting+=BLOCK as u64; }
+        tci_rx_frame(&samples).expect("finite bounded samples")
+    }
+    fn observed_rate(&self)->Option<f64> {
+        let (start,last)=(self.rate_start?,self.last?);
+        let duration=last.saturating_duration_since(start).as_secs_f64();
+        if duration>=5.0 && last.elapsed()<Duration::from_millis(500) { Some(self.rate_samples as f64/duration) } else { None }
     }
 }
 struct Options { port:Option<String>, simulate:bool, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64>, capture:Option<String> }
@@ -38,7 +56,12 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
 fn stopped(stop:&AtomicBool)->bool { stop.load(Ordering::Relaxed) }
 fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     let mut rx=shared.lock().expect("RX mutex");
-    if rx.last.map_or(true,|t|t.elapsed()>Duration::from_millis(500)) { rx.queue.clear(); resample.reset(); }
+    if bytes.is_empty() { return; }
+    let now=Instant::now();
+    if rx.last.is_none_or(|t|now.saturating_duration_since(t)>Duration::from_millis(500)) {
+        rx.queue.clear(); rx.primed=false; resample.reset(); rx.rate_start=Some(now); rx.rate_samples=0;
+    } else { rx.rate_samples+=bytes.len() as u64; }
+    if rx.epoch!=rx.source_epoch { resample.reset(); rx.source_epoch=rx.epoch; }
     if rx.streaming {
         resample.push(bytes,|s|rx.queue.push(std::iter::once(s)));
     } else {
@@ -46,7 +69,7 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
         resample.reset();
     }
     rx.samples+=bytes.len() as u64;
-    rx.last=Some(Instant::now());
+    rx.last=Some(now);
 }
 fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBool,capture_path:Option<String>)->Result<()> {
     let mut capture=match capture_path { Some(p)=>Some(Capture::new(std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(p)?),MAX_CAPTURE)),None=>None };
@@ -56,8 +79,10 @@ fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBo
         .flow_control(serialport::FlowControl::None).dtr_on_open(true)
         .timeout(Duration::from_millis(100)).open()?;
     serial.write_request_to_send(false)?;
+    serial.write_data_terminal_ready(true)?;
     for _ in 0..30 { if stopped(stop) { return Ok(()); } thread::sleep(Duration::from_millis(100)); }
     // Manually configure USB and dial on radio. Do not change frequency/mode or EEPROM.
+    let operation=(|| -> Result<()> {
     serial.write_all(b";UA2;")?;
     shared.lock().unwrap().connected=true;
     let mut parser=Parser::new(framing);
@@ -67,6 +92,7 @@ fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBo
     let mut retries=0u8;
     while !stopped(stop) {
         match serial.read(&mut buf) {
+            Ok(0)=>thread::sleep(Duration::from_millis(1)),
             Ok(n)=>{
               if let Some(c)=capture.as_mut() { c.append(&buf[..n])?; }
               for event in parser.feed(&buf[..n],false) {
@@ -90,9 +116,17 @@ fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBo
             last_retry=Instant::now();
         }
     }
-    // Stop RX stream, not a TX/RF confirmation.
-    serial.write_all(b";UA0;")?;
-    if let Some(c)=capture { let count=c.len(); c.into_inner().flush()?; println!("Captured {count} raw bytes"); }
+    Ok(())
+    })();
+    // Attempt stream cleanup even on read/capture/retry errors. No RF-off claim.
+    let cleanup=serial.write_all(b";UA0;");
+    if let Err(ref e)=cleanup { eprintln!("RX stream stop failed: {e}"); }
+    let capture_result=if let Some(c)=capture {
+        let count=c.len(); let result=c.into_inner().flush(); println!("Captured {count} raw bytes"); result
+    } else { Ok(()) };
+    operation?;
+    cleanup?;
+    capture_result?;
     Ok(())
 }
 fn simulated(rate:u32,shared:&Mutex<Rx>,stop:&AtomicBool) {
@@ -112,14 +146,14 @@ fn simulated(rate:u32,shared:&Mutex<Rx>,stop:&AtomicBool) {
 }
 struct SessionCleanup<'a>(&'a Mutex<Rx>);
 impl Drop for SessionCleanup<'_> {
-    fn drop(&mut self) { if let Ok(mut rx)=self.0.lock() { rx.streaming=false; rx.queue.clear(); } }
+    fn drop(&mut self) { if let Ok(mut rx)=self.0.lock() { rx.set_streaming(false); } }
 }
 fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool)->Result<()> {
     let _cleanup=SessionCleanup(shared);
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_millis(250)))?;
     stream.set_nodelay(true)?;
-    let cfg=WebSocketConfig::default().max_message_size(Some(4096)).max_frame_size(Some(4096));
+    let cfg=WebSocketConfig::default().read_buffer_size(8192).write_buffer_size(0).max_write_buffer_size(32768).max_message_size(Some(4096)).max_frame_size(Some(4096));
     let mut ws=accept_hdr_with_config(stream,|req:&Request,response:Response| {
         if req.headers().contains_key("origin") {
             let err=tungstenite::http::Response::builder().status(403).body(Some("Browser origin refused".into())).unwrap();
@@ -128,16 +162,16 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool)->Res
     },Some(cfg)).map_err(|e|format!("handshake: {e}"))?;
     ws.get_mut().set_read_timeout(Some(Duration::from_millis(5)))?;
     let mut s=Session::new(hz);
-    { let mut rx=shared.lock().unwrap(); rx.streaming=false; rx.queue.clear(); }
+    { let mut rx=shared.lock().unwrap(); rx.set_streaming(false); }
     for msg in s.initial() { ws.send(Message::Text(msg.into()))?; }
     let mut deadline=Instant::now();
     while !stopped(stop) {
         match ws.read() {
             Ok(Message::Text(msg))=>{
-                let was_streaming=s.streaming;
+                let old_epoch=s.epoch;
                 for reply in s.commands(msg.as_str()) { ws.send(Message::Text(reply.into()))?; }
-                if was_streaming != s.streaming {
-                    let mut rx=shared.lock().unwrap(); rx.streaming=s.streaming; rx.queue.clear();
+                if old_epoch != s.epoch {
+                    let mut rx=shared.lock().unwrap(); rx.set_streaming(s.streaming);
                     deadline=Instant::now();
                 }
             },
@@ -152,7 +186,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool)->Res
             if s.streaming { let frame=shared.lock().unwrap().frame(); ws.send(Message::Binary(frame.into()))?; }
             else { shared.lock().unwrap().queue.clear(); }
             deadline+=Duration::from_millis(20);
-            if deadline<now { deadline=now+Duration::from_millis(20); }
+            if deadline<now { deadline=now+Duration::from_millis(20); shared.lock().unwrap().primed=false; }
         }
     }
     let _=ws.close(None);
@@ -182,7 +216,7 @@ fn run(o:Options)->Result<()> {
         while !stopped(&status_stop) {
             let line={ let rx=status_shared.lock().unwrap();
               let fresh=rx.last.map_or(false,|t|t.elapsed()<Duration::from_millis(500));
-              format!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing) };
+              format!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={} prefill_silence={} observed_hz={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.observed_rate().map_or("unknown".to_string(),|v|format!("{v:.2}"))) };
             println!("{line}");
             for _ in 0..10 { if stopped(&status_stop) {break;} thread::sleep(Duration::from_millis(100)); }
         }
@@ -282,8 +316,21 @@ mod tests {
         push_audio(&shared,&mut r,&[128;100]);
         assert!(!shared.lock().unwrap().queue.is_empty());
     }
+    #[test] fn prefill_preserves_audio_and_session_reset() {
+        let mut r=Rx::new(); r.last=Some(Instant::now()); r.set_streaming(true);
+        r.queue.push([0.5;BLOCK]);
+        assert!(r.frame()[64..].iter().all(|b|*b==0)); assert_eq!(r.queue.len(),BLOCK);
+        r.queue.push([0.5;2*BLOCK]); assert!(r.frame()[64..].iter().any(|b|*b!=0));
+        assert_eq!(r.queue.len(),2*BLOCK); assert!(r.primed);
+        r.set_streaming(false); r.set_streaming(true);
+        assert!(r.queue.is_empty()); assert!(!r.primed);
+    }
+    #[test] fn empty_chunk_is_not_fresh_audio() {
+        let shared=Mutex::new(Rx::new()); let mut resampler=Resampler::new(7812,48000).unwrap();
+        push_audio(&shared,&mut resampler,&[]); assert!(shared.lock().unwrap().last.is_none());
+    }
     #[test] fn stale_frame_is_silence() {
         let mut r=Rx::new(); r.queue.push([0.5;960]); r.last=Some(Instant::now()-Duration::from_secs(1));
-        let f=r.frame(); assert!(f[64..].iter().all(|x|*x==0)); assert_eq!(r.queue.missing,960);
+        let f=r.frame(); assert!(f[64..].iter().all(|x|*x==0)); assert_eq!(r.queue.missing,0); assert_eq!(r.queue.waiting,960);
     }
 }

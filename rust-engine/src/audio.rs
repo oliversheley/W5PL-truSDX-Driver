@@ -1,10 +1,10 @@
 //! Bounded audio queue and stateful nominal-rate interpolation.
 use std::collections::VecDeque;
-pub struct AudioQueue { samples: VecDeque<f32>, capacity: usize, pub dropped: u64, pub missing: u64 }
+pub struct AudioQueue { samples: VecDeque<f32>, capacity: usize, pub dropped: u64, pub missing: u64, pub waiting: u64 }
 impl AudioQueue {
     pub fn new(capacity: usize) -> Self {
         assert!(capacity > 0);
-        Self { samples: VecDeque::with_capacity(capacity), capacity, dropped: 0, missing: 0 }
+        Self { samples: VecDeque::with_capacity(capacity), capacity, dropped: 0, missing: 0, waiting: 0 }
     }
     pub fn push(&mut self, samples: impl IntoIterator<Item=f32>) {
         for s in samples {
