@@ -116,14 +116,24 @@ struct CallInfo: Equatable { var name: String; var location: String; var grid: S
 
 enum Lookup {
     static func callook(_ call: String) async -> CallInfo? {
-        let base = call.split(separator: "/").max(by: { $0.count < $1.count }).map(String.init) ?? call
+        // For portable calls (W5XYZ/P, VE3/W5XYZ) use the longest part, which is the licensed call.
+        let parts: [String] = call.components(separatedBy: "/")
+        var base: String = call
+        for p in parts where p.count > base.count || base == call { if p.count >= (parts.map { $0.count }.max() ?? 0) { base = p } }
         guard let url = URL(string: "https://callook.info/\(base.uppercased())/json") else { return nil }
-        var req = URLRequest(url: url); req.timeoutInterval = 10
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], (j["status"] as? String) == "VALID" else { return nil }
-        let addr = j["address"] as? [String: Any]; let loc = j["location"] as? [String: Any]; let cur = j["current"] as? [String: Any]
-        return CallInfo(name: (j["name"] as? String ?? "").capitalized, location: addr?["line2"] as? String ?? "",
-                        grid: loc?["gridsquare"] as? String ?? "", licence: (cur?["operClass"] as? String ?? "").capitalized)
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return nil }
+        guard let object = try? JSONSerialization.jsonObject(with: data), let j = object as? [String: Any] else { return nil }
+        guard let status = j["status"] as? String, status == "VALID" else { return nil }
+        let addr: [String: Any] = j["address"] as? [String: Any] ?? [:]
+        let loc: [String: Any] = j["location"] as? [String: Any] ?? [:]
+        let cur: [String: Any] = j["current"] as? [String: Any] ?? [:]
+        let name: String = (j["name"] as? String) ?? ""
+        let line2: String = (addr["line2"] as? String) ?? ""
+        let grid: String = (loc["gridsquare"] as? String) ?? ""
+        let licence: String = (cur["operClass"] as? String) ?? ""
+        return CallInfo(name: name.capitalized, location: line2, grid: grid, licence: licence.capitalized)
     }
 }
 
