@@ -24,6 +24,10 @@ echo "SDK: $SDK; plugin options: ${PLUGINS[*]:-none}"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-macos14.0" -sdk "$SDK" ${PLUGINS[@]+"${PLUGINS[@]}"} \
     macos/App.swift macos/Model.swift macos/Services.swift macos/Views.swift macos/WorldLand.swift -o "$APP/Contents/MacOS/BeerWave"
 cp target/release/beerwave-engine "$APP/Contents/MacOS/beerwave-engine"
+# App icon: the asset catalog's PNGs already use iconutil's names.
+ICONSET="$(mktemp -d)/AppIcon.iconset"; mkdir -p "$ICONSET" "$APP/Contents/Resources"
+cp macos/Assets.xcassets/AppIcon.appiconset/icon_*.png "$ICONSET/"
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns" || echo "iconutil failed; building without an icon"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -33,6 +37,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>BeerWave</string>
 <key>CFBundleDisplayName</key><string>BeerWave</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundleVersion</key><string>4</string>
 <key>CFBundleShortVersionString</key><string>0.4.0</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>

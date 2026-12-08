@@ -338,14 +338,42 @@ struct LogPanel: View {
 
 // MARK: - Top bar and status bar
 
+/// The BeerWave mark ("Foam Peak"): a spectrum trace whose signal peak is a glass of beer with a head of foam.
+/// Drawn as vectors on a 100 x 100 grid, so it is sharp at any size; the app icon is the same drawing.
+struct BeerWaveLogo: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let k = min(size.width, size.height) / 100
+            func p(_ x: Double, _ y: Double) -> CGPoint { CGPoint(x: x * k, y: y * k) }
+            let tile = Path(roundedRect: CGRect(x: 0, y: 0, width: 100 * k, height: 100 * k), cornerRadius: 22.5 * k, style: .continuous)
+            ctx.fill(tile, with: .linearGradient(Gradient(colors: [Color(red: 0.04, green: 0.07, blue: 0.19), Color(red: 0.11, green: 0.31, blue: 0.69)]),
+                                                 startPoint: p(50, 0), endPoint: p(50, 100)))
+            var trace = Path()
+            let pts: [(Double, Double)] = [(10, 76), (22, 76), (25, 72), (28, 76), (33, 74), (39, 40), (61, 40), (67, 74), (72, 76), (75, 71), (78, 76), (90, 76)]
+            trace.move(to: p(pts[0].0, pts[0].1)); for q in pts.dropFirst() { trace.addLine(to: p(q.0, q.1)) }
+            ctx.stroke(trace, with: .color(Theme.cyan), style: StrokeStyle(lineWidth: 3.5 * k, lineCap: .round, lineJoin: .round))
+            var glass = Path(); glass.move(to: p(39, 40)); glass.addLine(to: p(61, 40)); glass.addLine(to: p(67, 76)); glass.addLine(to: p(33, 76)); glass.closeSubpath()
+            ctx.fill(glass, with: .linearGradient(Gradient(colors: [Color(red: 1, green: 0.79, blue: 0.30), Color(red: 0.91, green: 0.51, blue: 0.05)]),
+                                                  startPoint: p(50, 40), endPoint: p(50, 76)))
+            let foam = Color(red: 1, green: 0.97, blue: 0.90)
+            for (x, y, r) in [(42.0, 38.0, 7.0), (50.5, 33.0, 8.5), (59.0, 38.0, 7.0)] {
+                ctx.fill(Path(ellipseIn: CGRect(x: (x - r) * k, y: (y - r) * k, width: 2 * r * k, height: 2 * r * k)), with: .color(foam))
+            }
+            ctx.fill(Path(roundedRect: CGRect(x: 36 * k, y: 37 * k, width: 28 * k, height: 7 * k), cornerRadius: 3.5 * k), with: .color(foam))
+        }
+        .accessibilityLabel("BeerWave")
+    }
+}
+
 struct TopBar: View {
     @Bindable var e: Engine
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: 26, weight: .semibold))
-                .foregroundStyle(LinearGradient(colors: [Theme.cyan, Theme.blue], startPoint: .top, endPoint: .bottom))
+            BeerWaveLogo().frame(width: 38, height: 38)
             VStack(alignment: .leading, spacing: 2) {
-                Text("BeerWave v\(String(Engine.version.prefix(3)))").font(.system(size: 17, weight: .bold))
+                (Text("Beer").foregroundColor(.white) + Text("Wave").foregroundColor(Theme.amber)
+                 + Text("  v\(String(Engine.version.prefix(3)))").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text2))
+                    .font(.system(size: 18, weight: .bold))
                 Text("for (tr)uSDX / nG  ·  FT8  ·  WSPR  ·  JS8Call  ·  TCI").font(.system(size: 11)).foregroundStyle(Theme.text2)
             }
             .fixedSize()
