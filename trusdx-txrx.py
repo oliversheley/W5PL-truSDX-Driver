@@ -91,6 +91,9 @@ TX_LEVEL = [0, 0, 0]   # this transmission's TX audio: [peak after --tx-gain, cl
 start_ts = [time.monotonic()]  # driver start, the watchdog waits a few seconds after startup
 RUN_GEN = [0]      # incremented on every run()/reconnect; threads from an older run exit
 shutdown_requested = [False]  # process termination, distinct from a reconnect
+tx_started_at = [None]  # monotonic timestamp before first TX write
+tx_lockout = [False]  # watchdog trip requires an explicit RX or process restart
+tx_cat_session = [None]  # TCP session that initiated CAT PTT
 tx_may_be_keyed = [False]  # conservative latch: set before writing TX0, clear only after sending RX
 tx_broken = [False]  # set when the trx answers E; during TX (left audio mode): stop sending TX audio
 reply_cache = {}  # last trx reply per CAT command (b'IF' -> b'IF...;'), answers hamlib polls during TX
@@ -345,12 +348,12 @@ def step_stream_reset(ser, now):
     unkey_ts[0] = time.monotonic()   # filters stray ?;/UA replies and answers polls from cache while the trx settles
     if not reset_seq[0]: log("I: streaming reset done: ;UA0; ;UA; ;RX;")
 
-def start_tx(ser, pastream, why):
+def start_tx(ser, pastream, why, cat_session=None):
     """Key the trx for CAT-streamed TX audio. Shared by CAT, RTS/DTR and VOX PTT."""
     wait = 3.0 if config['serial_url'] else 1.0      # over the network RX audio can pause for a second on Wi-Fi
     if shutdown_requested[0] or not status[2]: return
-    if config['receive_only']:
-        print(f"WARNING: TX refused (--receive-only, {why})", file=sys.stderr)
+    if config['receive_only'] or tx_lockout[0] or tx_may_be_keyed[0] or status[0]:
+        log(f"TX refused (receive-only, watchdog lockout, or uncertain/active TX; {why})")
         return
     if not rx_seen_ts[0] or time.monotonic() - rx_seen_ts[0] > wait:
         # trx not streaming: TX0 would key it without TX audio mode (E; flood, stuck). Re-enable first.
@@ -365,6 +368,8 @@ def start_tx(ser, pastream, why):
             print(f"{datetime.datetime.utcnow()} WARNING: not keying the (tr)uSDX: it is not streaming audio (TX refused, {why})")
             return
     if shutdown_requested[0] or not status[2]: return
+    tx_started_at[0] = time.monotonic()
+    tx_cat_session[0] = cat_session
     tx_may_be_keyed[0] = True  # a partial write or failed flush can still key the physical radio
     ser.write(b"TX0;")   # only TX0 takes TX audio over the CAT stream (plain TX; makes the trx flood "E;")
     ser.flush()
@@ -405,6 +410,8 @@ def stop_tx(ser, pastream, why):
     ser.write(b";RX;")
     ser.flush()
     tx_may_be_keyed[0] = False  # command sent, not proof of RF state; existing RX watchdog still applies
+    tx_started_at[0] = None
+    tx_cat_session[0] = None
     if not net: time.sleep(0.1)
     ser.write(b";" + ua_cmd())           # trx drops RX streaming after TX: re-enable it
     ser.flush()
@@ -436,7 +443,31 @@ def emergency_unkey(ser):
               "Check the radio and switch it off if necessary.", file=sys.stderr, flush=True)
         return False
     tx_may_be_keyed[0] = False
+    tx_started_at[0] = None
+    tx_cat_session[0] = None
     print("Driver stopping while radio may be transmitting: sent RX; (RF state not verified)")
+    return True
+
+
+def check_tx_watchdog(ser, pastream, cat, now=None):
+    """Called by the sole serial writer. Cannot interrupt a blocked native/serial call."""
+    if not (status[0] or tx_may_be_keyed[0]):
+        return False
+    now = time.monotonic() if now is None else now
+    reason = None
+    if tx_started_at[0] is not None and now - tx_started_at[0] >= config['max_tx_seconds']:
+        reason = "maximum TX duration exceeded"
+    elif tx_cat_session[0] is not None and tx_cat_session[0] != cat.session_token():
+        reason = "TCP CAT client disconnected or replaced"
+    elif tx_broken[0]:
+        reason = "radio reported TX audio mode failure"
+    if reason is None:
+        return False
+    tx_lockout[0] = True
+    after_tx.clear()
+    print(f"WARNING: {reason}; sending RX and locking out TX until explicit RX/reset.",
+          file=sys.stderr, flush=True)
+    stop_tx(ser, pastream, reason)
     return True
 
 
@@ -478,7 +509,10 @@ def handle_cat(pastream, ser, cat):
         if not status[3]:
             status[3] = True
             log("CAT interface active")
+        session = cat.session_token() if isinstance(cat, TcpCat) else None
         d = cat.read_until(b";")
+        if isinstance(cat, TcpCat) and (session is None or session != cat.session_token()):
+            return
         if not d.endswith(b";"):
             log("Incomplete CAT command discarded")
             return
@@ -495,6 +529,7 @@ def handle_cat(pastream, ser, cat):
             # audio, so it looks exactly like a crashed one; beta 2026-11-08 then held RX; back (stuck keyed).
             log(f"I: {d}")
             stop_tx(ser, pastream, "CAT")
+            tx_lockout[0] = False  # explicit RX from the controlling application
             return
         if (d == b'IF;' and not status[0] and not config['forward_if'] and b'IF' in reply_cache
                 and b'FA' in reply_cache and b'MD' in reply_cache):
@@ -581,7 +616,7 @@ def handle_cat(pastream, ser, cat):
         if d.startswith(b"TX"):
             # hamlib sends plain "TX;" (or TX1;); start_tx always uses TX0 (TX audio over CAT stream)
             log(f"I: {d}")
-            start_tx(ser, pastream, "CAT" if d == b"TX0;" else f"CAT {d} -> TX0")
+            start_tx(ser, pastream, "CAT" if d == b"TX0;" else f"CAT {d} -> TX0", cat_session=session)
             return
         log(f"I: {d}")
         ser.write(d)                # fwd data on CAT port to trx
@@ -591,7 +626,9 @@ def transmit_audio_via_serial(pastream, ser, cat, gen=None):
     try:
         log("transmit_audio_via_serial_cat")
         while alive(gen):
+            if check_tx_watchdog(ser, pastream, cat): continue
             handle_cat(pastream, ser, cat)
+            if check_tx_watchdog(ser, pastream, cat): continue
             if not alive(gen): break
             if(platform == "win32" and not config['receive_only'] and not config['no_rtsdtr'] and not config['cat_tcp']): handle_rts_dtr(ser, cat, pastream)
             # fix: streaming watchdog. The trx falls out of CAT streaming (after TX, or when a UA command is
@@ -647,10 +684,10 @@ def transmit_audio_via_serial(pastream, ser, cat, gen=None):
             elif outage[0] and not trx_silent(now):
                 if trx_down_logged[0]: print(f"{datetime.datetime.utcnow()} (tr)uSDX responding again")
                 ua_gap[0] = 1.0; trx_down_logged[0] = False; ua_tries[0] = 0; outage[0] = False
-            if (status[0] or (config['vox'] and not config['receive_only'])) and pastream.get_read_available() > 0:    # in TX mode, and audio available
+            if (status[0] or (config['vox'] and not config['receive_only'])) and pastream.get_read_available() >= audio_tx_rate // 50:    # read only a complete 20 ms block
                 samples = pastream.read(audio_tx_rate // 50, exception_on_overflow = False)   # fix: 20 ms pieces, evenly spaced (was 512-sample bursts)
                 samples8 = encode_tx(samples, config['tx_gain'])   # 16 -> 8 bits, --tx-gain, no ';' in the stream
-                if alive(gen) and status[0] and not tx_broken[0]: ser.write(samples8)
+                if alive(gen) and not check_tx_watchdog(ser, pastream, cat) and status[0] and not tx_broken[0]: ser.write(samples8)
                 if alive(gen) and config['vox'] and not config['receive_only']: handle_vox(samples8, ser)
             else:
                 time.sleep(0.001)
@@ -672,6 +709,7 @@ class TcpCat:
         self.srv.bind(("127.0.0.1", port))
         self.srv.listen(2)
         self.conn, self.buf, self.cv = None, bytearray(), threading.Condition()
+        self.session = 0
         self.cts = self.dsr = False          # no RTS/DTR PTT over TCP: use PTT = CAT
         threading.Thread(target=self._accept, daemon=True).start()
     def _accept(self):
@@ -680,8 +718,12 @@ class TcpCat:
             c.setsockopt(self.socket.IPPROTO_TCP, self.socket.TCP_NODELAY, 1)
             with self.cv:
                 old, self.conn = self.conn, c
+                self.session += 1
                 self.buf.clear()
+                self.cv.notify_all()
             if old:
+                try: old.shutdown(self.socket.SHUT_RDWR)
+                except OSError: pass
                 try: old.close()
                 except OSError: pass
             print(f"{datetime.datetime.utcnow()} CAT client connected from {a[0]}:{a[1]}")
@@ -693,6 +735,9 @@ class TcpCat:
             if not d: break
             with self.cv:
                 if self.conn is c:
+                    if len(self.buf) + len(d) > 8192:
+                        self.buf.clear()
+                        break  # malformed/flooding CAT stream: drop this client
                     self.buf += d
                     self.cv.notify_all()
         with self.cv:
@@ -700,17 +745,20 @@ class TcpCat:
                 self.conn = None
                 self.buf.clear()
                 self.cv.notify_all()
+        try: c.close()
+        except OSError: pass
         log("CAT client disconnected")
+    def session_token(self):
+        with self.cv: return self.session if self.conn is not None else None
     def inWaiting(self):
-        with self.cv: return len(self.buf)
+        with self.cv: return len(self.buf) if b';' in self.buf else 0
     @property
     def in_waiting(self): return self.inWaiting()
     def read_until(self, expected=b";", size=None):
-        deadline = time.monotonic() + 1.0
         with self.cv:
-            while self.conn is not None and expected not in self.buf and time.monotonic() < deadline: self.cv.wait(0.05)
             i = self.buf.find(expected)
-            n = i + len(expected) if i >= 0 else len(self.buf)
+            if i < 0: return b''  # preserve fragments until a complete command arrives
+            n = i + len(expected)
             d = bytes(self.buf[:n]); del self.buf[:n]
             return d
     def write(self, data):
@@ -755,7 +803,9 @@ def reset_connection_state():
     outage_times.clear()
     reply_cache.clear()
     start_ts[0] = time.monotonic()
-    # tx_may_be_keyed deliberately survives until an RX command has been sent.
+    tx_started_at[0] = None
+    tx_cat_session[0] = None
+    # tx_may_be_keyed and tx_lockout deliberately survive reconnects.
 
 
 def join_worker(worker, timeout=3.0):
@@ -980,6 +1030,7 @@ def build_parser():
     """Command-line options (also used by tests/, which call build_parser().parse_args([]) for the defaults)."""
     parser = argparse.ArgumentParser(description=f"{DRIVER_NAME} (audio + CAT over USB, based on trusdx-audio)", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("-v", "--verbose", action="store_true", default=False, help="increase verbosity")
+    parser.add_argument("--max-tx-seconds", type=positive_float, default=150.0, metavar="SECONDS", help="software TX duration limit (allows normal ~111 s WSPR; not a hardware interlock)")
     parser.add_argument("--receive-only", action="store_true", help="refuse driver-initiated TX and TX/KY CAT commands (not a hardware transmit interlock)")
     parser.add_argument("--vox", action="store_true", default=False, help="VOX audio-triggered PTT (Linux only)")
     parser.add_argument("--unmute", action="store_true", default=False, help="Enable (tr)usdx audio")
@@ -1021,6 +1072,7 @@ if __name__ == '__main__':
         except Exception: pass
     elif sys.stdout.isatty():
         print(f"\033]0;{DRIVER_NAME}\007", end="", flush=True)   # terminal window/tab title
+    print(f"Software TX duration limit: {config['max_tx_seconds']:g} s")
     if config['receive_only']:
         print('Receive-only mode: driver PTT disabled; this is not a hardware interlock.')
     if config['verbose']: print(config)

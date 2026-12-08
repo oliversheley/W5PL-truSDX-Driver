@@ -125,7 +125,7 @@ class FakeCat:
 class FakeAudioIn:
     """TX audio from the app: 20 ms pieces of 16-bit samples, paced like a real input stream."""
     def __init__(self, value=0): self.value = value
-    def get_read_available(self): return 1
+    def get_read_available(self): return 10473 // 50
     def read(self, n, exception_on_overflow=False):
         time.sleep(n / 10473)
         return int(self.value).to_bytes(2, "little", signed=True) * n
@@ -409,6 +409,89 @@ class ReliabilityRegression(unittest.TestCase):
         cat.send(b"TX")
         m.handle_cat(None, radio, cat)
         self.assertNotIn(b"TX", radio.written())
+
+
+class TxWatchdog(unittest.TestCase):
+    def setUp(self):
+        self.m = load_driver()
+        self.radio = FakeRadio(streaming=True)
+        self.addCleanup(self.radio.close)
+        self.cat = FakeCat()
+        self.m.rx_seen_ts[0] = time.monotonic()
+
+    def test_ws_pr_length_does_not_trip_default_limit(self):
+        self.m.start_tx(self.radio, None, "test")
+        t0 = self.m.tx_started_at[0]
+        for offset in (0, 12.64, 30, 60, 110.592, 149.99):
+            self.assertFalse(self.m.check_tx_watchdog(self.radio, None, self.cat, t0 + offset))
+            self.assertTrue(self.radio.tx)
+        self.m.stop_tx(self.radio, None, "test")
+
+    def test_timeout_unkeys_and_requires_explicit_rx(self):
+        self.m.start_tx(self.radio, None, "test")
+        t0 = self.m.tx_started_at[0]
+        self.assertTrue(self.m.check_tx_watchdog(self.radio, None, self.cat, t0 + 151))
+        self.assertFalse(self.radio.tx)
+        self.assertTrue(self.m.tx_lockout[0])
+        self.m.rx_seen_ts[0] = time.monotonic()
+        self.m.start_tx(self.radio, None, "test")
+        self.assertFalse(self.radio.tx)
+        self.cat.send(b"RX;")
+        self.m.handle_cat(None, self.radio, self.cat)
+        self.assertFalse(self.m.tx_lockout[0])
+
+    def test_tcp_disconnect_and_replacement(self):
+        for token in (None, 2):
+            with self.subTest(token=token):
+                self.m.tx_lockout[0] = False
+                self.m.rx_seen_ts[0] = time.monotonic()
+                self.m.start_tx(self.radio, None, "test", cat_session=1)
+                cat = types.SimpleNamespace(session_token=lambda: token)
+                self.assertTrue(self.m.check_tx_watchdog(self.radio, None, cat))
+                self.assertFalse(self.radio.tx)
+                self.assertTrue(self.m.tx_lockout[0])
+
+    def test_radio_audio_error_unkeys(self):
+        self.m.start_tx(self.radio, None, "test")
+        self.m.tx_broken[0] = True
+        self.assertTrue(self.m.check_tx_watchdog(self.radio, None, self.cat))
+        self.assertFalse(self.radio.tx)
+
+    def test_repeated_ptt_does_not_extend_deadline(self):
+        self.m.start_tx(self.radio, None, "test")
+        t0 = self.m.tx_started_at[0]
+        self.m.start_tx(self.radio, None, "test")
+        self.assertEqual(t0, self.m.tx_started_at[0])
+        self.assertEqual(self.radio.written().count(b"TX0;"), 1)
+
+    def test_custom_duration_live_worker(self):
+        m = load_driver(max_tx_seconds=0.4)
+        st = Station(m, FakeRadio(streaming=True))
+        try:
+            self.assertTrue(st.wait(lambda: m.rx_seen_ts[0] > 0, 2))
+            st.cat.send(b"TX0;")
+            self.assertTrue(st.wait(lambda: st.radio.tx, 2))
+            self.assertTrue(st.wait(lambda: not st.radio.tx, 2))
+            self.assertTrue(m.tx_lockout[0])
+        finally: st.stop()
+
+    def test_tcp_fragments_are_preserved(self):
+        cat = self.m.TcpCat.__new__(self.m.TcpCat)
+        cat.cv = threading.Condition()
+        cat.buf = bytearray(b"T")
+        cat.conn = object()
+        cat.session = 1
+        self.assertEqual(cat.inWaiting(), 0)
+        self.assertEqual(cat.read_until(), b"")
+        cat.buf.extend(b"X0;RX;")
+        self.assertEqual(cat.read_until(), b"TX0;")
+        self.assertEqual(cat.read_until(), b"RX;")
+        self.assertEqual(cat.session_token(), 1)
+
+    def test_timeout_lockout_survives_reconnect(self):
+        self.m.tx_lockout[0] = True
+        self.m.reset_connection_state()
+        self.assertTrue(self.m.tx_lockout[0])
 
 
 class StreamingRecovery(unittest.TestCase):
