@@ -3,7 +3,7 @@ use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}
 use std::collections::VecDeque;
 use std::net::{SocketAddr,UdpSocket};
 use trusdx_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
-    safety::{Safety,RadioState},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ}};
+    safety::{Safety,RadioState,Fault},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,sntp,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ}};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
 type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
 const BLOCK:usize=960;
@@ -40,11 +40,13 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
     /// Waterfall feed: analyser of every received byte (streaming or not) and the latest quantised spectrum.
     analyzer:Analyzer, spectrum:Option<(u64,Vec<u8>)>,
     /// Receive audio level: smoothed mean square of the radio's samples (full-scale sine = 0.5).
-    level:f64 }
+    level:f64,
+    /// Raw receive bytes for the app's monitor (speaker) output, when enabled; and radio reconnections so far.
+    monitor:Option<Vec<u8>>, reconnects:u32, reconnecting:bool }
 impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
-    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0} }
+    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,reconnects:0,reconnecting:false} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
     }
@@ -138,13 +140,19 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     let ms=bytes.iter().map(|&b|{ let v=(f64::from(b)-128.0)/128.0; v*v }).sum::<f64>()/bytes.len() as f64;
     let k=(bytes.len() as f64/1500.0).min(1.0);   // ~0.2 s time constant at 7812 Hz
     rx.level+=(ms-rx.level)*k;
+    if let Some(m)=rx.monitor.as_mut() { if m.len()<16_000 { m.extend_from_slice(bytes); } }
     if let Some(bins)=rx.analyzer.push(bytes) { let seq=rx.spectrum.as_ref().map_or(1,|(n,_)|n+1); rx.spectrum=Some((seq,bins)); }
     rx.samples+=bytes.len() as u64;
     rx.last=Some(now);
     rx.tx.safety.received_audio();   // receive audio is the evidence the radio is up and not transmitting
 }
+#[derive(Clone)]
 struct WorkerCfg { rate:u32, framing:Framing, capture:Option<String>, engine_start:Instant }
-fn serial_rx(port:&str,stop_bits:u8,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&AtomicBool)->Result<()> {
+/// Open the radio's serial port. On a reconnection, first wait (interruptibly) for the device to reappear.
+fn open_serial(port:&str,stop_bits:u8,first:bool,stop:&AtomicBool)->Result<Box<dyn serialport::SerialPort>> {
+    if !first {
+        while !std::path::Path::new(port).exists() { if stopped(stop) { return Err("stopped".into()); } thread::sleep(Duration::from_millis(500)); }
+    }
     // The serialport API cannot guarantee glitch-free RTS during open, and opening resets the radio (its DTR is
     // wired to the processor reset). The radio must be physically safe before connecting.
     let mut serial=serialport::new(port,115200).stop_bits(if stop_bits==2 {serialport::StopBits::Two}else{serialport::StopBits::One})
@@ -152,8 +160,55 @@ fn serial_rx(port:&str,stop_bits:u8,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&Atomic
         .timeout(Duration::from_millis(10)).open()?;   // short: the worker also paces transmit audio
     serial.write_request_to_send(false)?;
     serial.write_data_terminal_ready(true)?;
-    for _ in 0..30 { if stopped(stop) { return Ok(()); } thread::sleep(Duration::from_millis(100)); }
-    radio_loop(&mut serial,cfg,shared,stop)
+    for _ in 0..30 { if stopped(stop) { return Ok(serial); } thread::sleep(Duration::from_millis(100)); }
+    Ok(serial)
+}
+/// Run the radio worker; if the transport fails and `reconnect` is set, wait for the radio and run it again.
+/// A failure while keyed is a safety trip (transmit locked out until restart). After any reconnection the engine
+/// receives only until the TCI client asks to transmit again; a capture covers the first session only.
+fn supervise<P:Read+Write>(mut open:impl FnMut(bool,&AtomicBool)->Result<P>,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&AtomicBool,reconnect:bool)->Result<()> {
+    let mut first=true; let mut backoff=1u64;
+    loop {
+        let mut port=match open(first,stop) {
+            Ok(p)=>p,
+            Err(e)=>{
+                if first || !reconnect || stopped(stop) { return if stopped(stop) && !first { Ok(()) } else { Err(e) }; }
+                eprintln!("Radio not reopened ({e}); retrying in {backoff} s");
+                for _ in 0..backoff*10 { if stopped(stop) { return Ok(()); } thread::sleep(Duration::from_millis(100)); }
+                backoff=(backoff*2).min(30); continue;
+            },
+        };
+        if stopped(stop) { return Ok(()); }
+        if !first {
+            let mut rx=shared.lock().unwrap(); rx.reconnecting=false; rx.reconnects+=1;
+            // Opening the port resets the radio (DTR), so it restarts receiving; a lockout from a trip still stands.
+            if rx.tx.safety.state==RadioState::TxUncertain { rx.tx.safety.rx_write_completed(); }
+            eprintln!("Radio reconnected; receiving (transmit needs a new request)");
+        }
+        let session=Instant::now();
+        let run_cfg=WorkerCfg{capture:if first {cfg.capture.clone()} else {None},..cfg.clone()};
+        first=false;
+        let result=radio_loop(&mut port,run_cfg,shared,stop);
+        drop(port);
+        {
+            let mut rx=shared.lock().unwrap();
+            rx.connected=false; rx.queue.clear(); rx.last=None; rx.radio_hz=None; rx.tune=None;
+            if rx.tx.keyed && result.is_err() { rx.tx.safety.fault(Fault::Transport); eprintln!("WARNING: radio connection lost while transmitting; transmit locked out. Check the radio is receiving."); }
+            rx.tx.keyed=false; rx.tx.key_req=None; rx.tx.queue.clear(); rx.tx.dial_asked=None;
+            rx.tx.safety.disconnected();
+        }
+        match result {
+            Ok(())=>return Ok(()),
+            Err(e) if !reconnect || stopped(stop)=>return Err(e),
+            Err(e)=>{
+                if session.elapsed()>Duration::from_secs(60) { backoff=1; }
+                shared.lock().unwrap().reconnecting=true;
+                eprintln!("Radio connection lost: {e}. Waiting for it to return.");
+                for _ in 0..backoff*10 { if stopped(stop) { return Ok(()); } thread::sleep(Duration::from_millis(100)); }
+                backoff=(backoff*2).min(30);
+            },
+        }
+    }
 }
 /// The radio worker: the radio port's only reader and writer. Receives and parses the stream, applies tuning,
 /// decides and performs keying, paces transmit audio, enforces the transmit watchdog, and always tries to leave
@@ -484,14 +539,16 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         "\"radio_dial_hz\":{},\"observed_hz\":{},\"input_samples\":{},\"idle_samples\":{},\"malformed\":{},\"queue\":{},\"dropped\":{},\"missing\":{},",
         "\"prefill_silence\":{},\"resample_clips\":{},\"rate_trim_ppm\":{},\"tx_policy\":{},\"max_tx_s\":{},\"tx_state\":{},\"tx_keyed\":{},",
         "\"tx_fault\":{},\"tx_refused\":{},\"tx_count\":{},\"tx_underrun_bytes\":{},\"tx_dropped_bytes\":{},\"client\":{},",
-        "\"rx_level_dbfs\":{},\"tx_level_dbfs\":{},\"tx_sent_bytes\":{},\"wsjtx_port\":{},\"wsjtx\":{},\"tune_pending\":{}}}"),
+        "\"rx_level_dbfs\":{},\"tx_level_dbfs\":{},\"tx_sent_bytes\":{},\"wsjtx_port\":{},\"wsjtx\":{},\"tune_pending\":{},",
+        "\"reconnects\":{},\"reconnecting\":{},\"monitor\":{}}}"),
         uptime.as_secs_f64(),m.simulate,m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
         rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,
         json_str(&policy),m.max_tx,json_str(&format!("{:?}",rx.tx.safety.state)),rx.tx.keyed,json_opt(rx.tx.safety.last_fault.map(|f|json_str(&format!("{f:?}")))),
         json_opt(rx.tx.refused.as_deref().map(json_str)),rx.tx.transmissions,rx.tx.underrun_bytes,rx.tx.dropped_bytes,rx.tx.client.is_some(),
         if fresh && rx.level>0.0 { format!("{:.1}",(10.0*(2.0*rx.level).log10()).max(-120.0)) } else { "null".into() },
         rx.tx.level.filter(|(_,t)|t.elapsed()<Duration::from_secs(1)).map_or("null".into(),|(p,_)|format!("{:.1}",(20.0*f64::from(p).max(1e-6).log10()).max(-120.0))),
-        rx.tx.sent_bytes,json_opt(m.wsjtx_port),m.wsjtx_seen.lock().map(|p|p.as_ref().map_or("null".to_string(),|(_,id,_)|json_str(id))).unwrap_or_else(|_|"null".into()),rx.tune.is_some())
+        rx.tx.sent_bytes,json_opt(m.wsjtx_port),m.wsjtx_seen.lock().map(|p|p.as_ref().map_or("null".to_string(),|(_,id,_)|json_str(id))).unwrap_or_else(|_|"null".into()),rx.tune.is_some(),
+        rx.reconnects,rx.reconnecting,rx.monitor.is_some())
 }
 /// The WSJT-X instance last heard on UDP: where to send replies, its id, and when it was heard.
 type WsjtxPeer=(SocketAddr,String,Instant);
@@ -509,6 +566,30 @@ fn wsjtx_loop(sock:&UdpSocket,peer:&Mutex<Option<WsjtxPeer>>,stop:&AtomicBool,ou
     }
 }
 /// One app command; returns the acknowledgement (JSON). Tuning and WSJT-X requests never key the radio themselves.
+/// Write whole lines to stdout; an error means the app is gone.
+fn emit(lines:&[String])->io::Result<()> {
+    if lines.is_empty() { return Ok(()); }
+    let mut out=io::stdout().lock();
+    for l in lines { writeln!(out,"{l}")?; }
+    out.flush()
+}
+fn command_loop(input:impl io::BufRead,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Option<WsjtxPeer>>,stop:&AtomicBool) {
+    for line in input.lines() {
+        let Ok(line)=line else { break };
+        if emit(&[format!("TRUSDX_ACK {}",app_command(line.trim_end(),shared,udp,peer))]).is_err() { break; }
+    }
+    if !stopped(stop) { eprintln!("App closed; stopping the engine (radio returns to receive)"); }
+    stop.store(true,Ordering::Relaxed);
+}
+fn base64(data:&[u8])->String {
+    const A:&[u8;64]=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out=String::with_capacity(data.len().div_ceil(3)*4);
+    for c in data.chunks(3) {
+        let n=(u32::from(c[0])<<16)|(u32::from(*c.get(1).unwrap_or(&0))<<8)|u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 { out.push(if i<=c.len() { A[(n>>(18-6*i)&63) as usize] as char } else { '=' }); }
+    }
+    out
+}
 fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Option<WsjtxPeer>>)->String {
     let ack=|cmd:&str,ok:bool,why:&str|format!("{{\"cmd\":{},\"ok\":{ok},\"detail\":{}}}",json_str(cmd),json_str(why));
     let (cmd,rest)=line.split_once(' ').unwrap_or((line,""));
@@ -538,6 +619,30 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
             ack(cmd,true,if keyed {"un-keying"} else {"not transmitting"})
         },
         "WSJTX_HALT"=>to_wsjtx(wsjtx::halt_tx(&id(),false)),
+        "MONITOR"=>{
+            let on=rest.trim()=="1";
+            let mut rx=shared.lock().unwrap();
+            rx.monitor=if on { Some(Vec::new()) } else { None };
+            ack(cmd,true,if on {"monitor audio on"} else {"monitor audio off"})
+        },
+        "SPECTRUM"=>{
+            let Ok(ms)=rest.trim().parse::<u64>() else { return ack(cmd,false,"expected milliseconds") };
+            if !(100..=2000).contains(&ms) { return ack(cmd,false,"interval must be 100 to 2000 ms"); }
+            shared.lock().unwrap().analyzer.set_every((ms as f64*7.8125).round() as usize);
+            ack(cmd,true,&format!("spectrum every {ms} ms"))
+        },
+        "CLOCK"=>{
+            let server=if rest.trim().is_empty() {"time.apple.com".to_string()} else {rest.trim().to_string()};
+            if server.len()>253 || !server.chars().all(|c|c.is_ascii_alphanumeric()||c=='.'||c=='-'||c==':') { return ack(cmd,false,"bad server name"); }
+            thread::spawn(move|| {
+                let line=match sntp::query(&server,Duration::from_secs(3)) {
+                    Ok(o)=>format!("TRUSDX_CLOCK {{\"server\":{},\"ok\":true,\"offset_ms\":{:.1},\"rtt_ms\":{:.1},\"stratum\":{}}}",json_str(&server),o.offset_s*1000.0,o.rtt_s*1000.0,o.stratum),
+                    Err(e)=>format!("TRUSDX_CLOCK {{\"server\":{},\"ok\":false,\"error\":{}}}",json_str(&server),json_str(&e)),
+                };
+                let _=emit(&[line]);
+            });
+            ack(cmd,true,"checking clock")
+        },
         "WSJTX_FREETEXT"=>{
             let Some((send,text))=rest.split_once('\t') else { return ack(cmd,false,"expected SEND<TAB>TEXT") };
             if text.len()>40 { return ack(cmd,false,"message too long"); }
@@ -566,10 +671,10 @@ fn run(o:Options)->Result<()> {
     let cfg=WorkerCfg{rate:o.rate,framing:o.framing,capture:o.capture.clone(),engine_start};
     let worker=thread::spawn(move|| {
         let result=if let Some(p)=port {
-            serial_rx(&p,stop_bits,cfg,&worker_shared,&worker_stop)
-        } else { radio_loop(&mut SimRadio::new(hz),cfg,&worker_shared,&worker_stop) };
+            // A physical radio that disappears (cable bumped, Mac slept) is waited for and reopened, receive only.
+            supervise(|first,stop|open_serial(&p,stop_bits,first,stop),cfg,&worker_shared,&worker_stop,true)
+        } else { supervise(|_,_|Ok(SimRadio::new(hz)),cfg,&worker_shared,&worker_stop,false) };
         if let Err(ref e)=result { eprintln!("Radio transport failed: {e}"); worker_stop.store(true,Ordering::Relaxed); }
-        let mut rx=worker_shared.lock().unwrap(); rx.connected=false; rx.queue.clear(); rx.last=None;
         result
     });
     println!("TCI engine: ws://127.0.0.1:{}; starting dial {} Hz; {}; {}",o.listen,o.hz,if o.simulate {"SIMULATED nG RADIO"} else {"PHYSICAL RADIO"},
@@ -591,23 +696,25 @@ fn run(o:Options)->Result<()> {
     };
     if o.app {
         // Commands from the macOS app, one per line on stdin. The thread is not joined: stdin may stay open.
-        let (cshared,cpeer)=(shared.clone(),peer.clone());
-        thread::spawn(move|| {
-            for line in io::stdin().lines() {
-                let Ok(line)=line else { break };
-                println!("TRUSDX_ACK {}",app_command(line.trim_end(),&cshared,udp.as_ref(),&cpeer));
-            }
-        });
+        // If the app goes away (stdin closes), stop: the worker un-keys and leaves the radio receiving.
+        let (cshared,cpeer,cstop)=(shared.clone(),peer.clone(),stop.clone());
+        thread::spawn(move||command_loop(io::stdin().lock(),&cshared,udp.as_ref(),&cpeer,&cstop));
     }
     let status_shared=shared.clone(); let status_stop=stop.clone();
     let status_worker={ let meta=StatusMeta{listen:o.listen,simulate:o.simulate,policy,max_tx:o.max_tx,dial:o.hz,wsjtx_port:o.wsjtx_port,wsjtx_seen:peer.clone()}; let app=o.app;
       thread::spawn(move|| {
         let mut tick=0u32; let mut sent=0u64;
         while !stopped(&status_stop) {
-            { let rx=status_shared.lock().unwrap();
-              if app { if let Some((seq,bins))=rx.spectrum.as_ref().filter(|(n,_)|*n!=sent) { sent = *seq; println!("TRUSDX_SPECTRUM {}",spectrum::hex(bins)); } }
-              if tick.is_multiple_of(10) { println!("{}",if app { format!("TRUSDX_STATUS {}",status_json(&rx,&meta,started.elapsed())) } else { status_text(&rx) }); }
+            // Lines are built under the lock and written after it, so a slow reader can never stall the radio worker.
+            let mut lines=Vec::new();
+            { let mut rx=status_shared.lock().unwrap();
+              if app {
+                  if let Some((seq,bins))=rx.spectrum.as_ref().filter(|(n,_)|*n!=sent) { sent = *seq; lines.push(format!("TRUSDX_SPECTRUM {}",spectrum::hex(bins))); }
+                  if let Some(m)=rx.monitor.as_mut().filter(|m|!m.is_empty()) { lines.push(format!("TRUSDX_AUDIO {}",base64(m))); m.clear(); }
+              }
+              if tick.is_multiple_of(10) { lines.push(if app { format!("TRUSDX_STATUS {}",status_json(&rx,&meta,started.elapsed())) } else { status_text(&rx) }); }
             }
+            if emit(&lines).is_err() { eprintln!("App output closed; stopping"); status_stop.store(true,Ordering::Relaxed); }
             tick=tick.wrapping_add(1);
             thread::sleep(Duration::from_millis(100));
         }
@@ -1074,6 +1181,59 @@ mod tx_end_to_end {
         assert!(c.contains(&"RX".into()));
     }
     fn no_peer()->Mutex<Option<WsjtxPeer>> { Mutex::new(None) }
+    /// Runs the supervisor over a sequence of simulated radios (each "reconnection" opens the next one).
+    fn supervised(radios:Vec<SimRadio>)->(Arc<Mutex<Rx>>,Arc<AtomicBool>,thread::JoinHandle<Result<()>>) {
+        let shared=Arc::new(Mutex::new(Rx::with_tx(Some(TxPolicy::Segments(License::Extra)),Duration::from_secs(150))));
+        let stop=Arc::new(AtomicBool::new(false));
+        let (s,st)=(shared.clone(),stop.clone());
+        let h=thread::spawn(move|| {
+            let mut next=radios.into_iter();
+            let cfg=WorkerCfg{rate:7812,framing:Framing::Strict,capture:None,engine_start:Instant::now()};
+            supervise(move|_,_|next.next().ok_or_else(||"no more radios".into()),cfg,&s,&st,true)
+        });
+        (shared,stop,h)
+    }
+    fn until(cond:impl Fn()->bool,secs:f64)->bool { let t=Instant::now(); while t.elapsed().as_secs_f64()<secs { if cond() {return true;} thread::sleep(Duration::from_millis(10)); } cond() }
+    #[test] fn unplugged_radio_is_reopened_and_receives_again() {
+        let (a,b)=(SimRadio::new(14_074_000),SimRadio::new(14_074_000));
+        let (shared,stop,h)=supervised(vec![a.clone(),b.clone()]);
+        assert!(until(||shared.lock().unwrap().tx.safety.state==RadioState::Receiving,3.0));
+        a.unplug();
+        assert!(until(||shared.lock().unwrap().reconnecting,2.0),"supervisor noticed the loss");
+        assert!(until(||{ let rx=shared.lock().unwrap(); rx.reconnects==1 && rx.tx.safety.state==RadioState::Receiving && rx.radio_hz==Some(14_074_000) },5.0));
+        assert!(shared.lock().unwrap().tx.safety.last_fault.is_none(),"losing the radio while receiving is not a trip");
+        stop.store(true,Ordering::Relaxed); h.join().unwrap().unwrap();
+        assert_eq!(b.log().commands.last().map(String::as_str),Some("UA0"));
+    }
+    #[test] fn radio_lost_while_transmitting_locks_transmit_out_after_reconnect() {
+        let (a,b)=(SimRadio::new(14_074_000),SimRadio::new(14_074_000));
+        let (shared,stop,h)=supervised(vec![a.clone(),b.clone()]);
+        assert!(until(||shared.lock().unwrap().tx.safety.state==RadioState::Receiving,3.0));
+        { let mut rx=shared.lock().unwrap(); assert!(rx.tx.safety.request_tx(Duration::from_secs(1),1)); rx.tx.safety.key_write_completed(); rx.tx.keyed=true; }
+        a.unplug();
+        assert!(until(||shared.lock().unwrap().reconnects==1,6.0));
+        assert!(until(||shared.lock().unwrap().tx.safety.state==RadioState::LockedOut,3.0),"{:?}",shared.lock().unwrap().tx.safety.state);
+        let rx=shared.lock().unwrap();
+        assert_eq!(rx.tx.safety.last_fault,Some(Fault::Transport));
+        assert!(!rx.tx.keyed && rx.tx.key_req.is_none());
+        drop(rx);
+        stop.store(true,Ordering::Relaxed); h.join().unwrap().unwrap();
+        assert!(!b.log().commands.iter().any(|c|c.starts_with("TX")),"never re-keyed: {:?}",b.log().commands);
+    }
+    #[test] fn closing_the_app_stops_the_engine_and_commands_answer() {
+        let shared=Mutex::new(Rx::new()); let stop=AtomicBool::new(false); let peer=no_peer();
+        command_loop(io::Cursor::new("MONITOR 1\nSPECTRUM 50\nSPECTRUM 400\nCLOCK bad host!\n"),&shared,None,&peer,&stop);
+        assert!(stopped(&stop),"EOF on stdin stops the engine");
+        assert!(shared.lock().unwrap().monitor.is_some());
+        let mut r=Resampler::new(7812,48000).unwrap();
+        push_audio(&shared,&mut r,&[128u8;100]);
+        assert_eq!(shared.lock().unwrap().monitor.as_ref().unwrap().len(),100);
+        assert!(app_command("SPECTRUM 50",&shared,None,&peer).contains("\"ok\":false"));
+        assert!(app_command("CLOCK bad host!",&shared,None,&peer).contains("bad server"));
+        assert!(app_command("MONITOR 0",&shared,None,&peer).contains("off")); assert!(shared.lock().unwrap().monitor.is_none());
+        assert_eq!(base64(b""),""); assert_eq!(base64(b"f"),"Zg=="); assert_eq!(base64(b"fo"),"Zm8="); assert_eq!(base64(b"foobar"),"Zm9vYmFy");
+        assert_eq!(base64(&[0xff,0xfe,0x80]),"//6A");
+    }
     #[test] fn app_tuning_reaches_the_radio_and_the_tci_client_but_never_while_keyed() {
         let mut st=Station::start(7_074_000,Some(License::Extra),Duration::from_secs(150));
         let ack=app_command("TUNE 14074000",&st.shared,None,&no_peer());

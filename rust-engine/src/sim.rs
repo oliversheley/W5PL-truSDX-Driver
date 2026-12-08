@@ -29,6 +29,7 @@ struct State {
     log:SimLog, streaming:bool, keyed:bool, tx_audio:bool, cmd:Vec<u8>, out:VecDeque<u8>, need_marker:bool,
     rx_start:Instant, rx_emitted:u64, tone_phase:f64,
     tx_first:Option<Instant>, tx_bytes:u64, last_level:f64, last_write:Option<Instant>,
+    unplugged:bool,
 }
 
 /// Cloneable handle: one side is the port the engine reads and writes, the other the log tests inspect.
@@ -38,11 +39,13 @@ impl SimRadio {
     pub fn new(hz:u64)->Self {
         Self(Arc::new(Mutex::new(State{log:SimLog{hz,..Default::default()},streaming:false,keyed:false,tx_audio:false,
             cmd:Vec::new(),out:VecDeque::new(),need_marker:false,rx_start:Instant::now(),rx_emitted:0,tone_phase:0.0,
-            tx_first:None,tx_bytes:0,last_level:0.0,last_write:None})))
+            tx_first:None,tx_bytes:0,last_level:0.0,last_write:None,unplugged:false})))
     }
     pub fn log(&self)->SimLog { self.0.lock().unwrap().log.clone() }
     /// Change the dial as an operator turning the knob would: nothing is sent to the engine.
     pub fn front_panel_tune(&self,hz:u64) { self.0.lock().unwrap().log.hz=hz; }
+    /// Pull the USB cable: every later read and write fails, as a vanished serial device does.
+    pub fn unplug(&self) { self.0.lock().unwrap().unplugged=true; }
 }
 impl State {
     fn reply(&mut self,r:&[u8]) {
@@ -84,6 +87,7 @@ impl State {
 impl Write for SimRadio {
     fn write(&mut self,data:&[u8])->io::Result<usize> {
         let mut s=self.0.lock().unwrap();
+        if s.unplugged { return Err(io::Error::new(io::ErrorKind::BrokenPipe,"device not configured")); }
         let now=Instant::now();
         for &b in data {
             if s.tx_audio {
@@ -105,6 +109,7 @@ impl Read for SimRadio {
         loop {
             {
                 let mut s=self.0.lock().unwrap();
+                if s.unplugged { return Err(io::Error::new(io::ErrorKind::BrokenPipe,"device not configured")); }
                 if s.streaming && !s.keyed {
                     let due=(s.rx_start.elapsed().as_secs_f64()*RX_HZ) as u64;
                     if due>s.rx_emitted {
