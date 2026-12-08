@@ -31,6 +31,20 @@ pub const EXTRA_DATA_SEGMENTS:[(u64,u64);9]=[
     (1_800_000,2_000_000),(3_500_000,3_600_000),(7_000_000,7_125_000),(10_100_000,10_150_000),
     (14_000_000,14_150_000),(18_068_000,18_110_000),(21_000_000,21_200_000),(24_890_000,24_930_000),
     (28_000_000,28_300_000)];
+/// What the engine checks before keying. `Segments` keys only inside the licence's data segments.
+/// `AnyFrequency` (--allow-any-frequency) does no frequency check at all: the control operator takes
+/// responsibility, for example under the emergency provisions of 47 CFR 97.403. Every other safeguard stays.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum TxPolicy { Segments(License), AnyFrequency }
+impl TxPolicy {
+    pub fn check(&self,dial_hz:Option<u64>)->Result<(),String> {
+        match (self,dial_hz) {
+            (Self::AnyFrequency,_)=>Ok(()),
+            (Self::Segments(_),None)=>Err("the radio has not reported its dial frequency".into()),
+            (Self::Segments(l),Some(hz))=>tx_allowed(*l,hz),
+        }
+    }
+}
 /// Can a USB data transmission on this dial stay inside an authorised data segment? The whole possible signal,
 /// dial to dial + 2404 Hz, must fit, so the audio offset WSJT-X picks can never put RF outside the segment.
 pub fn tx_allowed(license:License,dial_hz:u64)->Result<(),String> {
@@ -214,6 +228,13 @@ mod tests {
         let mut d=Downsampler::new(); let mut out=Vec::new();
         for c in x.chunks(chunk) { d.push(c,|v|out.push(v)); }
         out
+    }
+    #[test] fn any_frequency_policy_skips_only_the_frequency_check() {
+        assert!(TxPolicy::AnyFrequency.check(Some(14_230_000)).is_ok());
+        assert!(TxPolicy::AnyFrequency.check(Some(5_357_000)).is_ok());
+        assert!(TxPolicy::AnyFrequency.check(None).is_ok());
+        assert!(TxPolicy::Segments(License::Extra).check(Some(14_230_000)).is_err());
+        assert!(TxPolicy::Segments(License::Extra).check(None).is_err());
     }
     #[test] fn downsampler_rate_passband_and_alias_rejection() {
         let y=downsample_tone(1500.0,2.0,960);
