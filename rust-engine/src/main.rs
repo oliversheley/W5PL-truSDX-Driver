@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread, time::{Duration,Instant}};
+use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}}, thread, time::{Duration,Instant}};
 use std::collections::VecDeque;
 use std::net::{SocketAddr,UdpSocket};
 use airwave_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
@@ -379,7 +379,7 @@ impl BudgetSocket {
 }
 impl Read for BudgetSocket {
     fn read(&mut self,buf:&mut [u8])->io::Result<usize> {
-        self.inner.set_read_timeout(Some(Self::remaining(self.read_until)?))?;
+        self.inner.set_read_timeout(Some(Self::remaining(self.read_until)?)).map_err(peer_gone)?;
         let limit=self.handshake_left.unwrap_or(usize::MAX).min(buf.len());
         if limit==0 && !buf.is_empty() {return Err(io::Error::new(io::ErrorKind::InvalidData,"handshake byte limit exceeded"));}
         let n=self.inner.read(&mut buf[..limit])?;
@@ -389,12 +389,24 @@ impl Read for BudgetSocket {
 }
 impl Write for BudgetSocket {
     fn write(&mut self,buf:&[u8])->io::Result<usize> {
-        self.inner.set_write_timeout(Some(Self::remaining(self.write_until)?))?;
+        self.inner.set_write_timeout(Some(Self::remaining(self.write_until)?)).map_err(peer_gone)?;
         self.inner.write(buf)
     }
     fn flush(&mut self)->io::Result<()> { self.inner.flush() }
 }
 
+/// macOS refuses socket options (EINVAL) once the peer has closed the connection; that is a hang-up, not a fault.
+fn peer_gone(e:io::Error)->io::Error {
+    if e.kind()==io::ErrorKind::InvalidInput { io::Error::new(io::ErrorKind::ConnectionAborted,"client closed the connection") } else { e }
+}
+fn hung_up(e:&tungstenite::Error)->bool {
+    match e {
+        tungstenite::Error::ConnectionClosed|tungstenite::Error::AlreadyClosed=>true,
+        tungstenite::Error::Protocol(tungstenite::error::ProtocolError::ResetWithoutClosingHandshake)=>true,
+        tungstenite::Error::Io(e)=>matches!(e.kind(),io::ErrorKind::ConnectionAborted|io::ErrorKind::ConnectionReset|io::ErrorKind::BrokenPipe|io::ErrorKind::UnexpectedEof),
+        _=>false,
+    }
+}
 struct SessionCleanup<'a>(&'a Mutex<Rx>);
 impl Drop for SessionCleanup<'_> {
     // A client that goes away while keyed trips the watchdog (owner no longer connected): the worker un-keys and
@@ -409,7 +421,10 @@ fn prepare_stream(stream:&TcpStream)->io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))
 }
-fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,session_id:u64)->Result<()> {
+/// One TCI session. It ends when the client leaves, the engine stops, or a newer client connects (`owner` moves
+/// on): WSJT-X opens a fresh connection for "Test CAT" and after settings changes, sometimes before the old one
+/// has closed, and it gives up after 2 s if nobody answers.
+fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner:&AtomicU64,session_id:u64)->Result<()> {
     let _cleanup=SessionCleanup(shared);
     prepare_stream(&stream)?;
     stream.set_write_timeout(Some(Duration::from_millis(250)))?;
@@ -435,7 +450,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,sessi
     for msg in s.initial() { ws.send(Message::Text(msg.into()))?; }
     let mut deadline=Instant::now();
     let mut logged=0u32;
-    while !stopped(stop) {
+    while !stopped(stop) && owner.load(Ordering::Relaxed)==session_id {
         ws.get_mut().arm(Duration::from_millis(5),Duration::from_millis(250));
         let read=ws.read();
         { let mut rx=shared.lock().unwrap(); rx.tci_loops+=1;
@@ -478,7 +493,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,sessi
             Ok(Message::Close(_))=>break,
             Ok(_)=>{},
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(),io::ErrorKind::TimedOut|io::ErrorKind::WouldBlock)=>{},
-            Err(tungstenite::Error::ConnectionClosed)=>break,
+            Err(e) if hung_up(&e)=>break,
             Err(e)=>return Err(e.into()),
         }
         if let Some((want,since))=pending_tune {
@@ -742,20 +757,34 @@ fn run(o:Options)->Result<()> {
     }) };
     // Time limit is managed independently so a connected client cannot defeat it.
     let timer=o.seconds.map(|secs| { let stop=stop.clone(); thread::spawn(move|| { while !stopped(&stop) && started.elapsed()<Duration::from_secs(secs) { thread::sleep(Duration::from_millis(50)); } stop.store(true,Ordering::Relaxed); }) });
+    serve_tci(&listener,o.hz,&shared,&stop);
+    let result=worker.join().map_err(|_|"radio worker panicked")?;
+    if let Some(t)=timer { let _=t.join(); }
+    status_worker.join().map_err(|_|"status worker panicked")?;
+    result
+}
+/// Accept TCI clients until the engine stops. The newest client wins: the previous session notices within one
+/// read slice and cleans up before the new one starts.
+fn serve_tci(listener:&TcpListener,hz:u64,shared:&Arc<Mutex<Rx>>,stop:&Arc<AtomicBool>) {
     let mut session_id=0u64;
-    while !stopped(&stop) {
+    let owner=Arc::new(AtomicU64::new(0));
+    let mut session:Option<thread::JoinHandle<()>>=None;
+    while !stopped(stop) {
         match listener.accept() {
-            Ok((stream,_))=>{ session_id+=1; if let Err(e)=serve_client(stream,o.hz,&shared,&stop,session_id) { eprintln!("TCI client: {e}"); } },
+            Ok((stream,_))=>{
+                // Newest client wins: the previous session notices within one read slice and cleans up first.
+                session_id+=1; owner.store(session_id,Ordering::Relaxed);
+                if let Some(old)=session.take() { let _=old.join(); }
+                let (shared,stop,owner,hz,id)=(shared.clone(),stop.clone(),owner.clone(),hz,session_id);
+                session=Some(thread::spawn(move|| { if let Err(e)=serve_client(stream,hz,&shared,&stop,&owner,id) { eprintln!("TCI client: {e}"); } }));
+            },
             Err(e) if e.kind()==io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(20)),
             Err(e)=>{ eprintln!("Listener failed: {e}"); stop.store(true,Ordering::Relaxed); }
         }
 
     }
     stop.store(true,Ordering::Relaxed);
-    let result=worker.join().map_err(|_|"radio worker panicked")?;
-    if let Some(t)=timer { let _=t.join(); }
-    status_worker.join().map_err(|_|"status worker panicked")?;
-    result
+    if let Some(s)=session.take() { let _=s.join(); }
 }
 fn main()->Result<()> {
     let args:Vec<String>=env::args().skip(1).collect();
@@ -813,7 +842,7 @@ mod tests {
         let (radio,flag)=(shared.clone(),stop.clone());
         let server=thread::spawn(move|| {
             let (stream,_)=listener.accept().unwrap();
-            serve_client(stream,7038600,&radio,&flag,1)
+            serve_client(stream,7038600,&radio,&flag,&AtomicU64::new(1),1)
         });
         let stream=TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -888,7 +917,7 @@ mod tests {
         shared.lock().unwrap().radio_hz=Some(7_038_600);
         let stop=Arc::new(AtomicBool::new(false));
         let (radio,flag)=(shared.clone(),stop.clone());
-        let server=thread::spawn(move|| { let (st,_)=listener.accept().unwrap(); serve_client(st,7_038_600,&radio,&flag,1) });
+        let server=thread::spawn(move|| { let (st,_)=listener.accept().unwrap(); serve_client(st,7_038_600,&radio,&flag,&AtomicU64::new(1),1) });
         // Stand-in radio worker: takes the request like serial_rx does and, if it "confirms", reports the dial.
         let (worker_rx,worker_stop)=(shared.clone(),stop.clone());
         let worker=thread::spawn(move|| { let mut sent=None; while !worker_stop.load(Ordering::Relaxed) {
@@ -964,7 +993,7 @@ mod tests {
         let addr=listener.local_addr().unwrap();
         let server=thread::spawn(move|| {
             let (socket,_)=listener.accept().unwrap();
-            serve_client(socket,7038600,&Mutex::new(Rx::new()),&AtomicBool::new(false),1)
+            serve_client(socket,7038600,&Mutex::new(Rx::new()),&AtomicBool::new(false),&AtomicU64::new(1),1)
         });
         let client=TcpStream::connect(addr).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1044,7 +1073,7 @@ mod tx_end_to_end {
             let worker=thread::spawn(move||radio_loop(&mut port,cfg,&ws_,&wst));
             let listener=TcpListener::bind(("127.0.0.1",0)).unwrap(); let addr=listener.local_addr().unwrap();
             let (ss,st)=(shared.clone(),stop.clone());
-            let server=thread::spawn(move||{ let (c,_)=listener.accept().unwrap(); serve_client(c,dial,&ss,&st,1) });
+            let server=thread::spawn(move||{ let (c,_)=listener.accept().unwrap(); serve_client(c,dial,&ss,&st,&AtomicU64::new(1),1) });
             let stream=TcpStream::connect(addr).unwrap(); stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let (mut ws,_)=tungstenite::client(format!("ws://{addr}"),stream).unwrap();
             loop { if let Message::Text(t)=ws.read().unwrap() { if t.as_str()=="ready;" { break; } } }
@@ -1266,6 +1295,36 @@ mod tx_end_to_end {
         assert!(app_command("MONITOR 0",&shared,None,&peer).contains("off")); assert!(shared.lock().unwrap().monitor.is_none());
         assert_eq!(base64(b""),""); assert_eq!(base64(b"f"),"Zg=="); assert_eq!(base64(b"fo"),"Zm8="); assert_eq!(base64(b"foobar"),"Zm9vYmFy");
         assert_eq!(base64(&[0xff,0xfe,0x80]),"//6A");
+    }
+    #[test] fn a_new_tci_client_takes_over_from_one_that_has_not_closed() {
+        // WSJT-X's "Test CAT" (and its reconnects) open a new connection before the old one is gone, and give up
+        // if no "start;" arrives within 2 s. One client at a time, served in order, made that fail every time.
+        let shared=Arc::new(Mutex::new(Rx::with_tx(Some(TxPolicy::Segments(License::Extra)),Duration::from_secs(150))));
+        let stop=Arc::new(AtomicBool::new(false));
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap(); listener.set_nonblocking(true).unwrap();
+        let addr=listener.local_addr().unwrap();
+        let server={ let (sh,st)=(shared.clone(),stop.clone()); thread::spawn(move||serve_tci(&listener,14_074_000,&sh,&st)) };
+        let connect=|| {
+            let stream=TcpStream::connect(addr).unwrap(); stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (mut ws,_)=tungstenite::client(format!("ws://{addr}"),stream).unwrap();
+            let t=Instant::now(); let mut seen=Vec::new();
+            loop { if let Message::Text(m)=ws.read().unwrap() { seen.push(m.to_string()); if m.as_str()=="ready;" { break; } } }
+            (ws,seen,t.elapsed())
+        };
+        let (mut first,_,_)=connect();
+        let (mut second,seen,took)=connect();
+        assert!(took<Duration::from_secs(1),"second client waited {took:?}");
+        assert!(seen.iter().any(|m|m=="start;") && seen.iter().any(|m|m=="tx_enable:0,true;"),"{seen:?}");
+        // The first session has ended: its socket is closed rather than left open and silent.
+        let t=Instant::now(); let mut closed=false;
+        while t.elapsed()<Duration::from_secs(2) { match first.read() { Ok(Message::Close(_))|Err(_)=>{ closed=true; break; }, Ok(_)=>{} } }
+        assert!(closed,"old session still open");
+        assert_eq!(shared.lock().unwrap().tx.client,Some(2));
+        second.send(Message::Text("vfo:0,0;".into())).unwrap();
+        let mut answered=false;
+        for _ in 0..20 { if let Ok(Message::Text(m))=second.read() { if m.as_str()=="vfo:0,0,14074000;" { answered=true; break; } } }
+        assert!(answered,"new session answers commands");
+        let _=second.close(None); stop.store(true,Ordering::Relaxed); server.join().unwrap();
     }
     #[test] fn app_tuning_reaches_the_radio_and_the_tci_client_but_never_while_keyed() {
         let mut st=Station::start(7_074_000,Some(License::Extra),Duration::from_secs(150));
