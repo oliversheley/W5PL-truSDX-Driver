@@ -23,16 +23,19 @@ impl Session {
             let reply=match (name,args) {
                 ("audio_start","0")=>{if !self.streaming {self.epoch=self.epoch.wrapping_add(1);} self.streaming=true;Some("audio_start:0;".into())},
                 ("audio_stop","0")=>{if self.streaming {self.epoch=self.epoch.wrapping_add(1);} self.streaming=false;Some("audio_stop:0;".into())},
-                ("vfo","0,0")=>Some(format!("vfo:0,0,{};",self.hz)),
-                ("vfo",v) if v.starts_with("0,0,")=>Some(format!("vfo:0,0,{};",self.hz)),
-                ("modulation","0"|"0,usb")=>Some("modulation:0,usb;".into()),
+                // TCI 2.1: an unsupported set is answered with the current value. Every recognised read or set
+                // for receiver 0 gets the unchanged fixed state; staying silent left clients waiting for their
+                // timeout. Nothing here tunes, changes mode or enables TX.
+                ("vfo",v) if v=="0,0" || v.starts_with("0,0,")=>Some(format!("vfo:0,0,{};",self.hz)),
+                ("dds",v) if v=="0" || v.starts_with("0,")=>Some(format!("dds:0,{};",self.hz)),
+                ("modulation",v) if v=="0" || v.starts_with("0,")=>Some("modulation:0,usb;".into()),
                 ("trx",_)=>Some("trx:0,false;".into()),
                 ("tx_enable",_)=>Some("tx_enable:0,false;".into()),
-                ("split_enable","0"|"0,false")=>Some("split_enable:0,false;".into()),
-                ("rx_enable","0"|"0,true")=>Some("rx_enable:0,true;".into()),
-                ("audio_samplerate",""|"48000")=>Some("audio_samplerate:48000;".into()),
-                ("audio_stream_sample_type",""|"float32")=>Some("audio_stream_sample_type:float32;".into()),
-                ("audio_stream_channels",""|"2")=>Some("audio_stream_channels:2;".into()),
+                ("split_enable",v) if v=="0" || v.starts_with("0,")=>Some("split_enable:0,false;".into()),
+                ("rx_enable",v) if v=="0" || v.starts_with("0,")=>Some("rx_enable:0,true;".into()),
+                ("audio_samplerate",_)=>Some("audio_samplerate:48000;".into()),
+                ("audio_stream_sample_type",_)=>Some("audio_stream_sample_type:float32;".into()),
+                ("audio_stream_channels",_)=>Some("audio_stream_channels:2;".into()),
                 _=>None,
             };
             if let Some(r)=reply { replies.push(r); }
@@ -55,5 +58,13 @@ mod tests {
         s.commands("audio_stop:0;audio_start:0;");
         assert_eq!(s.epoch,epoch+2);
         assert!(s.initial().contains(&"channel_count:1;".into()));
+    }
+    #[test] fn unsupported_sets_get_current_state() {
+        let mut s=Session::new(7038600);
+        assert_eq!(s.commands("modulation:0,lsb;split_enable:0,true;audio_samplerate:12000;audio_stream_channels:1;dds:0,14074000;"),
+            ["modulation:0,usb;","split_enable:0,false;","audio_samplerate:48000;","audio_stream_channels:2;","dds:0,7038600;"]);
+        assert_eq!(s.hz,7038600);
+        assert!(s.commands("vfo:1,0,14074000;rx_enable:1,true;").is_empty());  // only receiver 0 exists
+        assert!(!s.streaming);
     }
 }

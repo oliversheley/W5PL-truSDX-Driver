@@ -6,11 +6,16 @@ type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
 const BLOCK:usize=960;
 const PREFILL:usize=3*BLOCK;
 const MAX_QUEUE:usize=12*BLOCK;
-struct Rx { queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64, primed:bool, epoch:u64, source_epoch:u64, rate_start:Option<Instant>, rate_samples:u64, resample_clips:u64 }
+// The radio's sample clock never matches the nominal --rx-rate exactly (7812 vs the documented 7825 Hz is
+// 0.17%). After priming, hold the queue near TARGET (80 ms) by dropping or repeating up to MAX_CORRECTION samples per
+// 960-sample frame (at most 0.42%; one sample at 48 kHz is 20.8 us). No correction within 10 ms of the target.
+const MAX_CORRECTION:i64=4;
+const TARGET:usize=4*BLOCK;
+struct Rx { queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64, primed:bool, epoch:u64, source_epoch:u64, rate_start:Option<Instant>, rate_samples:u64, resample_clips:u64, drift_corrections:u64, frames:u32 }
 impl Rx {
-    fn new()->Self { Self {queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0} }
+    fn new()->Self { Self {queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,drift_corrections:0,frames:0} }
     fn set_streaming(&mut self, active:bool) {
-        self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear();
+        self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
     }
     fn frame(&mut self)->Vec<u8> {
         if self.last.is_none_or(|t|t.elapsed()>Duration::from_millis(500)) {
@@ -19,10 +24,18 @@ impl Rx {
         let mut samples=[0.0;BLOCK];
         if !self.primed && self.queue.len()>=PREFILL { self.primed=true; }
         if self.primed {
-            self.queue.fill(&mut samples);
+            let error=self.queue.len() as i64-TARGET as i64;
+            let k=(error/(BLOCK as i64/2)).clamp(-MAX_CORRECTION,MAX_CORRECTION);
+            if k>0 { self.queue.discard(k as usize); }  // radio faster than nominal
+            let take=BLOCK-(-k).max(0) as usize;      // radio slower: repeat the last sample
+            self.queue.fill(&mut samples[..take]);
+            let last=samples[take-1];
+            samples[take..].fill(last);
+            self.drift_corrections+=k.unsigned_abs();
             if self.queue.is_empty() { self.primed=false; }
         } else { self.queue.waiting+=BLOCK as u64; }
-        tci_rx_frame(&samples).expect("finite bounded samples")
+        let count=self.frames; self.frames=self.frames.wrapping_add(1);
+        tci_rx_frame(&samples,count).expect("finite bounded samples")
     }
     fn observed_rate(&self)->Option<f64> {
         let (start,last)=(self.rate_start?,self.last?);
@@ -258,7 +271,7 @@ fn run(o:Options)->Result<()> {
         while !stopped(&status_stop) {
             let line={ let rx=status_shared.lock().unwrap();
               let fresh=rx.last.map_or(false,|t|t.elapsed()<Duration::from_millis(500));
-              format!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={} prefill_silence={} resample_clips={} observed_hz={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.observed_rate().map_or("unknown".to_string(),|v|format!("{v:.2}"))) };
+              format!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={} prefill_silence={} resample_clips={} drift_corrections={} observed_hz={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.drift_corrections,rx.observed_rate().map_or("unknown".to_string(),|v|format!("{v:.2}"))) };
             println!("{line}");
             for _ in 0..10 { if stopped(&status_stop) {break;} thread::sleep(Duration::from_millis(100)); }
         }
@@ -315,6 +328,18 @@ mod tests {
         assert!(parse(args(&["--port","foo","--dial-hz","7038600","--rx-rate","0"])).is_err());
         assert!(parse(args(&["--port","foo","--dial-hz","7038600","--tx"])).is_err());
     }
+    #[test] fn documented_command_lines_parse() {
+        // README and the Swift controller's argument sets must start: a rejected default option would stop the
+        // engine before it opens anything (the Python branch shipped exactly that failure).
+        for argv in [&["--simulate","--dial-hz","7038600","--seconds","10"][..],
+                     &["--port","/dev/cu.X","--dial-hz","7038600"],
+                     &["--port","/dev/cu.X","--dial-hz","7038600","--capture","ng-rx.bin"],
+                     &["--dial-hz","7038600","--rx-rate","7812","--simulate"],
+                     &["--dial-hz","7038600","--rx-rate","7825","--port","/dev/cu.X","--legacy"],
+                     &["--port","COM5","--dial-hz","14095600","--stop-bits","2","--listen","50002"]] {
+            assert!(parse(args(argv)).is_ok(),"{argv:?}");
+        }
+    }
     #[test] fn actual_loopback_audio_and_ptt_refusal() {
         let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
         let addr=listener.local_addr().unwrap();
@@ -369,7 +394,8 @@ mod tests {
         r.queue.push([0.5;BLOCK]);
         assert!(r.frame()[64..].iter().all(|b|*b==0)); assert_eq!(r.queue.len(),BLOCK);
         r.queue.push([0.5;2*BLOCK]); assert!(r.frame()[64..].iter().any(|b|*b!=0));
-        assert_eq!(r.queue.len(),2*BLOCK); assert!(r.primed);
+        // primed at 60 ms, 20 ms under the 80 ms hold target: the frame repeats 2 samples instead of consuming them
+        assert_eq!(r.queue.len(),2*BLOCK+2); assert!(r.primed); assert_eq!(r.drift_corrections,2);
         r.set_streaming(false); r.set_streaming(true);
         assert!(r.queue.is_empty()); assert!(!r.primed);
     }
@@ -417,5 +443,42 @@ mod tests {
     #[test] fn stale_frame_is_silence() {
         let mut r=Rx::new(); r.queue.push([0.5;960]); r.last=Some(Instant::now()-Duration::from_secs(1));
         let f=r.frame(); assert!(f[64..].iter().all(|x|*x==0)); assert_eq!(r.queue.missing,0); assert_eq!(r.queue.waiting,960);
+    }
+}
+#[cfg(test)]
+mod drift_tests {
+    use super::*;
+    /// Virtual-time model: the radio delivers 48 kHz-equivalent samples at `ratio` times the nominal rate in
+    /// jittered 1-5 ms bursts; the TCI side takes one 960-sample frame every 20 ms. Returns (silence inserted
+    /// after warm-up, i.e. missing plus re-prime samples; dropped samples; min and max queue level) over the
+    /// second half.
+    pub(super) fn simulate(ratio:f64,seconds:u32)->(u64,u64,usize,usize) {
+        let mut rx=Rx::new(); rx.set_streaming(true);
+        let (mut t,mut next,mut acc,mut seed)=(0.0f64,0.02f64,0.0f64,7u32);
+        let (mut lo,mut hi,mut missing_at_half)=(usize::MAX,0usize,None);
+        while t<f64::from(seconds) {
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let dt=0.001+0.004*f64::from(seed>>8)/f64::from(1u32<<24);
+            t+=dt; acc+=48000.0*ratio*dt;
+            let n=acc as usize; acc-=n as f64;
+            rx.queue.push(std::iter::repeat_n(0.5f32,n)); rx.last=Some(Instant::now());
+            while next<=t {
+                rx.frame(); next+=0.02;
+                if t>f64::from(seconds)/2.0 {
+                    missing_at_half.get_or_insert(rx.queue.missing+rx.queue.waiting);
+                    lo=lo.min(rx.queue.len()); hi=hi.max(rx.queue.len());
+                }
+            }
+        }
+        (rx.queue.missing+rx.queue.waiting-missing_at_half.unwrap_or(0),rx.queue.dropped,lo,hi)
+    }
+    #[test] fn clock_drift_is_absorbed_without_gaps_or_drops() {
+        // Before drift control: a 7800 Hz radio got ~22,000 samples of inserted silence in the second five
+        // minutes, and a 7825 Hz radio sat at the 240 ms queue cap dropping ~39,000 samples.
+        for (rate,ratio) in [(7800,7800.0/7812.0),(7812,1.0),(7825,7825.0/7812.0)] {
+            let (silence,dropped,lo,hi)=simulate(ratio,300);
+            assert_eq!((silence,dropped),(0,0),"radio at {rate} Hz");
+            assert!(lo>=BLOCK && hi<TARGET+2*BLOCK,"radio at {rate} Hz: queue {lo}..{hi}");
+        }
     }
 }

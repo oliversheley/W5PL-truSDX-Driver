@@ -17,6 +17,8 @@ impl AudioQueue {
             *s = self.samples.pop_front().unwrap_or_else(|| { self.missing += 1; 0.0 });
         }
     }
+    /// Remove up to n of the oldest samples on purpose (clock-drift correction, not counted as dropped).
+    pub fn discard(&mut self, n: usize) { let n=n.min(self.samples.len()); self.samples.drain(..n); }
     pub fn len(&self) -> usize { self.samples.len() }
     pub fn is_empty(&self) -> bool { self.samples.is_empty() }
     pub fn clear(&mut self) { self.samples.clear(); }
@@ -68,9 +70,12 @@ impl Resampler {
         }
     }
 }
-pub fn tci_rx_frame(mono: &[f32]) -> Option<Vec<u8>> {
+/// TCI 2.1 Stream header (ExpertSDR3/TCI, "TCI Protocol 2.1"): receiver, sample_rate, format (3 = float32), codec,
+/// crc, length (float samples in data, both channels), type (1 = RX audio), channels, count (packet counter),
+/// reserv[7]. WSJT-X/JTDX read only the first seven words; channels was previously written to the count word.
+pub fn tci_rx_frame(mono: &[f32], count: u32) -> Option<Vec<u8>> {
     if mono.is_empty() || mono.len() > 4096 || mono.iter().any(|x| !x.is_finite() || x.abs() > 1.0) { return None; }
-    let fields = [0u32,48000,3,0,0,(mono.len()*2) as u32,1,0,2,0,0,0,0,0,0,0];
+    let fields = [0u32,48000,3,0,0,(mono.len()*2) as u32,1,2,count,0,0,0,0,0,0,0];
     let mut out = Vec::with_capacity(64+8*mono.len());
     for field in fields { out.extend(field.to_le_bytes()); }
     for sample in mono { out.extend(sample.to_le_bytes()); out.extend(sample.to_le_bytes()); }
@@ -128,9 +133,13 @@ mod tests {
     }
     #[test] fn invalid_rates() { assert!(Resampler::new(0,48000).is_none()); assert!(Resampler::new(48000,7812).is_none()); }
     #[test] fn tci_frame_layout() {
-        let f=tci_rx_frame(&[0.5,-0.25]).unwrap();
-        assert_eq!(f.len(),80); assert_eq!(&f[20..24],&4u32.to_le_bytes());
+        let f=tci_rx_frame(&[0.5,-0.25],7).unwrap();
+        let word=|i:usize|u32::from_le_bytes(f[4*i..4*i+4].try_into().unwrap());
+        assert_eq!(f.len(),80);
+        assert_eq!((0..7).map(word).collect::<Vec<_>>(),[0,48000,3,0,0,4,1]);
+        assert_eq!((word(7),word(8)),(2,7));                       // channels, packet count
+        assert!((9..16).all(|i|word(i)==0));                         // reserv[7]
         assert_eq!(&f[64..68],&0.5f32.to_le_bytes()); assert_eq!(&f[68..72],&0.5f32.to_le_bytes());
-        assert!(tci_rx_frame(&[f32::NAN]).is_none());
+        assert!(tci_rx_frame(&[f32::NAN],0).is_none());
     }
 }
