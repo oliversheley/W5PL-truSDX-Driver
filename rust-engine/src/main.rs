@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread, time::{Duration,Instant}};
-use trusdx_engine::{audio::{AudioQueue,Resampler,tci_rx_frame},protocol::{Parser,Framing,Event},tci::Session};
+use trusdx_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame},protocol::{Parser,Framing,Event},tci::Session};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
 type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
 const BLOCK:usize=960;
@@ -12,9 +12,9 @@ impl Rx {
         let mut samples=[0.0;BLOCK]; self.queue.fill(&mut samples); tci_rx_frame(&samples).expect("finite bounded samples")
     }
 }
-struct Options { port:Option<String>, simulate:bool, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64> }
+struct Options { port:Option<String>, simulate:bool, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64>, capture:Option<String> }
 fn parse(args:impl Iterator<Item=String>)->Result<Options> {
-    let mut o=Options {port:None,simulate:false,hz:0,rate:7812,listen:50001,framing:Framing::Legacy,seconds:None};
+    let mut o=Options {port:None,simulate:false,hz:0,rate:7812,listen:50001,framing:Framing::Legacy,seconds:None,capture:None};
     let mut it=args;
     while let Some(key)=it.next() {
         match key.as_str() {
@@ -25,11 +25,12 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
             "--rx-rate"=>o.rate=it.next().ok_or("missing rate")?.parse()?,
             "--listen"=>o.listen=it.next().ok_or("missing listen port")?.parse()?,
             "--seconds"=>o.seconds=Some(it.next().ok_or("missing seconds")?.parse()?),
+            "--capture"=>o.capture=Some(it.next().ok_or("missing capture path")?),
             _=>return Err(format!("unknown argument {key}").into()),
         }
     }
     if o.simulate==o.port.is_some() || !(100_000..=60_000_000).contains(&o.hz) ||
-        !(7000..=9000).contains(&o.rate) || o.listen==0 || o.seconds==Some(0) {
+        !(7000..=9000).contains(&o.rate) || o.listen==0 || o.seconds==Some(0) || (o.simulate && o.capture.is_some()) {
         return Err("choose exactly one of --simulate or --port DEVICE, provide --dial-hz, valid RX rate and port".into());
     }
     Ok(o)
@@ -42,7 +43,8 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     rx.samples+=bytes.len() as u64;
     rx.last=Some(Instant::now());
 }
-fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBool)->Result<()> {
+fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBool,capture_path:Option<String>)->Result<()> {
+    let mut capture=match capture_path { Some(p)=>Some(Capture::new(std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(p)?),MAX_CAPTURE)),None=>None };
     // The serialport API cannot guarantee glitch-free RTS during open. The radio
     // must be physically safe before connecting; this engine has no PTT command.
     let mut serial=serialport::new(port,115200).stop_bits(serialport::StopBits::Two)
@@ -59,12 +61,15 @@ fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBo
     let mut last_retry=Instant::now();
     while !stopped(stop) {
         match serial.read(&mut buf) {
-            Ok(n)=>for event in parser.feed(&buf[..n],false) {
+            Ok(n)=>{
+              if let Some(c)=capture.as_mut() { c.append(&buf[..n])?; }
+              for event in parser.feed(&buf[..n],false) {
                 match event {
                     Event::Audio(a)=>push_audio(shared,&mut resample,&a),
                     Event::Cat(_)=>{},
                     Event::Malformed=>shared.lock().unwrap().malformed+=1,
                 }
+              }
             },
             Err(e) if e.kind()==io::ErrorKind::TimedOut || e.kind()==io::ErrorKind::Interrupted=>{},
             Err(e)=>return Err(e.into()),
@@ -78,6 +83,7 @@ fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBo
     }
     // Stop RX stream, not a TX/RF confirmation.
     serial.write_all(b";UA0;")?;
+    if let Some(c)=capture { let count=c.len(); c.into_inner().flush()?; println!("Captured {count} raw bytes"); }
     Ok(())
 }
 fn simulated(rate:u32,shared:&Mutex<Rx>,stop:&AtomicBool) {
@@ -143,10 +149,10 @@ fn run(o:Options)->Result<()> {
     let sig=stop.clone();
     ctrlc::set_handler(move||sig.store(true,Ordering::Relaxed))?;
     let (worker_shared,worker_stop)=(shared.clone(),stop.clone());
-    let port=o.port.clone(); let rate=o.rate; let framing=o.framing;
+    let port=o.port.clone(); let rate=o.rate; let framing=o.framing; let capture=o.capture;
     let worker=thread::spawn(move|| {
         let result=if let Some(p)=port {
-            serial_rx(&p,rate,framing,&worker_shared,&worker_stop)
+            serial_rx(&p,rate,framing,&worker_shared,&worker_stop,capture)
         } else { simulated(rate,&worker_shared,&worker_stop); Ok(()) };
         if let Err(ref e)=result { eprintln!("Radio transport failed: {e}"); worker_stop.store(true,Ordering::Relaxed); }
         let mut rx=worker_shared.lock().unwrap(); rx.connected=false; rx.queue.clear(); rx.last=None;
@@ -176,12 +182,21 @@ fn run(o:Options)->Result<()> {
 }
 fn main()->Result<()> {
     let args:Vec<String>=env::args().skip(1).collect();
+    if args.first().map(String::as_str)==Some("--replay") {
+        if !(args.len()==4 || args.len()==5 && args[4]=="--strict") { return Err("usage: --replay CAPTURE NEW.wav RATE [--strict]".into()); }
+        let rate:u32=args[3].parse()?;
+        let input=std::fs::File::open(&args[1])?;
+        if input.metadata()?.len()>MAX_CAPTURE { return Err("capture exceeds 16 MiB".into()); }
+        let output=std::fs::OpenOptions::new().write(true).create_new(true).open(&args[2])?;
+        let stats=replay(input,output,rate,if args.len()==5 {Framing::Strict}else{Framing::Legacy})?;
+        println!("{stats:?}"); return Ok(());
+    }
     if args==["--list"] {
         for p in serialport::available_ports()? { println!("{} {:?}",p.port_name,p.port_type); }
         return Ok(());
     }
     if args.is_empty() || args==["--help"] {
-        println!("Experimental RECEIVE-ONLY engine. Never transmits.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--strict] [--rx-rate HZ] [--listen PORT]\nSet actual radio manually. No hardware interlock. Ctrl+C stops.");
+        println!("Experimental RECEIVE-ONLY engine. Never transmits.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--strict] [--rx-rate HZ] [--listen PORT] [--capture NEWFILE]\n  --replay CAPTURE NEW.wav RATE [--strict]\nSet actual radio manually. No hardware interlock. Ctrl+C stops.");
         return Ok(());
     }
     run(parse(args.into_iter())?)
