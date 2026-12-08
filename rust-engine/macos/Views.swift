@@ -801,9 +801,9 @@ struct DecodeTable: View {
         let bg: Color = sel ? Color(red: 0.1, green: 0.5, blue: 0.15) : (mine ? Theme.red.opacity(0.22) : (d.isCQ ? Theme.green.opacity(0.1) : Color.clear))
         return HStack(spacing: 0) {
             Text(d.utc).frame(width: 80, alignment: .leading)
-            Text("\(d.snr)").frame(width: 70, alignment: .trailing)
+            Text(verbatim: String(d.snr)).frame(width: 70, alignment: .trailing)
             Text(String(format: "%.1f", d.dt)).frame(width: 60, alignment: .trailing)
-            Text("\(d.df)").frame(width: 80, alignment: .trailing)
+            Text(verbatim: String(d.df)).frame(width: 80, alignment: .trailing)
             Text(d.message.split(separator: " ").joined(separator: "   ")).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 26)
                 .foregroundStyle(sel ? Color.white : (mine ? Theme.red : (d.isCQ ? Theme.green : Color.white)))
                 .opacity(d.lowConfidence ? 0.6 : 1)
@@ -837,8 +837,8 @@ struct BandActivityTable: View {
                         HStack(spacing: 0) {
                             Text(s.call).frame(width: w[0], alignment: .leading)
                             Text(s.grid ?? "").frame(width: w[1], alignment: .leading)
-                            Text("\(s.snr)").frame(width: w[2], alignment: .trailing)
-                            Text("\(s.df)").frame(width: w[3], alignment: .trailing)
+                            Text(verbatim: String(s.snr)).frame(width: w[2], alignment: .trailing)
+                            Text(verbatim: String(s.df)).frame(width: w[3], alignment: .trailing)
                             Text(s.mode).frame(width: w[4], alignment: .trailing)
                             Text(s.grid.flatMap { Maidenhead.distanceKm(e.myGrid, $0) }.map { String(format: "%.0f", $0) } ?? "").frame(width: w[5], alignment: .trailing)
                             if !compact { Text("×\(s.count)").frame(width: 80, alignment: .trailing).foregroundStyle(Theme.text2) }
