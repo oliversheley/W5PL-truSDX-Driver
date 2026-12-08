@@ -28,6 +28,7 @@ def load_driver(**options):
     spec.loader.exec_module(m)
     m.config = vars(m.build_parser().parse_args([]))
     m.config.update(options)
+    m.resolve_profile(m.config)
     m.audio_tx_rate = m.config["tx_rate"]
     m.start_ts[0] = time.monotonic() - 10        # skip the start-up grace period
     return m
@@ -940,7 +941,7 @@ class CommandLine(unittest.TestCase):
 
     def test_default_tx_rate_matches_line_capacity(self):
         m = load_driver()
-        self.assertEqual(m.build_parser().parse_args([]).tx_rate, m.max_tx_rate(2))
+        self.assertEqual(self.check().tx_rate, m.max_tx_rate(2))
         self.assertEqual(m.max_tx_rate(1), 11520)
 
     def test_rates_beyond_line_capacity_are_rejected(self):
@@ -1025,10 +1026,12 @@ class BoundedDrain(unittest.TestCase):
             if self.queued: raise AssertionError("tcdrain would block: queue not empty")
             self.flushed += 1
 
-    def test_draining_port_completes(self):
+    def test_draining_port_completes_without_tcdrain(self):
+        """tcdrain hangs on macOS (CPython #97001) and stalled for seconds on a CH340 (trusdx-mac-audio-bridge
+        0.3.0): once out_waiting is 0 the driver must not call it."""
         m = load_driver(); port = self.Port(5000, 50)
         m.drain(port)
-        self.assertEqual((port.queued, port.flushed), (0, 1))
+        self.assertEqual((port.queued, port.flushed), (0, 0))
 
     def test_stalled_port_raises_instead_of_hanging(self):
         m = load_driver(); port = self.Port(5000, 0)
@@ -1049,6 +1052,78 @@ class BoundedDrain(unittest.TestCase):
     def test_ports_without_out_waiting_use_flush(self):
         m = load_driver(); radio = FakeRadio(); self.addCleanup(radio.close)
         m.drain(radio)                          # FakeRadio / socket:// have no out_waiting
+
+
+class NgFirmwareProfile(unittest.TestCase):
+    """DL2MAN nG operating guide, section 9: TX audio is consumed at 4807.69 B/s and anything faster is discarded
+    ("pitch too high, waterfall stretched, no decode"); audio starts at the first byte >= 0x80 (no US); start with
+    ~150 ms of 0x80 keeping the wire lead ~40 ms; end with ~60 ms of 0x80, then ';' 'RX;' 'UA2;'; 8N1."""
+    def check(self, *argv):
+        import contextlib, io
+        m = load_driver(); parser = m.build_parser()
+        with contextlib.redirect_stderr(io.StringIO()):
+            return m.validate_args(parser, parser.parse_args(list(argv)))
+
+    def test_profile_defaults_and_overrides(self):
+        a = self.check("--firmware", "ng")
+        self.assertEqual((a.tx_rate, a.stop_bits), (4808, 1))
+        b = self.check()
+        self.assertEqual((b.firmware, b.tx_rate, b.stop_bits), ("2.00x", 10473, 2))
+        c = self.check("--firmware", "ng", "--stop-bits", "2")
+        self.assertEqual((c.tx_rate, c.stop_bits), (4808, 2))
+        with self.assertRaises(SystemExit):
+            self.check("--firmware", "ng", "--tx-rate", "10473")
+        self.assertEqual(self.check("--firmware", "ng", "--receive-only", "--tx-rate", "10473").tx_rate, 10473)
+
+    def test_ng_key_has_no_us_marker_and_paced_lead_in(self):
+        m = load_driver(firmware="ng"); radio = FakeRadio(streaming=True); self.addCleanup(radio.close)
+        m.audio_tx_rate = m.config["tx_rate"]
+        m.rx_seen_ts[0] = time.monotonic()
+        m.start_tx(radio, None, "test")
+        self.assertTrue(radio.tx)
+        w = radio.written()
+        after = w.split(b"TX0;", 1)[1]
+        self.assertNotIn(b"US", after)
+        self.assertEqual(set(after), {0x80})
+        self.assertGreaterEqual(len(after) / 4808, 0.150)           # >= 150 ms of lead-in silence
+        writes = [(t, d) for t, d in radio.log if d and set(d) == {0x80}]
+        first = len(writes[0][1]) / 4808
+        self.assertLessEqual(first, 0.065)                            # wire lead ~40-60 ms, not 150 ms at once
+        self.assertGreaterEqual(writes[-1][0] - writes[0][0], 0.09)   # the rest is paced in real time
+        m.stop_tx(radio, None, "test")
+
+    def test_ng_unkey_tail_then_rx_without_quiet_gap(self):
+        m = load_driver(firmware="ng"); radio = FakeRadio(streaming=True); self.addCleanup(radio.close)
+        m.audio_tx_rate = m.config["tx_rate"]
+        m.rx_seen_ts[0] = time.monotonic()
+        m.start_tx(radio, None, "test")
+        mark = len(radio.log)
+        t0 = time.perf_counter()
+        m.stop_tx(radio, None, "test")
+        self.assertLess(time.perf_counter() - t0, 0.15)               # no 200 ms + 100 ms 2.00x waits
+        tail = b"".join(d for _, d in radio.log[mark:])
+        n = 4808 * 60 // 1000
+        self.assertTrue(tail.startswith(bytes([0x80]) * n + b";RX;"), tail[:20])
+        self.assertIn(b";UA2;", tail)
+        self.assertFalse(radio.tx)
+
+    def test_legacy_profile_unchanged(self):
+        m = load_driver(); radio = FakeRadio(streaming=True); self.addCleanup(radio.close)
+        m.rx_seen_ts[0] = time.monotonic()
+        m.start_tx(radio, None, "test")
+        self.assertIn(b"TX0;US", radio.written())
+
+
+class MacSerialPorts(unittest.TestCase):
+    def test_duplicate_ch340_driver_is_explained(self):
+        from unittest.mock import patch
+        m = load_driver()
+        ports = [types.SimpleNamespace(device="/dev/cu.usbserial-1420", description="USB Serial", vid=0x1A86),
+                 types.SimpleNamespace(device="/dev/cu.wchusbserial1420", description="USB2.0-Serial", vid=0x1A86)]
+        with patch.object(m.serial.tools.list_ports, "comports", return_value=ports), patch.object(m, "platform", "darwin"):
+            with self.assertRaises(ValueError) as e:
+                m.select_radio_port("USB Serial")
+        self.assertIn("WCH", str(e.exception))
 
 
 class IdlePolling(unittest.TestCase):

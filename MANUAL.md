@@ -98,6 +98,22 @@ You need:
 
 The driver turns the radio's speaker off while it runs (use `--unmute` to keep it on).
 
+### 3.1 Firmware nG (experimental, not yet tested on air)
+
+DL2MAN's rewritten **nG** firmware keeps the same receive streaming but changes transmit (nG operating guide,
+section 9, dl2man.de/ng). Start the driver with **`--firmware ng`**, for example `./trusdx.sh --firmware ng`.
+
+- **Transmit audio rate:** nG plays transmit audio at 4807.69 samples/s and discards anything faster; the guide
+  lists "pitch too high, waterfall stretched, no decode" as the symptom. `--firmware ng` sends 4808 S/s (the 2.00x
+  default of 10473 is refused) with 8N1, starts each transmission with about 160 ms of silence, keeps the wire
+  lead near 40–60 ms, and ends with 60 ms of silence followed by `;RX;` and `;UA2;`.
+- **Keep transmit audio below about 2300 Hz.** At 4808 S/s nothing above 2404 Hz can be sent, so set WSJT-X's TX
+  audio offset (the red marker) below about 2300 Hz. Receive is unaffected.
+- **AGC:** the guide recommends AGC = **DIGI** for digital modes; set it in the radio's menu.
+- **BAND menu after a CAT frequency change** can show the band last chosen by hand. The guide calls this a known
+  display error: the relays and transmit settings follow the real frequency.
+- The firmware version is shown under menu **5.1 FW**; note it when reporting results.
+
 ---
 
 ## 4. Installing
@@ -399,8 +415,9 @@ run the `.exe` from a command prompt).
 | `--tx-audio NAME` | Audio device the driver **records transmit audio from** (the app plays into it). |
 | `--alsa` | (Linux launcher `trusdx.sh` only) Use the ALSA loopback even when PulseAudio/PipeWire runs. |
 | `--no-rtsdtr` | (Windows) Ignore RTS/DTR on COM8 as PTT. **Recommended when every program uses CAT PTT**: otherwise a program that opens COM8 with DTR/RTS high keys the radio. |
-| `--tx-rate N` | Transmit audio sample rate sent to the radio (default **10473**, what the link carries with 2 stop bits). |
-| `--stop-bits 1\|2` | Serial stop bits to the radio (default **2**: the link spaces the transmit audio evenly). `1` is the factory setting, for comparison only: with 1 stop bit, 11520 S/s fills the link and can leave the radio stuck keyed or rebooting, and lower rates sound garbled. |
+| `--firmware 2.00x\|ng` | Radio firmware family (default **2.00x**). `ng` selects the nG transmit format (section 3.1) and the 4808 S/s / 8N1 defaults. |
+| `--tx-rate N` | Transmit audio sample rate sent to the radio (default **10473** on 2.00x, what the link carries with 2 stop bits; **4808** on nG). |
+| `--stop-bits 1\|2` | Serial stop bits to the radio (default **2** on 2.00x: the link spaces the transmit audio evenly; **1** on nG). `1` is the factory setting, for comparison only: with 1 stop bit, 11520 S/s fills the link and can leave the radio stuck keyed or rebooting, and lower rates sound garbled. |
 | `--rts-low` | Compatibility option, no longer needed: the driver and the network bridge now always open the radio's USB port with **DTR high and RTS low**, as DL2MAN's CAT spec describes (RTS high may key the radio). |
 | `--serial-url URL` | Use a radio plugged into another computer that runs the network bridge, for example `socket://pi-ticulum.local:4532` (section 11.1). Stop bits and RTS are then set on the bridge. |
 | `--net-buffer MS` | With `--serial-url`: transmit audio queued ahead, so network delays never leave a gap (default **200** ms; it delays your transmit audio by the same amount). |

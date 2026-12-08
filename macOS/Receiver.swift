@@ -19,6 +19,20 @@ final class Controller: NSObject, NSApplicationDelegate {
     private var child: Process?
     private var pipe: Pipe?
     private var stopping = false
+    // While the driver runs: no idle system sleep (an overnight WSPR session must not stop when the Mac idles) and
+    // no App Nap/timer coalescing that would delay the driver's 1-20 ms audio and CAT timing.
+    private var activity: NSObjectProtocol?
+
+    private func beginReceiveActivity() {
+        guard activity == nil else { return }
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical, .idleSystemSleepDisabled],
+            reason: "Receiving with the (tr)uSDX driver")
+    }
+
+    private func endReceiveActivity() {
+        if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -202,6 +216,7 @@ final class Controller: NSObject, NSApplicationDelegate {
                 self.pipe?.fileHandleForReading.readabilityHandler = nil
                 self.child = nil
                 self.pipe = nil
+                self.endReceiveActivity()
                 self.stopping = false
                 self.state.stringValue = "Driver exited (status \(code))"
                 self.metrics.stringValue = "Driver stopped — no live metrics"
@@ -215,6 +230,7 @@ final class Controller: NSObject, NSApplicationDelegate {
             try proc.run()
             child = proc
             pipe = output
+            beginReceiveActivity()
             state.stringValue = "Driver process running — confirm radio RX in log"
             pending.removeAll()
             lastStatus = nil
