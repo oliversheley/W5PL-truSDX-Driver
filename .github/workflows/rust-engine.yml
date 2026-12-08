@@ -2,15 +2,15 @@ name: Rust engine
 on:
   push:
     branches: [development/rust-engine]
+    paths: ['rust-engine/**', '.github/workflows/rust-engine.yml']
+  pull_request:
+    paths: ['rust-engine/**', '.github/workflows/rust-engine.yml']
   workflow_dispatch:
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    # macOS (Apple Silicon) only: the project targets MacBook Air portable operation.
     timeout-minutes: 15
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-latest
     defaults:
       run:
         working-directory: rust-engine
@@ -25,19 +25,15 @@ jobs:
       - run: cargo run --locked --release -- --simulate --dial-hz 7038600 --seconds 2
       - uses: actions/upload-artifact@v4
         with:
-          name: rust-engine-${{ matrix.os }}
-          path: |
-            rust-engine/target/release/trusdx-engine
-            rust-engine/target/release/trusdx-engine.exe
+          name: rust-engine-macos
+          path: rust-engine/target/release/trusdx-engine
           retention-days: 14
       - name: Build bundled Swift and Rust macOS app
-        if: runner.os == 'macOS'
         run: |
           bash macos/build.sh
           ditto -c -k --keepParent "build/truSDX Rust Receiver.app" build/trusdx-rust-receiver.zip
           shasum -a 256 build/trusdx-rust-receiver.zip > build/SHA256SUMS.txt
       - name: Upload native macOS app
-        if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: trusdx-rust-macos-app
