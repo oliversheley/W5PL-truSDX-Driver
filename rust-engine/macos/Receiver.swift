@@ -20,6 +20,20 @@ final class Controller: NSObject, NSApplicationDelegate {
     private var lastUpdate: TimeInterval?
     private var timer: Timer?
     private var stopping = false
+    // While the engine runs: no idle system sleep (an overnight WSPR session must not stop when the Mac idles) and
+    // no App Nap/timer coalescing that would delay the engine's 20 ms TCI frame timing.
+    private var activity: NSObjectProtocol?
+
+    private func beginReceiveActivity() {
+        guard activity == nil else { return }
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical, .idleSystemSleepDisabled],
+            reason: "Receiving with the (tr)uSDX engine")
+    }
+
+    private func endReceiveActivity() {
+        if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -145,6 +159,7 @@ final class Controller: NSObject, NSApplicationDelegate {
                 guard let self=self,self.process === finished else{return}
                 self.pipe?.fileHandleForReading.readabilityHandler=nil
                 self.process=nil;self.pipe=nil;self.stopping=false
+                self.endReceiveActivity()
                 self.status.stringValue="Engine exited (\(finished.terminationStatus))"
                 self.metrics.stringValue="No live data";self.item?.button?.title="truSDX · Off"
                 self.refresh()
@@ -152,6 +167,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         }
         do {
             try p.run(); process=p;pipe=output
+            beginReceiveActivity()
             status.stringValue=simulate ? "Simulation — TCI localhost:50001" : "Physical receive experiment — TCI localhost:50001"
             item?.button?.title="truSDX · Starting"
             append("\n--- Starting engine ---\n")
