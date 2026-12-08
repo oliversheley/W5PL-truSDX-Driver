@@ -18,9 +18,9 @@ The simulation produces an artificial 1 kHz tone; it is not a WSPR or FT8 signal
     cargo run --locked --release -- --list
     cargo run --locked --release -- --port /dev/cu.YOUR_RADIO --dial-hz 7038600
 
-Use the actual device path. Set the radio manually to USB and the correct dial, turn off radio VOX/automatic TX, disable TX in your digital application and use a suitable dummy load initially. Never rely on this program as a hardware interlock. The serial library sets RTS low immediately after open but cannot prevent transient line assertions at open; use a physically safe bench setup. This engine has no TX command sender. It sends legacy UA2/UA0 for streaming control, with bounded UA2 retries; actual nG support is not established. Ctrl+C stops the service.
+Use the actual device path. Set the radio manually to USB and the correct dial, turn off radio VOX/automatic TX, disable TX in your digital application and use a suitable dummy load initially. Never rely on this program as a hardware interlock. The serial library sets RTS low immediately after open but cannot prevent transient line assertions at open; use a physically safe bench setup. This engine has no TX command sender. It sends legacy UA2/UA0 for streaming control, with bounded UA2 retries and best-effort UA0 cleanup even on errors; actual nG support is not established. Ctrl+C stops the service.
 
-Set --strict to require US frames (legacy unmarked fallback is ambiguous). --rx-rate accepts 7000–9000 Hz, default 7812, pending measurement. Dial frequency is user-supplied metadata, not live CAT feedback. No tuning commands, RF measurements or TX audio are implemented.
+Strict US framing is now the default, following the published legacy protocol; use --legacy explicitly for unmarked audio (ambiguous, can misclassify bytes). The receive-only serial format defaults to 115200 8N1; --stop-bits 2 is an explicit compatibility option. The older two-stop-bit pacing workaround was for TX, not established as required for RX. Neither profile establishes nG compatibility. --rx-rate accepts 7000–9000 Hz, default 7812, pending measurement. Dial frequency is user-supplied metadata, not live CAT feedback. No tuning commands, RF measurements or TX audio are implemented.
 
 ## Architecture
 
@@ -44,7 +44,7 @@ The Swift controller launches the bundled standalone Rust executable directly. I
 
     cargo run --locked --release -- --port /dev/cu.YOUR_RADIO --dial-hz 7038600 --capture ng-rx.bin
     cargo run --locked --release -- --replay ng-rx.bin ng-rx.wav 7812
-    cargo run --locked --release -- --replay ng-rx.bin ng-rx-strict.wav 7812 --strict
+    cargo run --locked --release -- --replay ng-rx.bin ng-rx-legacy.wav 7812 --legacy
 
 Capture is opt-in, capped at 16 MiB and refuses overwriting files. Replay strips CAT framing and writes native-rate mono 16-bit PCM without accessing the radio. Compare strict versus legacy parsing against real nG captures. The capture contains serial data; review before sharing. It is not timestamped and cannot establish arrival jitter or oscillator accuracy.
 

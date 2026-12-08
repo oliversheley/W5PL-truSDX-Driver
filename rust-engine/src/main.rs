@@ -30,14 +30,16 @@ impl Rx {
         if duration>=5.0 && last.elapsed()<Duration::from_millis(500) { Some(self.rate_samples as f64/duration) } else { None }
     }
 }
-struct Options { port:Option<String>, simulate:bool, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64>, capture:Option<String> }
+struct Options { port:Option<String>, simulate:bool, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64>, capture:Option<String>, stop_bits:u8 }
 fn parse(args:impl Iterator<Item=String>)->Result<Options> {
-    let mut o=Options {port:None,simulate:false,hz:0,rate:7812,listen:50001,framing:Framing::Legacy,seconds:None,capture:None};
+    let mut o=Options {port:None,simulate:false,hz:0,rate:7812,listen:50001,framing:Framing::Strict,seconds:None,capture:None,stop_bits:1};
     let mut it=args;
     while let Some(key)=it.next() {
         match key.as_str() {
             "--simulate"=>o.simulate=true,
             "--strict"=>o.framing=Framing::Strict,
+            "--legacy"=>o.framing=Framing::Legacy,
+            "--stop-bits"=>o.stop_bits=it.next().ok_or("missing stop bits")?.parse()?,
             "--port"=>o.port=Some(it.next().ok_or("missing port")?),
             "--dial-hz"=>o.hz=it.next().ok_or("missing dial")?.parse()?,
             "--rx-rate"=>o.rate=it.next().ok_or("missing rate")?.parse()?,
@@ -48,7 +50,7 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
         }
     }
     if o.simulate==o.port.is_some() || !(100_000..=60_000_000).contains(&o.hz) ||
-        !(7000..=9000).contains(&o.rate) || o.listen==0 || o.seconds==Some(0) || (o.simulate && o.capture.is_some()) {
+        !(7000..=9000).contains(&o.rate) || o.listen==0 || o.seconds==Some(0) || !matches!(o.stop_bits,1|2) || (o.simulate && o.capture.is_some()) {
         return Err("choose exactly one of --simulate or --port DEVICE, provide --dial-hz, valid RX rate and port".into());
     }
     Ok(o)
@@ -71,11 +73,11 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     rx.samples+=bytes.len() as u64;
     rx.last=Some(now);
 }
-fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBool,capture_path:Option<String>)->Result<()> {
+fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBool,capture_path:Option<String>,stop_bits:u8)->Result<()> {
     let mut capture=match capture_path { Some(p)=>Some(Capture::new(std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(p)?),MAX_CAPTURE)),None=>None };
     // The serialport API cannot guarantee glitch-free RTS during open. The radio
     // must be physically safe before connecting; this engine has no PTT command.
-    let mut serial=serialport::new(port,115200).stop_bits(serialport::StopBits::Two)
+    let mut serial=serialport::new(port,115200).stop_bits(if stop_bits==2 {serialport::StopBits::Two}else{serialport::StopBits::One})
         .flow_control(serialport::FlowControl::None).dtr_on_open(true)
         .timeout(Duration::from_millis(100)).open()?;
     serial.write_request_to_send(false)?;
@@ -232,10 +234,10 @@ fn run(o:Options)->Result<()> {
     let sig=stop.clone();
     ctrlc::set_handler(move||sig.store(true,Ordering::Relaxed))?;
     let (worker_shared,worker_stop)=(shared.clone(),stop.clone());
-    let port=o.port.clone(); let rate=o.rate; let framing=o.framing; let capture=o.capture;
+    let port=o.port.clone(); let rate=o.rate; let framing=o.framing; let capture=o.capture; let stop_bits=o.stop_bits;
     let worker=thread::spawn(move|| {
         let result=if let Some(p)=port {
-            serial_rx(&p,rate,framing,&worker_shared,&worker_stop,capture)
+            serial_rx(&p,rate,framing,&worker_shared,&worker_stop,capture,stop_bits)
         } else { simulated(rate,&worker_shared,&worker_stop); Ok(()) };
         if let Err(ref e)=result { eprintln!("Radio transport failed: {e}"); worker_stop.store(true,Ordering::Relaxed); }
         let mut rx=worker_shared.lock().unwrap(); rx.connected=false; rx.queue.clear(); rx.last=None;
@@ -272,12 +274,13 @@ fn run(o:Options)->Result<()> {
 fn main()->Result<()> {
     let args:Vec<String>=env::args().skip(1).collect();
     if args.first().map(String::as_str)==Some("--replay") {
-        if !(args.len()==4 || args.len()==5 && args[4]=="--strict") { return Err("usage: --replay CAPTURE NEW.wav RATE [--strict]".into()); }
+        if !(args.len()==4 || args.len()==5 && matches!(args[4].as_str(),"--strict"|"--legacy")) { return Err("usage: --replay CAPTURE NEW.wav RATE [--strict|--legacy]".into()); }
         let rate:u32=args[3].parse()?;
+        if !(7000..=9000).contains(&rate) { return Err("invalid RX rate".into()); }
         let input=std::fs::File::open(&args[1])?;
         if input.metadata()?.len()>MAX_CAPTURE { return Err("capture exceeds 16 MiB".into()); }
         let output=std::fs::OpenOptions::new().write(true).create_new(true).open(&args[2])?;
-        let stats=replay(input,output,rate,if args.len()==5 {Framing::Strict}else{Framing::Legacy})?;
+        let stats=replay(input,output,rate,if args.get(4).is_some_and(|v|v=="--legacy") {Framing::Legacy}else{Framing::Strict})?;
         println!("{stats:?}"); return Ok(());
     }
     if args==["--list"] {
@@ -285,7 +288,7 @@ fn main()->Result<()> {
         return Ok(());
     }
     if args.is_empty() || args==["--help"] {
-        println!("Experimental RECEIVE-ONLY engine. Never transmits.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--strict] [--rx-rate HZ] [--listen PORT] [--capture NEWFILE]\n  --replay CAPTURE NEW.wav RATE [--strict]\nSet actual radio manually. No hardware interlock. Ctrl+C stops.");
+        println!("Experimental RECEIVE-ONLY engine. No hardware TX command path.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--capture NEWFILE]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nSet actual radio manually. No hardware interlock. Ctrl+C stops.");
         return Ok(());
     }
     run(parse(args.into_iter())?)
@@ -295,7 +298,11 @@ mod tests {
     use super::*;
     fn args<'a>(a:&'a [&'a str])->impl Iterator<Item=String>+'a { a.iter().map(|s|s.to_string()) }
     #[test] fn invalid_cli() {
-        assert!(parse(args(&["--simulate","--dial-hz","7038600"])).is_ok());
+        let options=parse(args(&["--simulate","--dial-hz","7038600"])).unwrap();
+        assert_eq!(options.framing,Framing::Strict); assert_eq!(options.stop_bits,1);
+        let legacy=parse(args(&["--simulate","--dial-hz","7038600","--legacy","--stop-bits","2"])).unwrap();
+        assert_eq!(legacy.framing,Framing::Legacy); assert_eq!(legacy.stop_bits,2);
+        assert!(parse(args(&["--simulate","--dial-hz","7038600","--stop-bits","3"])).is_err());
         assert!(parse(args(&["--simulate","--port","foo","--dial-hz","7038600"])).is_err());
         assert!(parse(args(&["--port","foo","--dial-hz","7038600","--rx-rate","0"])).is_err());
         assert!(parse(args(&["--port","foo","--dial-hz","7038600","--tx"])).is_err());

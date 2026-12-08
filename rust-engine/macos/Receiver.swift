@@ -34,6 +34,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         warning.maximumNumberOfLines = 0
         warning.textColor = .secondaryLabelColor
         mode.state = .on
+        strict.state = .on
         mode.target = self; mode.action = #selector(refresh)
         port.placeholderString = "/dev/cu.usbserial…"
         dial.placeholderString = "Manually selected dial Hz"
@@ -127,7 +128,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         p.executableURL=executable
         var args=["--dial-hz",String(hz),"--rx-rate",String(sampleRate)]
         if simulate {args.append("--simulate")} else {args += ["--port",port.stringValue]}
-        if strict.state == .on {args.append("--strict")}
+        if strict.state != .on {args.append("--legacy")}
         p.arguments=args
         p.standardOutput=output; p.standardError=output
         pending.removeAll(); lastUpdate=nil
