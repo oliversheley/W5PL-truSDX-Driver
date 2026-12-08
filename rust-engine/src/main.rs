@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread, time::{Duration,Instant}};
 use std::collections::VecDeque;
+use std::net::{SocketAddr,UdpSocket};
 use trusdx_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
-    safety::{Safety,RadioState},sim::SimRadio,spectrum::{self,Analyzer},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ}};
+    safety::{Safety,RadioState},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ}};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
 type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
 const BLOCK:usize=960;
@@ -24,22 +25,26 @@ struct TxShared {
     queue:VecDeque<u8>, client:Option<u64>, underrun_bytes:u64, dropped_bytes:u64, transmissions:u64,
     /// When the worker asked the radio for its dial before keying; keying waits for an FA reply newer than this.
     dial_asked:Option<Instant>,
+    /// Bytes written to the radio while keyed, and the peak of the latest TX audio block (for the app's meter).
+    sent_bytes:u64, level:Option<(f32,Instant)>,
 }
 impl TxShared {
     fn new(policy:Option<TxPolicy>,max_tx:Duration)->Self {
         Self{policy,safety:Safety::new(policy.is_none(),max_tx),key_req:None,keyed:false,refused:None,
-            queue:VecDeque::new(),client:None,underrun_bytes:0,dropped_bytes:0,transmissions:0,dial_asked:None}
+            queue:VecDeque::new(),client:None,underrun_bytes:0,dropped_bytes:0,transmissions:0,dial_asked:None,sent_bytes:0,level:None}
     }
 }
 struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64, primed:bool, epoch:u64, source_epoch:u64, rate_start:Option<Instant>, rate_samples:u64, resample_clips:u64, rate_ppm:i32, queue_error:f64, frames:u32,
     /// Dial last reported by the radio (FA reply), and a tuning request waiting for the radio worker.
     radio_hz:Option<u64>, tune:Option<u64>, dial_at:Option<Instant>,
     /// Waterfall feed: analyser of every received byte (streaming or not) and the latest quantised spectrum.
-    analyzer:Analyzer, spectrum:Option<(u64,Vec<u8>)> }
+    analyzer:Analyzer, spectrum:Option<(u64,Vec<u8>)>,
+    /// Receive audio level: smoothed mean square of the radio's samples (full-scale sine = 0.5).
+    level:f64 }
 impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
-    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None} }
+    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
     }
@@ -65,10 +70,10 @@ impl Rx {
     }
 }
 struct Options { port:Option<String>, simulate:bool, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64>, capture:Option<String>, stop_bits:u8,
-    tx:bool, license:Option<License>, any_frequency:bool, max_tx:u64, app:bool }
+    tx:bool, license:Option<License>, any_frequency:bool, max_tx:u64, app:bool, wsjtx_port:Option<u16> }
 fn parse(args:impl Iterator<Item=String>)->Result<Options> {
     let mut o=Options {port:None,simulate:false,hz:0,rate:7812,listen:50001,framing:Framing::Strict,seconds:None,capture:None,stop_bits:1,
-        tx:false,license:None,any_frequency:false,max_tx:150,app:false};
+        tx:false,license:None,any_frequency:false,max_tx:150,app:false,wsjtx_port:None};
     let mut it=args;
     while let Some(key)=it.next() {
         match key.as_str() {
@@ -84,6 +89,7 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
             "--capture"=>o.capture=Some(it.next().ok_or("missing capture path")?),
             "--tx"=>o.tx=true,
             "--app"=>o.app=true,
+            "--wsjtx-udp"=>o.wsjtx_port=Some(it.next().ok_or("missing WSJT-X UDP port")?.parse()?),
             "--license"=>o.license=Some(License::parse(&it.next().ok_or("missing licence class")?).ok_or("--license: only 'extra' is implemented")?),
             "--allow-any-frequency"=>o.any_frequency=true,
             "--max-tx-seconds"=>o.max_tx=it.next().ok_or("missing seconds")?.parse()?,
@@ -98,6 +104,8 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
         return Err("--tx needs --license CLASS (checked against its data segments) or --allow-any-frequency".into());
     }
     if o.any_frequency && !o.tx { return Err("--allow-any-frequency only applies with --tx".into()); }
+    if o.wsjtx_port.is_some() && !o.app { return Err("--wsjtx-udp needs --app".into()); }
+    if o.wsjtx_port==Some(0) || o.wsjtx_port==Some(o.listen) { return Err("invalid WSJT-X UDP port".into()); }
     if !o.tx { o.license=None; }
     if !(1..=300).contains(&o.max_tx) { return Err("--max-tx-seconds must be 1-300 (a WSPR transmission is ~111 s)".into()); }
     Ok(o)
@@ -127,6 +135,9 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
         rx.idle_samples+=bytes.len() as u64;
         resample.reset();
     }
+    let ms=bytes.iter().map(|&b|{ let v=(f64::from(b)-128.0)/128.0; v*v }).sum::<f64>()/bytes.len() as f64;
+    let k=(bytes.len() as f64/1500.0).min(1.0);   // ~0.2 s time constant at 7812 Hz
+    rx.level+=(ms-rx.level)*k;
     if let Some(bins)=rx.analyzer.push(bytes) { let seq=rx.spectrum.as_ref().map_or(1,|(n,_)|n+1); rx.spectrum=Some((seq,bins)); }
     rx.samples+=bytes.len() as u64;
     rx.last=Some(now);
@@ -178,6 +189,7 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
         let now=cfg.engine_start.elapsed();
         let (write,event)=transmit_step(shared,&mut pacer,now);
         if !write.is_empty() {
+            if pacer.is_some() || event.is_some() { shared.lock().unwrap().tx.sent_bytes+=write.len() as u64; }
             if let Err(e)=port.write_all(&write) {
                 if pacer.is_some() || matches!(event,Some(TxEvent::Unkeyed)) {
                     let _=port.write_all(b";RX;");   // one more try; RF state is unknown either way
@@ -383,9 +395,11 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,sessi
             Ok(Message::Binary(data)) if s.transmitting=>{
                 match tx::parse_tx_audio(&data) {
                     Ok(left)=>{
+                        let peak=left.iter().fold(0.0f32,|m,v|m.max(v.abs()));
                         let mut bytes=Vec::with_capacity(left.len()/9+2);
                         down.push(&left,|v|bytes.push(tx::encode(v)));
                         let mut rx=shared.lock().unwrap();
+                        rx.tx.level=Some((peak,Instant::now()));
                         rx.tx.queue.extend(bytes);
                         let max=(NG_TX_HZ*tx::MAX_QUEUED_MS as f64/1000.0) as usize;
                         while rx.tx.queue.len()>max { rx.tx.queue.pop_front(); rx.tx.dropped_bytes+=1; }
@@ -409,6 +423,14 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,sessi
             if let Some(hz)=answer {
                 pending_tune=None;
                 if hz!=want { eprintln!("TCI tune to {want} Hz not confirmed; radio reports {hz} Hz"); }
+                ws.send(Message::Text(format!("vfo:0,0,{hz};").into()))?;
+                ws.send(Message::Text(format!("dds:0,{hz};").into()))?;
+            }
+        }
+        if pending_tune.is_none() {
+            let reported=shared.lock().unwrap().radio_hz;
+            if let Some(hz)=reported.filter(|h|*h!=s.hz) {   // tuned by the app or the front panel
+                s.hz=hz;
                 ws.send(Message::Text(format!("vfo:0,0,{hz};").into()))?;
                 ws.send(Message::Text(format!("dds:0,{hz};").into()))?;
             }
@@ -453,13 +475,7 @@ fn status_text(rx:&Rx)->String {
     format!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={} prefill_silence={} resample_clips={} rate_trim_ppm={} radio_dial_hz={} observed_hz={} tx_state={:?} tx_keyed={} tx_count={} tx_underrun_bytes={} tx_dropped_bytes={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,rx.radio_hz.map_or("unknown".to_string(),|h|h.to_string()),rx.observed_rate().map_or("unknown".to_string(),|v|format!("{v:.2}")),rx.tx.safety.state,rx.tx.keyed,rx.tx.transmissions,rx.tx.underrun_bytes,rx.tx.dropped_bytes)
 }
 /// Fixed engine settings echoed in every app status line.
-struct StatusMeta { listen:u16, simulate:bool, policy:Option<TxPolicy>, max_tx:u64, dial:u64 }
-fn json_str(s:&str)->String {
-    let mut out=String::from("\"");
-    for c in s.chars() { match c { '"'=>out.push_str("\\\""), '\\'=>out.push_str("\\\\"), c if (c as u32)<0x20=>out.push_str(&format!("\\u{:04x}",c as u32)), c=>out.push(c) } }
-    out.push('"'); out
-}
-fn json_opt<T:std::fmt::Display>(v:Option<T>)->String { v.map_or("null".into(),|v|v.to_string()) }
+struct StatusMeta { listen:u16, simulate:bool, policy:Option<TxPolicy>, max_tx:u64, dial:u64, wsjtx_port:Option<u16>, wsjtx_seen:Arc<Mutex<Option<WsjtxPeer>>> }
 /// One-line machine-readable status for the macOS app (`TRUSDX_STATUS {...}`, once a second with --app).
 fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
     let fresh=rx.last.is_some_and(|t|t.elapsed()<Duration::from_millis(500));
@@ -467,11 +483,74 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
     format!(concat!("{{\"uptime_s\":{:.1},\"simulated\":{},\"tci_port\":{},\"start_dial_hz\":{},\"connected\":{},\"fresh\":{},\"streaming\":{},",
         "\"radio_dial_hz\":{},\"observed_hz\":{},\"input_samples\":{},\"idle_samples\":{},\"malformed\":{},\"queue\":{},\"dropped\":{},\"missing\":{},",
         "\"prefill_silence\":{},\"resample_clips\":{},\"rate_trim_ppm\":{},\"tx_policy\":{},\"max_tx_s\":{},\"tx_state\":{},\"tx_keyed\":{},",
-        "\"tx_fault\":{},\"tx_refused\":{},\"tx_count\":{},\"tx_underrun_bytes\":{},\"tx_dropped_bytes\":{},\"client\":{}}}"),
+        "\"tx_fault\":{},\"tx_refused\":{},\"tx_count\":{},\"tx_underrun_bytes\":{},\"tx_dropped_bytes\":{},\"client\":{},",
+        "\"rx_level_dbfs\":{},\"tx_level_dbfs\":{},\"tx_sent_bytes\":{},\"wsjtx_port\":{},\"wsjtx\":{},\"tune_pending\":{}}}"),
         uptime.as_secs_f64(),m.simulate,m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
         rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,
         json_str(&policy),m.max_tx,json_str(&format!("{:?}",rx.tx.safety.state)),rx.tx.keyed,json_opt(rx.tx.safety.last_fault.map(|f|json_str(&format!("{f:?}")))),
-        json_opt(rx.tx.refused.as_deref().map(json_str)),rx.tx.transmissions,rx.tx.underrun_bytes,rx.tx.dropped_bytes,rx.tx.client.is_some())
+        json_opt(rx.tx.refused.as_deref().map(json_str)),rx.tx.transmissions,rx.tx.underrun_bytes,rx.tx.dropped_bytes,rx.tx.client.is_some(),
+        if fresh && rx.level>0.0 { format!("{:.1}",(10.0*(2.0*rx.level).log10()).max(-120.0)) } else { "null".into() },
+        rx.tx.level.filter(|(_,t)|t.elapsed()<Duration::from_secs(1)).map_or("null".into(),|(p,_)|format!("{:.1}",(20.0*f64::from(p).max(1e-6).log10()).max(-120.0))),
+        rx.tx.sent_bytes,json_opt(m.wsjtx_port),m.wsjtx_seen.lock().map(|p|p.as_ref().map_or("null".to_string(),|(_,id,_)|json_str(id))).unwrap_or_else(|_|"null".into()),rx.tune.is_some())
+}
+/// The WSJT-X instance last heard on UDP: where to send replies, its id, and when it was heard.
+type WsjtxPeer=(SocketAddr,String,Instant);
+fn wsjtx_loop(sock:&UdpSocket,peer:&Mutex<Option<WsjtxPeer>>,stop:&AtomicBool,out:&mut impl Write) {
+    let mut buf=[0u8;8192];
+    while !stopped(stop) {
+        match sock.recv_from(&mut buf) {
+            Ok((n,from))=>if let Some(p)=wsjtx::parse(&buf[..n]) {
+                *peer.lock().unwrap()=if p.kind==6 { None } else { Some((from,p.id.clone(),Instant::now())) };
+                if let Some(line)=p.line { let _=writeln!(out,"{line}"); let _=out.flush(); }
+            },
+            Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{},
+            Err(e)=>{ eprintln!("WSJT-X UDP: {e}"); thread::sleep(Duration::from_millis(200)); },
+        }
+    }
+}
+/// One app command; returns the acknowledgement (JSON). Tuning and WSJT-X requests never key the radio themselves.
+fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Option<WsjtxPeer>>)->String {
+    let ack=|cmd:&str,ok:bool,why:&str|format!("{{\"cmd\":{},\"ok\":{ok},\"detail\":{}}}",json_str(cmd),json_str(why));
+    let (cmd,rest)=line.split_once(' ').unwrap_or((line,""));
+    let to_wsjtx=|bytes:Vec<u8>|->String {
+        let target=peer.lock().unwrap().clone();
+        match (udp,target) {
+            (Some(sock),Some((addr,_,_)))=>match sock.send_to(&bytes,addr) { Ok(_)=>ack(cmd,true,"sent to WSJT-X"), Err(e)=>ack(cmd,false,&e.to_string()) },
+            (None,_)=>ack(cmd,false,"WSJT-X UDP is not enabled"),
+            (_,None)=>ack(cmd,false,"WSJT-X has not been heard on UDP yet"),
+        }
+    };
+    let id=||peer.lock().unwrap().as_ref().map_or("WSJT-X".to_string(),|(_,id,_)|id.clone());
+    match cmd {
+        "TUNE"=>{
+            let Ok(hz)=rest.trim().parse::<u64>() else { return ack(cmd,false,"bad frequency") };
+            if !(100_000..=60_000_000).contains(&hz) { return ack(cmd,false,"frequency out of range"); }
+            let mut rx=shared.lock().unwrap();
+            if rx.tx.keyed || rx.tx.key_req==Some(true) { return ack(cmd,false,"not while transmitting"); }
+            if !rx.connected { return ack(cmd,false,"radio not connected"); }
+            rx.tune=Some(hz); rx.radio_hz=None;
+            ack(cmd,true,&format!("tuning to {hz} Hz"))
+        },
+        "HALT"=>{
+            let mut rx=shared.lock().unwrap();
+            let keyed=rx.tx.keyed;
+            rx.tx.key_req=Some(false); rx.tx.queue.clear();
+            ack(cmd,true,if keyed {"un-keying"} else {"not transmitting"})
+        },
+        "WSJTX_HALT"=>to_wsjtx(wsjtx::halt_tx(&id(),false)),
+        "WSJTX_FREETEXT"=>{
+            let Some((send,text))=rest.split_once('\t') else { return ack(cmd,false,"expected SEND<TAB>TEXT") };
+            if text.len()>40 { return ack(cmd,false,"message too long"); }
+            to_wsjtx(wsjtx::free_text(&id(),text,send=="1"))
+        },
+        "WSJTX_REPLY"=>{
+            let f:Vec<&str>=rest.split('\t').collect();
+            let parsed=(|| Some(wsjtx::ReplyTo{time_ms:f.first()?.parse().ok()?,snr:f.get(1)?.parse().ok()?,dt:f.get(2)?.parse().ok()?,
+                df:f.get(3)?.parse().ok()?,mode:f.get(4)?,message:f.get(5)?,low_confidence:f.get(6)==Some(&"1")}))();
+            match parsed { Some(r)=>to_wsjtx(wsjtx::reply(&id(),&r)), None=>ack(cmd,false,"expected TIME<TAB>SNR<TAB>DT<TAB>DF<TAB>MODE<TAB>MESSAGE") }
+        },
+        _=>ack(cmd,false,"unknown command"),
+    }
 }
 fn run(o:Options)->Result<()> {
     let listener=TcpListener::bind(("127.0.0.1",o.listen))?;
@@ -499,8 +578,29 @@ fn run(o:Options)->Result<()> {
             Some(TxPolicy::AnyFrequency)=>format!("TRANSMIT ENABLED ON ANY FREQUENCY (--allow-any-frequency): no band or segment check; the control operator is responsible; {} s limit",o.max_tx),
             None=>"receive only".into() });
     let started=Instant::now();
+    let peer:Arc<Mutex<Option<WsjtxPeer>>>=Arc::new(Mutex::new(None));
+    let udp=match o.wsjtx_port {
+        Some(port)=>{
+            let sock=UdpSocket::bind(("127.0.0.1",port)).map_err(|e|format!("WSJT-X UDP port {port}: {e} (is GridTracker or JTAlert using it?)"))?;
+            sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+            let (rsock,rpeer,rstop)=(sock.try_clone()?,peer.clone(),stop.clone());
+            thread::spawn(move||wsjtx_loop(&rsock,&rpeer,&rstop,&mut io::stdout()));
+            Some(sock)
+        },
+        None=>None,
+    };
+    if o.app {
+        // Commands from the macOS app, one per line on stdin. The thread is not joined: stdin may stay open.
+        let (cshared,cpeer)=(shared.clone(),peer.clone());
+        thread::spawn(move|| {
+            for line in io::stdin().lines() {
+                let Ok(line)=line else { break };
+                println!("TRUSDX_ACK {}",app_command(line.trim_end(),&cshared,udp.as_ref(),&cpeer));
+            }
+        });
+    }
     let status_shared=shared.clone(); let status_stop=stop.clone();
-    let status_worker={ let meta=StatusMeta{listen:o.listen,simulate:o.simulate,policy,max_tx:o.max_tx,dial:o.hz}; let app=o.app;
+    let status_worker={ let meta=StatusMeta{listen:o.listen,simulate:o.simulate,policy,max_tx:o.max_tx,dial:o.hz,wsjtx_port:o.wsjtx_port,wsjtx_seen:peer.clone()}; let app=o.app;
       thread::spawn(move|| {
         let mut tick=0u32; let mut sent=0u64;
         while !stopped(&status_stop) {
@@ -546,7 +646,7 @@ fn main()->Result<()> {
         return Ok(());
     }
     if args.is_empty() || args==["--help"] {
-        println!("Experimental (tr)uSDX nG TCI engine. Receive only unless --tx is given.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--capture NEWFILE]\n       [--tx (--license extra | --allow-any-frequency) [--max-tx-seconds 150]] [--app]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nTransmit uses the nG firmware format and only inside your licence's data segments, unless\n--allow-any-frequency (no frequency check; the control operator is responsible). A safety trip locks TX out\nuntil restart. Software is not a hardware interlock. Ctrl+C stops.");
+        println!("Experimental (tr)uSDX nG TCI engine. Receive only unless --tx is given.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--capture NEWFILE]\n       [--tx (--license extra | --allow-any-frequency) [--max-tx-seconds 150]] [--app [--wsjtx-udp 2237]]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nTransmit uses the nG firmware format and only inside your licence's data segments, unless\n--allow-any-frequency (no frequency check; the control operator is responsible). A safety trip locks TX out\nuntil restart. Software is not a hardware interlock. Ctrl+C stops.");
         return Ok(());
     }
     run(parse(args.into_iter())?)
@@ -630,7 +730,7 @@ mod tests {
         let mut rx=Rx::with_tx(Some(TxPolicy::Segments(License::Extra)),Duration::from_secs(150));
         rx.tx.refused=Some("dial 7300000 Hz is \"outside\" data\nsegments \\ x".into());
         rx.radio_hz=Some(7_074_000);
-        let m=StatusMeta{listen:50001,simulate:true,policy:Some(TxPolicy::Segments(License::Extra)),max_tx:150,dial:7_074_000};
+        let m=StatusMeta{listen:50001,simulate:true,policy:Some(TxPolicy::Segments(License::Extra)),max_tx:150,dial:7_074_000,wsjtx_port:None,wsjtx_seen:Arc::new(Mutex::new(None))};
         let line=status_json(&rx,&m,Duration::from_millis(1500));
         assert!(!line.contains('\n'));
         for part in ["\"tx_policy\":\"extra\"","\"radio_dial_hz\":7074000","\"observed_hz\":null","\"tx_fault\":null","\"tci_port\":50001",
@@ -906,7 +1006,11 @@ mod tx_end_to_end {
         let mut st=Station::start(14_074_000,Some(License::Extra),Duration::from_secs(150));
         st.radio.front_panel_tune(14_230_000);                // the engine still believes 14.074 MHz
         st.ws().send(Message::Text("trx:0,true;".into())).unwrap();
-        assert_eq!(st.text(1.0).as_deref(),Some("trx:0,false;"));
+        // The fresh dial read is also reported to the client (vfo/dds) before the refusal.
+        let mut texts=Vec::new();
+        while let Some(t)=st.text(1.0) { let done=t.starts_with("trx:"); texts.push(t); if done { break; } }
+        assert_eq!(texts.last().map(String::as_str),Some("trx:0,false;"),"{texts:?}");
+        assert!(texts.contains(&"vfo:0,0,14230000;".to_string()),"{texts:?}");
         let (log,_)=st.finish();
         assert!(!log.commands.contains(&"TX0".into()));
     }
@@ -968,5 +1072,56 @@ mod tx_end_to_end {
         assert!(!log.keyed);
         let c=&log.commands; assert_eq!(c.last().map(String::as_str),Some("UA0"));
         assert!(c.contains(&"RX".into()));
+    }
+    fn no_peer()->Mutex<Option<WsjtxPeer>> { Mutex::new(None) }
+    #[test] fn app_tuning_reaches_the_radio_and_the_tci_client_but_never_while_keyed() {
+        let mut st=Station::start(7_074_000,Some(License::Extra),Duration::from_secs(150));
+        let ack=app_command("TUNE 14074000",&st.shared,None,&no_peer());
+        assert!(ack.contains("\"ok\":true"),"{ack}");
+        let mut seen=Vec::new();
+        while let Some(t)=st.text(1.5) { let done=t=="vfo:0,0,14074000;"; seen.push(t); if done { break; } }
+        assert!(seen.iter().any(|t|t=="vfo:0,0,14074000;"),"client told about the new dial: {seen:?}");
+        assert_eq!(st.shared.lock().unwrap().radio_hz,Some(14_074_000));
+        for bad in ["TUNE 99","TUNE x","TUNE 70000000"] { assert!(app_command(bad,&st.shared,None,&no_peer()).contains("\"ok\":false"),"{bad}"); }
+        st.ws().send(Message::Text("trx:0,true;".into())).unwrap();
+        let mut phase=0.0; let texts=st.transmit_for(0.4,1000.0,&mut phase);
+        assert!(texts.iter().any(|t|t=="trx:0,true;"),"{texts:?}");
+        let ack=app_command("TUNE 7074000",&st.shared,None,&no_peer());
+        assert!(ack.contains("not while transmitting"),"{ack}");
+        // HALT from the app un-keys; the client is told.
+        assert!(app_command("HALT",&st.shared,None,&no_peer()).contains("un-keying"));
+        let texts=st.transmit_for(0.6,1000.0,&mut phase);
+        assert!(texts.iter().any(|t|t=="trx:0,false;"),"{texts:?}");
+        assert!(!st.shared.lock().unwrap().tx.keyed);
+        let (log,_)=st.finish();
+        assert!(!log.keyed);
+        assert_eq!(log.commands.iter().filter(|c|c.starts_with("FA00014074000")).count(),1);
+        assert!(!log.commands.iter().any(|c|c.starts_with("FA00007074000")),"no retune while keyed: {:?}",log.commands);
+    }
+    #[test] fn wsjtx_udp_decodes_reach_the_app_and_replies_reach_wsjtx() {
+        let engine=UdpSocket::bind("127.0.0.1:0").unwrap(); engine.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let fake=UdpSocket::bind("127.0.0.1:0").unwrap(); fake.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer=Arc::new(Mutex::new(None)); let stop=Arc::new(AtomicBool::new(false));
+        let shared=Mutex::new(Rx::new());
+        assert!(app_command("WSJTX_HALT",&shared,Some(&engine),&peer).contains("not been heard"));
+        // A decode from "WSJT-X"
+        let mut d=Vec::new();
+        for v in [wsjtx::MAGIC,2,2,6] { d.extend(v.to_be_bytes()); } d.extend(b"WSJT-X"); d.push(1);
+        for v in [70_935_000u32,(-10i32) as u32] { d.extend(v.to_be_bytes()); } d.extend(0.2f64.to_be_bytes()); d.extend(1706u32.to_be_bytes());
+        for t in ["~","CQ WA9ABC EN50"] { d.extend((t.len() as u32).to_be_bytes()); d.extend(t.as_bytes()); } d.extend([0,0]);
+        fake.send_to(&d,engine.local_addr().unwrap()).unwrap();
+        let (es,ep,est)=(engine.try_clone().unwrap(),peer.clone(),stop.clone());
+        let reader=thread::spawn(move||{ let mut out=Vec::new(); wsjtx_loop(&es,&ep,&est,&mut out); out });
+        let t=Instant::now(); while peer.lock().unwrap().is_none() && t.elapsed()<Duration::from_secs(2) { thread::sleep(Duration::from_millis(10)); }
+        let ack=app_command("WSJTX_REPLY 70935000\t-10\t0.2\t1706\t~\tCQ WA9ABC EN50\t0",&shared,Some(&engine),&peer);
+        assert!(ack.contains("\"ok\":true"),"{ack}");
+        let mut buf=[0u8;512]; let (n,_)=fake.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[8..12],&4u32.to_be_bytes()); assert!(buf[..n].windows(14).any(|w|w==b"CQ WA9ABC EN50"));
+        assert!(app_command("WSJTX_FREETEXT 0\tCQ W5PL EM13",&shared,Some(&engine),&peer).contains("\"ok\":true"));
+        let (n,_)=fake.recv_from(&mut buf).unwrap(); assert_eq!(&buf[8..12],&9u32.to_be_bytes()); assert_eq!(buf[n-1],0);
+        assert!(app_command("WSJTX_FREETEXT 1\tTHIS MESSAGE IS FAR TOO LONG FOR ANY FT8 FREE TEXT",&shared,Some(&engine),&peer).contains("too long"));
+        stop.store(true,Ordering::Relaxed);
+        let out=String::from_utf8(reader.join().unwrap()).unwrap();
+        assert!(out.starts_with("TRUSDX_DECODE {") && out.contains("\"message\":\"CQ WA9ABC EN50\""),"{out}");
     }
 }
