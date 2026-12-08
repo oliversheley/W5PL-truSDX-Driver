@@ -257,6 +257,21 @@ enum Modes {
 
 enum Phase { case stopped, starting, running, stopping }
 enum TxMode: String { case segments, anyFrequency }
+/// US licence class; the engine enforces its HF data segments (47 CFR 97.301, 97.305(c), ITU Region 2).
+enum LicenseClass: String, CaseIterable, Identifiable {
+    case technician, general, extra
+    var id: String { rawValue }
+    var name: String { switch self { case .technician: "Technician"; case .general: "General"; case .extra: "Amateur Extra" } }
+    var short: String { switch self { case .technician: "Technician"; case .general: "General"; case .extra: "Extra" } }
+    /// Where FT8/FT4/WSPR/JS8 may be sent, as shown to the operator. Must match the engine's tables in tx.rs.
+    var segmentsText: String {
+        switch self {
+        case .extra: "160 m 1.800–2.000 · 80 m 3.500–3.600 · 40 m 7.000–7.125 · 30 m 10.100–10.150 · 20 m 14.000–14.150 · 17 m 18.068–18.110 · 15 m 21.000–21.200 · 12 m 24.890–24.930 · 10 m 28.000–28.300 MHz."
+        case .general: "160 m 1.800–2.000 · 80 m 3.525–3.600 · 40 m 7.025–7.125 · 30 m 10.100–10.150 · 20 m 14.025–14.150 · 17 m 18.068–18.110 · 15 m 21.025–21.200 · 12 m 24.890–24.930 · 10 m 28.000–28.300 MHz. The bottom 25 kHz of 80, 40, 20 and 15 m are Extra only (DX expeditions often call there)."
+        case .technician: "10 m 28.000–28.300 MHz only. On HF, Technicians may send data only on 10 m (80, 40 and 15 m are CW only). Upgrading to General opens every HF band."
+        }
+    }
+}
 enum Tab: String, CaseIterable, Identifiable {
     case operate = "Operate", logbook = "Logbook", map = "Map", tools = "Tools", settings = "Settings"
     var id: Tab { self }
@@ -298,6 +313,7 @@ final class Engine {
     var listenPort: Int { didSet { save() } }
     var txEnabled: Bool { didSet { save() } }
     var txMode: TxMode { didSet { save() } }
+    var license: LicenseClass { didSet { save() } }
     var maxTx: Int { didSet { save() } }
     var wsjtxEnabled: Bool { didSet { save() } }
     var wsjtxPort: Int { didSet { save() } }
@@ -366,6 +382,7 @@ final class Engine {
     var freqEntry = ""
     var tuneStep: UInt64 = 100
     var activityTab = 0
+    var stationEditing = false
     var macroDraft = ""
     var qrzDraft = ""
     var confirmAnyFrequency = false
@@ -409,7 +426,7 @@ final class Engine {
         func f(_ k: String, _ v: Double) -> Double { d.object(forKey: k) as? Double ?? v }
         simulate = b("simulate", true); port = d.string(forKey: "port") ?? ""
         dialHz = i("dialHz", 14_074_000); rxRate = i("rxRate", 7812); strict = b("strict", true); listenPort = i("listenPort", 50001)
-        txEnabled = b("txEnabled", false); txMode = TxMode(rawValue: d.string(forKey: "txMode") ?? "") ?? .segments; maxTx = i("maxTx", 150)
+        txEnabled = b("txEnabled", false); txMode = TxMode(rawValue: d.string(forKey: "txMode") ?? "") ?? .segments; license = LicenseClass(rawValue: d.string(forKey: "license") ?? "") ?? .extra; maxTx = i("maxTx", 150)
         wsjtxEnabled = b("wsjtxEnabled", true); wsjtxPort = i("wsjtxPort", 2237)
         myCall = d.string(forKey: "myCall") ?? ""; myGrid = d.string(forKey: "myGrid") ?? ""
         macros = d.stringArray(forKey: "macros") ?? ["CQ {MYCALL} {MYGRID}", "{DXCALL} {MYCALL} {MYGRID}", "{DXCALL} {MYCALL} RR73", "{DXCALL} {MYCALL} 73", "TNX 73 GL"]
@@ -440,7 +457,7 @@ final class Engine {
         let d = defaults
         d.set(simulate, forKey: "simulate"); d.set(port, forKey: "port"); d.set(dialHz, forKey: "dialHz"); d.set(rxRate, forKey: "rxRate")
         d.set(strict, forKey: "strict"); d.set(listenPort, forKey: "listenPort"); d.set(txEnabled, forKey: "txEnabled")
-        d.set(txMode.rawValue, forKey: "txMode"); d.set(maxTx, forKey: "maxTx"); d.set(wsjtxEnabled, forKey: "wsjtxEnabled")
+        d.set(txMode.rawValue, forKey: "txMode"); d.set(license.rawValue, forKey: "license"); d.set(maxTx, forKey: "maxTx"); d.set(wsjtxEnabled, forKey: "wsjtxEnabled")
         d.set(wsjtxPort, forKey: "wsjtxPort"); d.set(myCall, forKey: "myCall"); d.set(myGrid, forKey: "myGrid"); d.set(macros, forKey: "macros")
         d.set(specRange, forKey: "specRange"); d.set(specRef, forKey: "specRef"); d.set(autoScale, forKey: "autoScale")
         d.set(averaging, forKey: "averaging"); d.set(smoothing, forKey: "smoothing"); d.set(peakHold, forKey: "peakHold")
@@ -464,7 +481,7 @@ final class Engine {
     var wsjtxLive: Bool { wsjtxHeard.map { Date().timeIntervalSince($0) < 20 } ?? false }
     var policy: String {
         if let s = status, phase == .running { return s.txPolicy }
-        return !txEnabled ? "receive_only" : (txMode == .anyFrequency ? "any_frequency" : "extra")
+        return !txEnabled ? "receive_only" : (txMode == .anyFrequency ? "any_frequency" : license.rawValue)
     }
     var period: Double {
         if let p = wsjtx?.trPeriodS, p > 0, wsjtxLive { return Double(p) }
@@ -507,7 +524,7 @@ final class Engine {
         if captureEnabled, !simulate, let url = captureURL { a += ["--capture", url.path] }
         if txEnabled {
             a.append("--tx")
-            a += txMode == .anyFrequency ? ["--allow-any-frequency"] : ["--license", "extra"]
+            a += txMode == .anyFrequency ? ["--allow-any-frequency"] : ["--license", license.rawValue]
             a += ["--max-tx-seconds", String(maxTx)]
         }
         return a
@@ -548,7 +565,7 @@ final class Engine {
             }
         }
         do {
-            note(txEnabled ? "Starting engine with transmit enabled (\(txMode == .anyFrequency ? "any frequency" : "Amateur Extra data segments"))..."
+            note(txEnabled ? "Starting engine with transmit enabled (\(txMode == .anyFrequency ? "any frequency" : "\(license.name) data segments"))..."
                  : "Starting receive engine (\(simulate ? "simulated radio" : port))...", .app)
             if wsjtxEnabled { note("WSJT-X UDP listener on 127.0.0.1:\(wsjtxPort)", .app) }
             note(strict ? "Strict framing enabled" : "Legacy framing enabled", .app)

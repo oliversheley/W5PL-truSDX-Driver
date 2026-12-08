@@ -348,7 +348,7 @@ struct TopBar: View {
             }
             Spacer(minLength: 10)
             connection
-            Text("(tr)uSDX nG").font(.system(size: 12)).foregroundStyle(Theme.text2)
+            station
             Button { e.running ? e.stop() : e.start() } label: {
                 Label(e.running ? "Stop" : "Start", systemImage: e.running ? "stop.fill" : "play.fill").frame(width: 66)
             }
@@ -358,6 +358,31 @@ struct TopBar: View {
         }
         .padding(.leading, 84).padding(.trailing, 14)
         .frame(height: 66)
+    }
+    /// Your station at a glance; click to set callsign, grid and licence. Amber until a callsign is set.
+    var station: some View {
+        let call = e.myCall.trimmingCharacters(in: .whitespaces).uppercased()
+        let grid = e.myGrid.trimmingCharacters(in: .whitespaces)
+        return Button { e.stationEditing.toggle() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: call.isEmpty ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle")
+                if call.isEmpty { Text("Set callsign") }
+                else {
+                    Text(verbatim: call).font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    if !grid.isEmpty { Text(verbatim: String(grid.prefix(6)).uppercased()).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2) }
+                    Text(e.license.short).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Theme.text3)
+                }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(call.isEmpty ? Theme.amber : Color.white)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Capsule().fill(Color.white.opacity(0.05)))
+            .overlay(Capsule().stroke(call.isEmpty ? Theme.amber.opacity(0.7) : Theme.border))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("Your callsign, grid and licence class")
+        .popover(isPresented: $e.stationEditing, arrowEdge: .bottom) { StationEditor(e: e) }
     }
     @ViewBuilder var connection: some View {
         switch e.phase {
@@ -404,8 +429,46 @@ struct AlertStrip: View {
         }
         switch e.policy {
         case "any_frequency": return ("exclamationmark.triangle.fill", "Transmit enabled on ANY frequency: no band or segment checks. You are responsible for every emission. Limit \(e.maxTx) s.", Theme.red)
-        default: return nil
+        case "receive_only": return nil
+        default:
+            if e.myCall.trimmingCharacters(in: .whitespaces).isEmpty { return ("person.crop.circle.badge.exclamationmark", "Transmit is enabled but no callsign is set. Click “Set callsign” at the top right.", Theme.amber) }
+            return nil
         }
+    }
+}
+
+/// Callsign, grid and licence in one place, reachable from the top bar.
+struct StationEditor: View {
+    @Bindable var e: Engine
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Your station").font(.system(size: 14, weight: .semibold))
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
+                GridRow {
+                    Text("Callsign").foregroundStyle(Theme.text2)
+                    TextField("e.g. W5ABC", text: $e.myCall).frame(width: 140).font(.system(size: 13, design: .monospaced))
+                        .onSubmit { e.myCall = e.myCall.trimmingCharacters(in: .whitespaces).uppercased() }
+                }
+                GridRow {
+                    Text("Grid").foregroundStyle(Theme.text2)
+                    HStack {
+                        TextField("e.g. EM28", text: $e.myGrid).frame(width: 90).font(.system(size: 13, design: .monospaced))
+                        if !e.myGrid.isEmpty && !Maidenhead.valid(e.myGrid) { Text("not a grid").foregroundStyle(Theme.amber).font(.system(size: 11)) }
+                    }
+                }
+                GridRow {
+                    Text("Licence").foregroundStyle(Theme.text2)
+                    Picker("", selection: $e.license) { ForEach(LicenseClass.allCases) { Text($0.name).tag($0) } }
+                        .labelsHidden().frame(width: 160).disabled(e.running)
+                }
+            }
+            Text(e.running ? "Stop the engine to change the licence class." : "Transmit is limited to: \(e.license.segmentsText)")
+                .font(.system(size: 11)).foregroundStyle(Theme.text2).fixedSize(horizontal: false, vertical: true)
+            Text("Used for messages to you, macros, distances, the map, PSK Reporter and logging. WSJT-X needs the same callsign in its own Settings → General.")
+                .font(.system(size: 11)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true)
+            HStack { Spacer(); Button("Done") { e.myCall = e.myCall.trimmingCharacters(in: .whitespaces).uppercased(); e.stationEditing = false }.keyboardShortcut(.defaultAction) }
+        }
+        .padding(16).frame(width: 360)
     }
 }
 
@@ -575,7 +638,7 @@ struct TransmitCard: View {
             HStack {
                 Text("Frequencies").font(.system(size: 12))
                 Spacer()
-                Text(e.txMode == .anyFrequency ? "ANY (operator)" : "Extra data segments").font(.system(size: 12, weight: .medium))
+                Text(e.txMode == .anyFrequency ? "ANY (operator)" : "\(e.license.short) data segments").font(.system(size: 12, weight: .medium))
                     .foregroundStyle(e.txMode == .anyFrequency ? Theme.red : Theme.text2)
             }
             if e.running { Text("Stop the engine to change transmit settings.").font(.system(size: 10.5)).foregroundStyle(Theme.text3) }
@@ -1295,7 +1358,7 @@ struct SettingsTab: View {
                     Panel(title: "Transmit", icon: "dot.radiowaves.up.forward", iconColor: Theme.amber) {
                         VStack(alignment: .leading, spacing: 9) {
                             Toggle("Enable transmit (WSJT-X keys the radio through TCI)", isOn: $e.txEnabled)
-                            Picker("Licence", selection: .constant("extra")) { Text("Amateur Extra (US)").tag("extra") }.frame(maxWidth: 320)
+                            Picker("Licence", selection: $e.license) { ForEach(LicenseClass.allCases) { Text("\($0.name) (US)").tag($0) } }.frame(maxWidth: 320)
                             Picker("Allowed frequencies", selection: modeBinding) {
                                 Text("Data segments for my licence").tag(TxMode.segments)
                                 Text("Any frequency — I am responsible").tag(TxMode.anyFrequency)
@@ -1303,7 +1366,7 @@ struct SettingsTab: View {
                             .pickerStyle(.radioGroup)
                             Stepper("Maximum single transmission: \(e.maxTx) s", value: $e.maxTx, in: 1...300)
                             note(e.txMode == .segments
-                                 ? "Keys only inside: 160 m 1.800–2.000 · 80 m 3.500–3.600 · 40 m 7.000–7.125 · 30 m 10.100–10.150 · 20 m 14.000–14.150 · 17 m 18.068–18.110 · 15 m 21.000–21.200 · 12 m 24.890–24.930 · 10 m 28.000–28.300 MHz (60 m excluded). The dial is re-read from the radio before every transmission."
+                                 ? "Keys only inside: \(e.license.segmentsText) 60 m is excluded. The dial is re-read from the radio before every transmission."
                                  : "No band or segment check. Every emission is the control operator's responsibility. The time limit and safety lockout still apply.")
                         }
                         .disabled(e.running)

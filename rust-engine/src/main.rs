@@ -94,7 +94,7 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
             "--tx"=>o.tx=true,
             "--app"=>o.app=true,
             "--wsjtx-udp"=>o.wsjtx_port=Some(it.next().ok_or("missing WSJT-X UDP port")?.parse()?),
-            "--license"=>o.license=Some(License::parse(&it.next().ok_or("missing licence class")?).ok_or("--license: only 'extra' is implemented")?),
+            "--license"=>o.license=Some(License::parse(&it.next().ok_or("missing licence class")?).ok_or("--license: technician, general or extra")?),
             "--allow-any-frequency"=>o.any_frequency=true,
             "--max-tx-seconds"=>o.max_tx=it.next().ok_or("missing seconds")?.parse()?,
             _=>return Err(format!("unknown argument {key}").into()),
@@ -808,7 +808,7 @@ fn main()->Result<()> {
         return Ok(());
     }
     if args.is_empty() || args==["--help"] {
-        println!("Experimental (tr)uSDX nG TCI engine. Receive only unless --tx is given.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--capture NEWFILE]\n       [--tx (--license extra | --allow-any-frequency) [--max-tx-seconds 150]] [--app [--wsjtx-udp 2237]]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nTransmit uses the nG firmware format and only inside your licence's data segments, unless\n--allow-any-frequency (no frequency check; the control operator is responsible). A safety trip locks TX out\nuntil restart. Software is not a hardware interlock. Ctrl+C stops.");
+        println!("Experimental (tr)uSDX nG TCI engine. Receive only unless --tx is given.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--capture NEWFILE]\n       [--tx (--license technician|general|extra | --allow-any-frequency) [--max-tx-seconds 150]] [--app [--wsjtx-udp 2237]]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nTransmit uses the nG firmware format and only inside your licence's data segments, unless\n--allow-any-frequency (no frequency check; the control operator is responsible). A safety trip locks TX out\nuntil restart. Software is not a hardware interlock. Ctrl+C stops.");
         return Ok(());
     }
     run(parse(args.into_iter())?)
@@ -886,7 +886,8 @@ mod tests {
         assert!(any.tx && any.any_frequency && any.license.is_none());
         let seg=parse(args(&["--simulate","--dial-hz","7038600","--tx","--license","extra"])).unwrap();
         assert_eq!(seg.license,Some(License::Extra));
-        assert!(parse(args(&["--simulate","--dial-hz","7038600","--tx","--license","general"])).is_err());
+        assert_eq!(parse(args(&["--simulate","--dial-hz","7038600","--tx","--license","general"])).unwrap().license,Some(License::General));
+        assert!(parse(args(&["--simulate","--dial-hz","7038600","--tx","--license","foo"])).is_err());
     }
     #[test] fn app_status_is_one_line_of_valid_json() {
         let mut rx=Rx::with_tx(Some(TxPolicy::Segments(License::Extra)),Duration::from_secs(150));

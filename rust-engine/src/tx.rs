@@ -17,20 +17,38 @@ pub const NG_MAX_AUDIO_HZ:u64=2404;
 // ---------------------------------------------------------------------------------------------------------------
 // Band plan
 
-/// US licence class whose privileges are enforced. Only Amateur Extra is implemented: its data segments were
-/// checked against 47 CFR 97.301(b) and 97.305(c); other classes are refused rather than guessed.
+/// US licence class whose privileges are enforced, ITU Region 2. Segments checked against 47 CFR 97.301(b)-(e)
+/// and 97.305(c) (RTTY/data rows). Advanced has the same HF data segments as General and Novice the same as
+/// Technician, so the two legacy classes map onto those.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum License { Extra }
+pub enum License { Technician, General, Extra }
 impl License {
-    pub fn parse(s:&str)->Option<Self> { match s.to_ascii_lowercase().as_str() { "extra"=>Some(Self::Extra), _=>None } }
+    pub fn parse(s:&str)->Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "technician"|"tech"|"novice"=>Some(Self::Technician),
+            "general"|"advanced"=>Some(Self::General),
+            "extra"=>Some(Self::Extra),
+            _=>None,
+        }
+    }
+    pub fn segments(self)->&'static [(u64,u64)] {
+        match self { Self::Technician=>&TECHNICIAN_DATA_SEGMENTS, Self::General=>&GENERAL_DATA_SEGMENTS, Self::Extra=>&EXTRA_DATA_SEGMENTS }
+    }
 }
 /// Where RTTY/data emissions (FT8, FT4, WSPR, JS8) are authorised for Amateur Extra in ITU Region 2 (47 CFR
-/// 97.305(c) data rows intersected with 97.301(b)), in Hz. 60 m is deliberately absent: it is channelised with
-/// centre-frequency and power rules that this check does not model.
+/// 97.305(c) data rows intersected with 97.301(b)), in Hz. 60 m is deliberately absent everywhere: it is
+/// channelised with centre-frequency and power rules that this check does not model.
 pub const EXTRA_DATA_SEGMENTS:[(u64,u64);9]=[
     (1_800_000,2_000_000),(3_500_000,3_600_000),(7_000_000,7_125_000),(10_100_000,10_150_000),
     (14_000_000,14_150_000),(18_068_000,18_110_000),(21_000_000,21_200_000),(24_890_000,24_930_000),
     (28_000_000,28_300_000)];
+/// General (and Advanced): 97.301(d)/(c) — the bottom 25 kHz of 80, 40, 20 and 15 m are Extra-only.
+pub const GENERAL_DATA_SEGMENTS:[(u64,u64);9]=[
+    (1_800_000,2_000_000),(3_525_000,3_600_000),(7_025_000,7_125_000),(10_100_000,10_150_000),
+    (14_025_000,14_150_000),(18_068_000,18_110_000),(21_025_000,21_200_000),(24_890_000,24_930_000),
+    (28_000_000,28_300_000)];
+/// Technician (and Novice): 97.301(e) — on HF, data only on 10 m (80, 40 and 15 m are CW only). 200 W PEP limit.
+pub const TECHNICIAN_DATA_SEGMENTS:[(u64,u64);1]=[(28_000_000,28_300_000)];
 /// What the engine checks before keying. `Segments` keys only inside the licence's data segments.
 /// `AnyFrequency` (--allow-any-frequency) does no frequency check at all: the control operator takes
 /// responsibility, for example under the emergency provisions of 47 CFR 97.403. Every other safeguard stays.
@@ -48,7 +66,7 @@ impl TxPolicy {
 /// Can a USB data transmission on this dial stay inside an authorised data segment? The whole possible signal,
 /// dial to dial + 2404 Hz, must fit, so the audio offset WSJT-X picks can never put RF outside the segment.
 pub fn tx_allowed(license:License,dial_hz:u64)->Result<(),String> {
-    let segments:&[(u64,u64)]=match license { License::Extra=>&EXTRA_DATA_SEGMENTS };
+    let segments=license.segments();
     let top=dial_hz+NG_MAX_AUDIO_HZ;
     if segments.iter().any(|&(lo,hi)|dial_hz>=lo && top<=hi) { Ok(()) }
     else { Err(format!("dial {dial_hz} Hz: {dial_hz}-{top} Hz is not inside a data segment authorised for {license:?}")) }
@@ -214,7 +232,26 @@ mod tests {
             assert!(tx_allowed(License::Extra,bad).is_err(),"{bad}");
         }
         assert_eq!(License::parse("Extra"),Some(License::Extra));
-        assert_eq!(License::parse("general"),None);   // not implemented: refused, never guessed
+        assert_eq!(License::parse("ham"),None);   // unknown: refused, never guessed
+    }
+    #[test] fn general_class_keeps_out_of_the_extra_only_slices() {
+        for ok in [1_840_000,3_573_000,7_074_000,10_136_000,14_074_000,14_080_000,18_100_000,21_074_000,24_915_000,28_074_000] {
+            assert!(tx_allowed(License::General,ok).is_ok(),"{ok}");
+        }
+        // Extra-only bottom 25 kHz (e.g. FT8 DX expeditions below 14.025), a signal crossing 14.025, phone, 60 m
+        for bad in [3_510_000,7_010_000,14_010_000,14_023_000,21_010_000,7_150_000,14_200_000,5_357_000,28_299_000] {
+            assert!(tx_allowed(License::General,bad).is_err(),"{bad}");
+        }
+        assert_eq!(License::parse("General"),Some(License::General));
+        assert_eq!(License::parse("advanced"),Some(License::General));
+    }
+    #[test] fn technician_class_transmits_data_only_on_ten_metres() {
+        for ok in [28_074_000,28_180_000,28_000_000] { assert!(tx_allowed(License::Technician,ok).is_ok(),"{ok}"); }
+        for bad in [3_573_000,7_074_000,14_074_000,21_074_000,24_915_000,28_299_000,28_400_000,50_313_000] {
+            assert!(tx_allowed(License::Technician,bad).is_err(),"{bad}");
+        }
+        assert_eq!(License::parse("Technician"),Some(License::Technician));
+        assert_eq!(License::parse("novice"),Some(License::Technician));
     }
 
     fn tone_power(x:&[f32],f:f64,rate:f64)->f64 {
