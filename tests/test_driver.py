@@ -802,6 +802,50 @@ class RxParsing(unittest.TestCase):
         self.assertEqual(m.reply_cache[b"FA"],b"FA00014074000;")
         self.assertEqual(m.after_tx,[b"FA00007074000;"])
 
+    def test_tx_transition_does_not_swallow_error_as_audio(self):
+        m=load_driver(); radio=FakeRadio(streaming=True); cat=FakeCat()
+        self.addCleanup(radio.close)
+        m.handle_rx_audio(None,cat,None,b"US\x80")
+        self.assertTrue(m.status[1])
+        m.start_tx(radio,None,"test")
+        self.assertTrue(radio.tx)
+        m.handle_rx_audio(None,cat,None,b"E")
+        m.handle_rx_audio(None,cat,None,b";")
+        self.assertTrue(m.tx_broken[0])
+        self.assertFalse(m.buf)
+
+    def test_new_rx_marker_after_tx_is_not_audio(self):
+        m=load_driver(); radio=FakeRadio(streaming=True); cat=FakeCat()
+        self.addCleanup(radio.close)
+        m.handle_rx_audio(None,cat,None,b"US\x80")
+        m.start_tx(radio,None,"test")
+        m.stop_tx(radio,None,"test")
+        m.handle_rx_audio(None,cat,None,b"U")
+        m.handle_rx_audio(None,cat,None,b"S\x81;")
+        self.assertEqual(b"".join(m.buf),b"\x81")
+
+    def test_emergency_unkey_requires_explicit_rx_before_rekey(self):
+        m=load_driver(); radio=FakeRadio(streaming=True); cat=FakeCat()
+        self.addCleanup(radio.close)
+        m.rx_seen_ts[0]=time.monotonic()
+        m.start_tx(radio,None,"test")
+        self.assertTrue(m.emergency_unkey(radio))
+        self.assertTrue(m.tx_lockout[0])
+        m.rx_seen_ts[0]=time.monotonic()
+        m.start_tx(radio,None,"test")
+        self.assertFalse(radio.tx)
+        cat.send(b"RX;")
+        m.handle_cat(None,radio,cat)
+        self.assertFalse(m.tx_lockout[0])
+
+    def test_tcp_discards_stale_commands(self):
+        m=load_driver()
+        cat=m.TcpCat.__new__(m.TcpCat)
+        cat.cv=threading.Condition()
+        cat.buf=bytearray(b"TX0;FA;")
+        cat.discard_pending()
+        self.assertEqual(cat.inWaiting(),0)
+
     def test_ua_echo_not_forwarded(self):
         m = load_driver(); cat = FakeCat(); m.status[3] = True
         m.handle_rx_audio(None, cat, None, b"UA2;")

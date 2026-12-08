@@ -202,6 +202,9 @@ def handle_cat_reply(cat, d):
         log(f"O: {d}")
 
 
+rx_parser_epoch = [0]  # TX/RX transitions invalidate incomplete receive frames
+
+
 class RxStreamParser:
     """Incremental CAT/U8 demultiplexer. USB reads are not protocol frames.
 
@@ -214,6 +217,7 @@ class RxStreamParser:
         self.pending = bytearray()
         self.audio = False
         self.discard = False
+        self.epoch = rx_parser_epoch[0]
 
     def emit(self, data):
         if data and not status[0] and not tx_may_be_keyed[0]:
@@ -221,6 +225,10 @@ class RxStreamParser:
             queue_rx_audio(bytes(data))
 
     def feed(self, cat, data):
+        if self.epoch != rx_parser_epoch[0]:
+            self.pending.clear()
+            self.audio = self.discard = False
+            self.epoch = rx_parser_epoch[0]
         self.pending.extend(data)
         while self.pending:
             if self.discard:
@@ -457,7 +465,7 @@ def start_tx(ser, pastream, why, cat_session=None, session_check=None):
     if config['receive_only'] or config['rx_pcm_port'] or tx_lockout[0] or tx_may_be_keyed[0] or status[0]:
         log(f"TX refused (receive-only, watchdog lockout, or uncertain/active TX; {why})")
         return
-    if not rx_seen_ts[0] or time.monotonic() - rx_seen_ts[0] > wait:
+    if not rx_seen_ts[0] or rx_seen_ts[0] < t_unkey[0] or time.monotonic() - rx_seen_ts[0] > wait:
         # trx not streaming: TX0 would key it without TX audio mode (E; flood, stuck). Re-enable first.
         ua_ts[0] = t0 = time.monotonic()
         write_radio(ser, ua_cmd())
@@ -482,6 +490,9 @@ def start_tx(ser, pastream, why, cat_session=None, session_check=None):
     tx_started_at[0] = now
     tx_cat_session[0] = cat_session
     tx_may_be_keyed[0] = True  # a partial write or failed flush can still key the physical radio
+    rx_parser_epoch[0] += 1
+    with buf_lock: buf.clear()
+    rx_seen_ts[0] = 0
     write_radio(ser, b"TX0;")   # only TX0 takes TX audio over the CAT stream (plain TX; makes the trx flood "E;")
     ser.flush()
     # give the trx a moment to switch to TX, then announce the audio stream with "US" (per the (tr)uSDX
@@ -523,6 +534,7 @@ def stop_tx(ser, pastream, why):
     tx_may_be_keyed[0] = False  # command sent, not proof of RF state; existing RX watchdog still applies
     record_tx_end()
     tx_cat_session[0] = None
+    rx_parser_epoch[0] += 1
     if not net: time.sleep(0.1)
     write_radio(ser, b";" + ua_cmd())           # trx drops RX streaming after TX: re-enable it
     ser.flush()
@@ -539,6 +551,7 @@ def emergency_unkey(ser):
     """Best-effort RX on teardown, including failed TX startup or failed normal unkey."""
     if not (status[0] or tx_may_be_keyed[0]):
         return True
+    tx_lockout[0] = True  # require explicit RX after an interrupted or uncertain transmission
     status[0] = False
     tx_may_be_keyed[0] = True
     try:
@@ -556,6 +569,7 @@ def emergency_unkey(ser):
     tx_may_be_keyed[0] = False
     record_tx_end()
     tx_cat_session[0] = None
+    rx_parser_epoch[0] += 1
     print("Driver stopping while radio may be transmitting: sent RX; (RF state not verified)")
     return True
 
@@ -730,10 +744,6 @@ def handle_cat(pastream, ser, cat):
             cat_write(cat, b"?;")  # never interrupt keyed audio for arbitrary setters
             log(f"I: {d} refused during TX")
             return
-        if d.startswith(b"RX"):
-            log(f"I: {d}")
-            stop_tx(ser, pastream, "CAT")
-            return
         if d in (b"TX;", b"TX0;", b"TX1;"):
             # hamlib sends plain "TX;" (or TX1;); start_tx always uses TX0 (TX audio over CAT stream)
             log(f"I: {d}")
@@ -886,6 +896,11 @@ class TcpCat:
         try: c.close()
         except OSError: pass
         log("CAT client disconnected")
+    def discard_pending(self):
+        with self.cv:
+            self.buf.clear()
+            self.cv.notify_all()
+
     def session_token(self):
         with self.cv: return self.session if self.conn is not None else None
     def inWaiting(self):
@@ -1154,6 +1169,9 @@ def run():
         if tx_may_be_keyed[0] and not emergency_unkey(ser):
             raise RuntimeError("Cannot recover possible TX state on reconnect")
         if shutdown_requested[0]: raise KeyboardInterrupt
+        # Commands queued while the radio was disconnected must not be replayed on startup.
+        if tcp: ser2.discard_pending()
+        else: ser2.reset_input_buffer()
         write_radio(ser, b";MD2;UA2;" if not config['unmute'] else b";MD2;UA1;") # enable audio streaming, mute trusdx
         #status[1] = True
 
