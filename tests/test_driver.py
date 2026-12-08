@@ -52,7 +52,7 @@ class FakeRadio:
     # pyserial interface
     def write(self, data):
         with self.lock:
-            self.log.append((time.monotonic(), bytes(data)))
+            self.log.append((time.perf_counter(), bytes(data)))
             self.pending += bytes(data)
             self._parse()
         return len(data)
@@ -202,7 +202,7 @@ class UnkeyTiming(unittest.TestCase):
         m.rx_seen_ts[0] = time.monotonic()                      # streaming, so TX is allowed
         m.start_tx(radio, None, "test")
         self.assertTrue(radio.tx)
-        t_audio = time.monotonic(); radio.write(b"\x80" * 100)
+        t_audio = time.perf_counter(); radio.write(b"\x80" * 100)
         m.stop_tx(radio, None, "test")
         t_rx, t_ua = radio.times_of(b";RX;")[0], radio.times_of(b";UA2;")[0]
         self.assertGreaterEqual(t_rx - t_audio, 0.19)
