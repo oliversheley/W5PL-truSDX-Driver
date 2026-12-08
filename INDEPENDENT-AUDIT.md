@@ -152,7 +152,9 @@ synthesis and `--forward-if`.
   synthesis, bridge smoke and exclusive-bind tests pass on both. That is expected: the driver's IF logic was sound
   (only the fixture was wrong), the bridge tests guard existing behaviour, and the bind test only means something
   on Windows.
-- CI (macOS, Windows, Ubuntu and the native arm64 app build) runs on the pull request; check its result.
+- CI run [47977687498](https://github.com/oliversheley/W5PL-truSDX-Driver/actions/runs/47977687498) at 0db4776:
+  Ubuntu 91/91, macOS 91/91 plus the native arm64 app build, Windows 91 with 89 passed and the 2 PTY bridge tests
+  skipped. The exclusive-bind test passed on Windows.
 
 ## Recommended next steps (in order)
 
