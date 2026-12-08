@@ -3,7 +3,17 @@ import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppDelegate.endOrphanedEngines()
         if let dir = ProcessInfo.processInfo.environment["TRUSDX_SNAPSHOT_DIR"] { Snapshot.run(URL(fileURLWithPath: dir)) }
+    }
+    /// An engine whose app was killed (for example by Xcode's Stop) is adopted by launchd (parent 1) and could keep the
+    /// TCI port and the radio. End only those orphans, under this and the app's earlier names; never a running app's own.
+    static func endOrphanedEngines() {
+        for name in ["bierwave-engine", "beerwave-engine", "airwave-engine"] {
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill"); p.arguments = ["-P", "1", "-x", name]
+            p.standardOutput = Pipe(); p.standardError = Pipe()
+            try? p.run(); p.waitUntilExit()
+        }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let engine = Engine.shared

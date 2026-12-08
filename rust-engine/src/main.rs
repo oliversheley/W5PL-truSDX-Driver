@@ -691,7 +691,9 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
     }
 }
 fn run(o:Options)->Result<()> {
-    let listener=TcpListener::bind(("127.0.0.1",o.listen))?;
+    let listener=TcpListener::bind(("127.0.0.1",o.listen)).map_err(|e| if e.kind()==io::ErrorKind::AddrInUse {
+        format!("TCI port {} is already in use, probably by an engine left over from an earlier session. Quit it (Activity Monitor: *wave-engine) or pick another TCI port.",o.listen).into()
+    } else { Box::<dyn Error + Send + Sync>::from(e) })?;
     listener.set_nonblocking(true)?;
     let policy=if !o.tx { None } else if o.any_frequency { Some(TxPolicy::AnyFrequency) } else { o.license.map(TxPolicy::Segments) };
     let shared=Arc::new(Mutex::new(Rx::with_tx(policy,Duration::from_secs(o.max_tx))));
@@ -740,6 +742,13 @@ fn run(o:Options)->Result<()> {
         // If the app goes away (stdin closes), stop: the worker un-keys and leaves the radio receiving.
         let (cshared,cpeer,cstop)=(shared.clone(),peer.clone(),stop.clone());
         thread::spawn(move||command_loop(io::stdin().lock(),&cshared,udp.as_ref(),&cpeer,&cstop));
+        // Belt and braces: if the app dies, this process is handed to launchd. Stop then even if stdin somehow
+        // stays open (another process holding the pipe), so an orphan never keeps the radio or the TCI port.
+        let (wstop,parent)=(stop.clone(),std::os::unix::process::parent_id());
+        thread::spawn(move|| while !stopped(&wstop) {
+            if std::os::unix::process::parent_id()!=parent { eprintln!("App went away; stopping the engine"); wstop.store(true,Ordering::Relaxed); break; }
+            thread::sleep(Duration::from_millis(500));
+        });
     }
     let status_shared=shared.clone(); let status_stop=stop.clone();
     let status_worker={ let meta=StatusMeta{listen:o.listen,simulate:o.simulate,policy,max_tx:o.max_tx,dial:o.hz,wsjtx_port:o.wsjtx_port,wsjtx_seen:peer.clone()}; let app=o.app;
