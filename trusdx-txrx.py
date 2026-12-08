@@ -99,7 +99,9 @@ shutdown_requested = [False]  # process termination, distinct from a reconnect
 tx_history = deque()  # completed driver-initiated TX intervals; survives reconnects
 last_tx_end = [None]
 tx_started_at = [None]  # monotonic timestamp before first TX write
-tx_lockout = [False]  # watchdog trip requires an explicit RX or process restart
+tx_lockout = [False]  # safety breaker: once tripped, TX stays refused until the driver is restarted (see LOCKOUT_HELP)
+LOCKOUT_HELP = ("TX is locked out until you restart the driver. Check the radio is receiving (switch it off if in doubt), "
+                "find the cause, then stop the driver with Ctrl+C and start it again.")
 tx_cat_session = [None]  # TCP session that initiated CAT PTT
 tx_may_be_keyed = [False]  # conservative latch: set before writing TX0, clear only after sending RX
 tx_broken = [False]  # set when the trx answers E; during TX (left audio mode): stop sending TX audio
@@ -168,6 +170,37 @@ def write_radio(ser, data):
     written = ser.write(data)
     if written != len(data):
         raise serial.SerialTimeoutException(f"Short radio write: {written}/{len(data)} bytes")
+
+
+DRAIN_STALL_SECONDS = 1.0
+
+
+def drain(ser, stall=None):
+    """Wait until bytes queued for the radio have left the port, like ser.flush(), but fail instead of blocking
+    forever. ser.flush() is tcdrain on macOS/Linux and has no timeout: a wedged USB adapter could hang the only
+    writer thread, and with it the TX watchdog. Here the output queue must keep shrinking; if it makes no progress
+    for `stall` seconds, raise SerialTimeoutException, which the callers already treat as an uncertain TX state
+    (emergency RX, lockout). A full TX prefill at 10473 B/s drains continuously, so it never stalls this long.
+    Ports without out_waiting (network socket://, test doubles) fall back to flush()."""
+    stall = DRAIN_STALL_SECONDS if stall is None else stall
+    try:
+        waiting = ser.out_waiting
+    except (AttributeError, NotImplementedError, OSError, serial.SerialException):
+        ser.flush()
+        return
+    if not isinstance(waiting, int):
+        ser.flush()
+        return
+    last, deadline = waiting, time.monotonic() + stall
+    while waiting > 0:
+        time.sleep(0.002)
+        waiting = ser.out_waiting
+        now = time.monotonic()
+        if waiting < last:
+            last, deadline = waiting, now + stall
+        elif now >= deadline:
+            raise serial.SerialTimeoutException(f"radio output stalled with {waiting} bytes queued for {stall:g} s")
+    ser.flush()   # queue empty: only the adapter's last bytes remain, so this returns promptly
 
 
 def cat_write(cat, data):
@@ -390,7 +423,7 @@ def play_receive_audio(pastream, gen=None):
 
 def tx_cat_delay(ser):
     #ser.reset_output_buffer() # because trusdx TX buffers can be full, empty host buffers (but reset_output_buffer does not seem to work)
-    ser.flush()  # because trusdx TX buffers can be full, wait until all buffers are empty
+    drain(ser)  # because trusdx TX buffers can be full, wait until all buffers are empty
     #time.sleep(0.003 + config['block_size']/audio_tx_rate) # time.sleep(0.01) and wait a bit before interrupting TX stream for a CAT cmd
     #time.sleep(0.0005 + 32/audio_tx_rate_trusdx) # and wait until trusdx buffers are read
     time.sleep(0.010) # and wait a bit before interrupting TX stream for a CAT cmd
@@ -433,7 +466,7 @@ def step_stream_reset(ser, now):
     if   step == 1: write_radio(ser, b";UA0;");         reset_seq[0] = 2; reset_seq[1] = now + 0.2
     elif step == 2: write_radio(ser, b";" + ua_cmd());  reset_seq[0] = 3; reset_seq[1] = now + 0.05
     else:           write_radio(ser, b";RX;");          reset_seq[0] = 0
-    ser.flush()
+    drain(ser)
     unkey_ts[0] = time.monotonic()   # filters stray ?;/UA replies and answers polls from cache while the trx settles
     if not reset_seq[0]: log("I: streaming reset done: ;UA0; ;UA; ;RX;")
 
@@ -470,17 +503,20 @@ def protection_reason(now):
 
 
 def start_tx(ser, pastream, why, cat_session=None, session_check=None):
-    """Key the trx for CAT-streamed TX audio. Shared by CAT, RTS/DTR and VOX PTT."""
+    """Key the trx for CAT-streamed TX audio. Shared by CAT and RTS/DTR PTT."""
     wait = 3.0 if config['serial_url'] else 1.0      # over the network RX audio can pause for a second on Wi-Fi
     if shutdown_requested[0] or not status[2]: return
     if config['receive_only'] or config['rx_pcm_port'] or tx_lockout[0] or tx_may_be_keyed[0] or status[0]:
-        log(f"TX refused (receive-only, watchdog lockout, or uncertain/active TX; {why})")
+        if tx_lockout[0] and not (config['receive_only'] or config['rx_pcm_port']):
+            print(f"{utcnow()} WARNING: TX refused ({why}). {LOCKOUT_HELP}", file=sys.stderr, flush=True)
+        else:
+            log(f"TX refused (receive-only, or uncertain/active TX; {why})")
         return
     if not rx_seen_ts[0] or rx_seen_ts[0] < t_unkey[0] or time.monotonic() - rx_seen_ts[0] > wait:
         # trx not streaming: TX0 would key it without TX audio mode (E; flood, stuck). Re-enable first.
         ua_ts[0] = t0 = time.monotonic()
         write_radio(ser, ua_cmd())
-        ser.flush()
+        drain(ser)
         while status[2] and time.monotonic() - t0 < wait and rx_seen_ts[0] < t0: time.sleep(0.02)
         log(f"I: UA before TX (trx was not streaming) -> streaming {'back' if rx_seen_ts[0] >= t0 else 'NOT back'}")
         if rx_seen_ts[0] < t0:
@@ -507,12 +543,12 @@ def start_tx(ser, pastream, why, cat_session=None, session_check=None):
         RX_RATE[:] = [None, None, 0]
     rx_seen_ts[0] = 0
     write_radio(ser, b"TX0;")   # only TX0 takes TX audio over the CAT stream (plain TX; makes the trx flood "E;")
-    ser.flush()
+    drain(ser)
     # give the trx a moment to switch to TX, then announce the audio stream with "US" (per the (tr)uSDX
     # CAT docs audio follows US). Audio sent straight after TX0 was parsed as commands -> E;
     if not config['serial_url']: time.sleep(0.05)   # over the network the bridge waits the 50 ms next to the radio
     write_radio(ser, b"US")
-    ser.flush()
+    drain(ser)
     # fix: ~40 ms of silence first (no flush: it must stay queued), so jitter in the audio input never leaves a gap on
     # the link (the trx would hear one as a click). The link drains as fast as audio arrives, so the backlog stays.
     # Over the network the cushion is larger (--net-buffer, default 200 ms) so Wi-Fi delays never leave a gap.
@@ -532,25 +568,25 @@ def tx_prefill_ms():
 def stop_tx(ser, pastream, why):
     """Un-key. Measured on firmware 2.00x: stop the TX audio, 200 ms quiet, ;RX;, 100 ms, ;UA2;
     -> back in RX with streaming in ~0.1-0.3 s every time. Sending ;RX; right behind the audio stream
-    was often ignored and left the trx stuck in TX. Shared by CAT, RTS/DTR and VOX PTT."""
+    was often ignored and left the trx stuck in TX. Shared by CAT and RTS/DTR PTT."""
     was_tx = status[0] or tx_may_be_keyed[0]
     tx_may_be_keyed[0] = True  # even an explicit RX may be trying to recover an unexpectedly keyed radio
     status[0] = False                    # no more TX audio from the loop
-    ser.flush()                          # wait until queued TX audio has left the port
+    drain(ser)                          # wait until queued TX audio has left the port
     unkey_ts[0] = time.monotonic()            # drop stray ?;/E; and answer polls from cache meanwhile
     # over the network the bridge on the Pi applies this timing next to the radio (it can see when the queued audio
     # has left the port); waiting here too would only make hamlib/xara wait (xara exits if PTT takes over 1 s)
     net = bool(config['serial_url'])
     if was_tx and not net: time.sleep(0.2)
     write_radio(ser, b";RX;")
-    ser.flush()
+    drain(ser)
     tx_may_be_keyed[0] = False  # command sent, not proof of RF state; existing RX watchdog still applies
     record_tx_end()
     tx_cat_session[0] = None
     rx_parser_epoch[0] += 1
     if not net: time.sleep(0.1)
     write_radio(ser, b";" + ua_cmd())           # trx drops RX streaming after TX: re-enable it
-    ser.flush()
+    drain(ser)
     unkey_ts[0] = t_unkey[0] = time.monotonic()
     second_unkey_at[0] = time.monotonic() + 1.5   # fallback only, fires if no RX audio came back
     if was_tx and config['reset_after_tx']: start_stream_reset("--reset-after-tx")
@@ -564,7 +600,7 @@ def emergency_unkey(ser):
     """Best-effort RX on teardown, including failed TX startup or failed normal unkey."""
     if not (status[0] or tx_may_be_keyed[0]):
         return True
-    tx_lockout[0] = True  # require explicit RX after an interrupted or uncertain transmission
+    tx_lockout[0] = True  # breaker: an interrupted or uncertain transmission needs an operator restart
     status[0] = False
     tx_may_be_keyed[0] = True
     try:
@@ -574,7 +610,7 @@ def emergency_unkey(ser):
         if ser is None:
             raise RuntimeError("radio serial port unavailable")
         write_radio(ser, b";RX;")
-        ser.flush()
+        drain(ser)
     except Exception as exc:
         print(f"WARNING: emergency RX failed ({exc}); radio may still be transmitting. "
               "Check the radio and switch it off if necessary.", file=sys.stderr, flush=True)
@@ -607,18 +643,14 @@ def check_tx_watchdog(ser, pastream, cat, now=None):
         return False
     tx_lockout[0] = True
     after_tx.clear()
-    print(f"WARNING: {reason}; sending RX and locking out TX until explicit RX/reset.",
-          file=sys.stderr, flush=True)
+    print(f"WARNING: {reason}; sending RX. {LOCKOUT_HELP}", file=sys.stderr, flush=True)
     stop_tx(ser, pastream, reason)
     return True
 
 
-def handle_vox(samples8, ser, pastream=None):
-    if (128 - min(samples8)) == 64 and (max(samples8) - 127) == 64: # if does contain very loud signal
-        if not status[0]:
-            start_tx(ser, None, "VOX")   # don't restart the stream: the audio that triggered VOX is in it
-    elif status[0]:  # in TX and no audio detected (silence)
-        stop_tx(ser, None, "VOX")
+# Driver VOX (--vox) was removed: it keyed only when a 20 ms block's extremes were exactly 64/191 (full scale before an
+# old //512 -> //256 change), un-keyed CAT transmissions on any other block, and a working VOX would key the radio on any
+# loud audio. Digital modes use CAT (or RTS/DTR) PTT.
 
 def handle_rts_dtr(ser, cat, pastream=None):
     if not status[4] and (cat.cts or cat.dsr):
@@ -675,7 +707,8 @@ def handle_cat(pastream, ser, cat):
             cat_write(cat, b'?;')
             return
         if d.startswith(b"KY") or (config["receive_only"] or config["rx_pcm_port"] or tx_lockout[0]) and d[:2] == b"TX":
-            print("WARNING: transmit CAT command refused (receive-only or watchdog lockout)", file=sys.stderr)
+            print("WARNING: transmit CAT command refused (receive-only or watchdog lockout)"
+                  + (f". {LOCKOUT_HELP}" if tx_lockout[0] else ""), file=sys.stderr)
             cat_write(cat, b'?;')  # an explicit rejection instead of a hamlib timeout (3 retries x 500 ms)
             return
         if True and d.startswith(b'ID'):   # this is a workaround for unrealistic fast RTT expectations in hamlib for sequence RX;ID;
@@ -688,7 +721,8 @@ def handle_cat(pastream, ser, cat):
             # audio, so it looks exactly like a crashed one; beta 2026-11-08 then held RX; back (stuck keyed).
             log(f"I: {d}")
             stop_tx(ser, pastream, "CAT")
-            tx_lockout[0] = False  # explicit RX from the controlling application
+            # Does NOT clear tx_lockout: WSJT-X sends RX; at the end of every transmission, so clearing here made a
+            # tripped watchdog last only until the app's own un-key. A trip is a breaker that needs a restart.
             return
         if (d == b'IF;' and not status[0] and not config['forward_if'] and b'IF' in reply_cache
                 and b'FA' in reply_cache and b'MD' in reply_cache):
@@ -777,7 +811,7 @@ def handle_cat(pastream, ser, cat):
             return
         log(f"I: {d}")
         write_radio(ser, d)                # fwd data on CAT port to trx
-        ser.flush()
+        drain(ser)
 
 def transmit_audio_via_serial(pastream, ser, cat, gen=None):
     try:
@@ -798,10 +832,10 @@ def transmit_audio_via_serial(pastream, ser, cat, gen=None):
                 second_unkey_at[0] = 0
                 if not status[0] and rx_seen_ts[0] < t_unkey[0]:   # only if RX audio did not come back
                     write_radio(ser, b";RX;")
-                    ser.flush()
+                    drain(ser)
                     time.sleep(0.1)
                     write_radio(ser, b";" + ua_cmd())
-                    ser.flush()
+                    drain(ser)
                     unkey_ts[0] = time.monotonic()   # extends cache answers / stray-reply filter while it settles
                     reset_check_at[0] = time.monotonic() + 1.5
                     log("I: ;RX; + UA (2nd un-key sequence)")
@@ -814,7 +848,7 @@ def transmit_audio_via_serial(pastream, ser, cat, gen=None):
             if after_tx and not status[0] and rx_seen_ts[0] > t_unkey[0] and not reset_seq[0]:
                 # the trx is back in RX and streaming: now apply the frequency/mode changes held during TX
                 for c in after_tx: write_radio(ser, c)
-                ser.flush()
+                drain(ser)
                 log(f"I: sent after TX: {b''.join(after_tx)}")
                 after_tx.clear()
             # fix: a trx that crashed (front-panel input while streaming) reboots in ~4 s; a UA during its startup
@@ -835,21 +869,20 @@ def transmit_audio_via_serial(pastream, ser, cat, gen=None):
                 ua_tries[0] += 1; outage[0] = True
                 ua_ts[0] = now
                 write_radio(ser, ua_cmd())
-                ser.flush()
+                drain(ser)
                 log(f"I: UA2; (streaming watchdog: no RX audio for {now - rx_seen_ts[0]:.1f} s, next try in {min(ua_gap[0] * 2, 8.0):.0f} s)")
                 ua_gap[0] = min(ua_gap[0] * 2, 8.0)   # back off: a rebooting trx needs quiet time
             elif outage[0] and not trx_silent(now):
                 if trx_down_logged[0]: print(f"{utcnow()} (tr)uSDX responding again")
                 ua_gap[0] = 1.0; trx_down_logged[0] = False; ua_tries[0] = 0; outage[0] = False
-            if pastream is not None and (status[0] or (config['vox'] and not config['receive_only'])) and pastream.get_read_available() >= audio_tx_rate // 50:    # read only a complete 20 ms block
+            if pastream is not None and status[0] and pastream.get_read_available() >= audio_tx_rate // 50:    # read only a complete 20 ms block
                 samples = pastream.read(audio_tx_rate // 50, exception_on_overflow = False)   # fix: 20 ms pieces, evenly spaced (was 512-sample bursts)
                 samples8 = encode_tx(samples, config['tx_gain'])   # 16 -> 8 bits, --tx-gain, no ';' in the stream
                 if alive(gen) and not check_tx_watchdog(ser, pastream, cat) and status[0] and not tx_broken[0]: write_radio(ser, samples8)
-                if alive(gen) and config['vox'] and not config['receive_only']: handle_vox(samples8, ser)
             else:
                 # 1 ms while TX audio is (or may be) flowing; in plain RX a 5 ms poll still answers CAT far inside
                 # hamlib's 500 ms timeout and cuts this thread's wake-ups from ~1000/s to ~200/s.
-                time.sleep(0.001 if status[0] or tx_may_be_keyed[0] or config['vox'] else IDLE_POLL_SECONDS)
+                time.sleep(0.001 if status[0] or tx_may_be_keyed[0] else IDLE_POLL_SECONDS)
     except Exception as e:
         log(e)
         if gen is None or gen == RUN_GEN[0]: status[2] = False   # a stale thread must not stop the next run
@@ -1296,7 +1329,6 @@ def build_parser():
     parser.add_argument("--json-status", action="store_true", help="emit local JSON diagnostic snapshots on stdout each second")
     parser.add_argument("--max-tx-seconds", type=positive_float, default=150.0, metavar="SECONDS", help="software TX duration limit (allows normal ~111 s WSPR; not a hardware interlock)")
     parser.add_argument("--receive-only", action="store_true", help="refuse driver-initiated TX and TX/KY CAT commands (not a hardware transmit interlock)")
-    parser.add_argument("--vox", action="store_true", default=False, help="VOX audio-triggered PTT (Linux only)")
     parser.add_argument("--unmute", action="store_true", default=False, help="Enable (tr)usdx audio")
     parser.add_argument("--rx-audio", default="", metavar="NAME", help="audio device the driver plays receive audio to (name or part of it); default: BlackHole 2ch / CABLE Input / Linux default")
     parser.add_argument("--tx-audio", default="", metavar="NAME", help="audio device the driver records transmit audio from (name or part of it); default: BlackHole 2ch / CABLE Output / Linux default")

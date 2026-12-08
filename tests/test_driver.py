@@ -459,18 +459,28 @@ class TxWatchdog(unittest.TestCase):
             self.assertTrue(self.radio.tx)
         self.m.stop_tx(self.radio, None, "test")
 
-    def test_timeout_unkeys_and_requires_explicit_rx(self):
+    def test_timeout_trips_a_breaker_that_app_rx_does_not_reset(self):
+        """A watchdog trip must outlast the app's routine end-of-transmission RX; (WSJT-X sends one after every
+        transmission). Only a driver restart (fresh module state) clears it."""
+        import contextlib, io
         self.m.start_tx(self.radio, None, "test")
         t0 = self.m.tx_started_at[0]
-        self.assertTrue(self.m.check_tx_watchdog(self.radio, None, self.cat, t0 + 151))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertTrue(self.m.check_tx_watchdog(self.radio, None, self.cat, t0 + 151))
+        self.assertIn("restart the driver", err.getvalue())
         self.assertFalse(self.radio.tx)
         self.assertTrue(self.m.tx_lockout[0])
-        self.m.rx_seen_ts[0] = time.monotonic()
-        self.m.start_tx(self.radio, None, "test")
-        self.assertFalse(self.radio.tx)
-        self.cat.send(b"RX;")
-        self.m.handle_cat(None, self.radio, self.cat)
-        self.assertFalse(self.m.tx_lockout[0])
+        for _ in range(3):   # the app un-keys, then tries again
+            self.cat.send(b"RX;"); self.m.handle_cat(None, self.radio, self.cat)
+            self.m.rx_seen_ts[0] = time.monotonic()
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.cat.send(b"TX;"); self.m.handle_cat(None, self.radio, self.cat)
+                self.m.start_tx(self.radio, None, "test")
+            self.assertTrue(self.m.tx_lockout[0])
+            self.assertFalse(self.radio.tx)
+        self.assertEqual(self.radio.written().count(b"TX0;"), 1)
+        fresh = load_driver()                # restart
+        self.assertFalse(fresh.tx_lockout[0])
 
     def test_tcp_disconnect_and_replacement(self):
         for token in (None, 2):
@@ -857,7 +867,7 @@ class RxParsing(unittest.TestCase):
         m.handle_rx_audio(None,cat,None,b"S\x81;")
         self.assertEqual(b"".join(m.buf),b"\x81")
 
-    def test_emergency_unkey_requires_explicit_rx_before_rekey(self):
+    def test_emergency_unkey_locks_out_until_restart(self):
         m=load_driver(); radio=FakeRadio(streaming=True); cat=FakeCat()
         self.addCleanup(radio.close)
         m.rx_seen_ts[0]=time.monotonic()
@@ -865,11 +875,14 @@ class RxParsing(unittest.TestCase):
         self.assertTrue(m.emergency_unkey(radio))
         self.assertTrue(m.tx_lockout[0])
         m.rx_seen_ts[0]=time.monotonic()
-        m.start_tx(radio,None,"test")
+        import contextlib, io
+        with contextlib.redirect_stderr(io.StringIO()):
+            m.start_tx(radio,None,"test")
         self.assertFalse(radio.tx)
         cat.send(b"RX;")
         m.handle_cat(None,radio,cat)
-        self.assertFalse(m.tx_lockout[0])
+        self.assertTrue(m.tx_lockout[0])
+        self.assertIn(b";RX;", radio.written())   # the un-key itself is still always sent
 
     def test_tcp_discards_stale_commands(self):
         m=load_driver()
@@ -918,6 +931,12 @@ class CommandLine(unittest.TestCase):
                      ["--stop-bits", "1", "--tx-rate", "11520"], ["--tx-gain", "2", "--reset-after-tx"]):
             with self.subTest(argv=argv):
                 self.assertIsNotNone(self.check(*argv))
+
+    def test_vox_ptt_was_removed(self):
+        """Driver VOX keyed only on exact 64/191 block extremes and un-keyed CAT TX on every other block."""
+        with self.assertRaises(SystemExit):
+            self.check("--vox")
+        self.assertFalse(hasattr(load_driver(), "handle_vox"))
 
     def test_default_tx_rate_matches_line_capacity(self):
         m = load_driver()
@@ -992,6 +1011,44 @@ class HamlibCompatibility(unittest.TestCase):
         other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         with self.assertRaises(OSError):
             other.bind(("127.0.0.1", port))
+
+
+class BoundedDrain(unittest.TestCase):
+    """ser.flush() (tcdrain) has no timeout on macOS/Linux; a wedged adapter must not hang the only writer."""
+    class Port:
+        def __init__(self, queued, rate):
+            self.queued, self.rate, self.flushed = queued, rate, 0
+        @property
+        def out_waiting(self):
+            self.queued = max(0, self.queued - self.rate); return self.queued
+        def flush(self):
+            if self.queued: raise AssertionError("tcdrain would block: queue not empty")
+            self.flushed += 1
+
+    def test_draining_port_completes(self):
+        m = load_driver(); port = self.Port(5000, 50)
+        m.drain(port)
+        self.assertEqual((port.queued, port.flushed), (0, 1))
+
+    def test_stalled_port_raises_instead_of_hanging(self):
+        m = load_driver(); port = self.Port(5000, 0)
+        t0 = time.monotonic()
+        with self.assertRaises(m.serial.SerialTimeoutException):
+            m.drain(port, stall=0.2)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(port.flushed, 0)
+
+    def test_stalled_unkey_leaves_tx_uncertain_for_emergency_recovery(self):
+        m = load_driver(); m.DRAIN_STALL_SECONDS = 0.2
+        port = self.Port(5000, 0); port.write = lambda d: len(d)
+        m.status[0] = True; m.tx_may_be_keyed[0] = True; m.tx_started_at[0] = time.monotonic()
+        with self.assertRaises(m.serial.SerialTimeoutException):
+            m.stop_tx(port, None, "test")
+        self.assertTrue(m.tx_may_be_keyed[0])   # teardown's emergency_unkey will retry and lock out
+
+    def test_ports_without_out_waiting_use_flush(self):
+        m = load_driver(); radio = FakeRadio(); self.addCleanup(radio.close)
+        m.drain(radio)                          # FakeRadio / socket:// have no out_waiting
 
 
 class IdlePolling(unittest.TestCase):

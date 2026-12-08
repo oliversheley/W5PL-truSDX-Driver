@@ -47,7 +47,7 @@ sound card for audio. This driver sits in between:
   cable, which WSJT-X records from.
 - **Transmit audio:** WSJT-X plays into the virtual audio cable. The driver records it and streams it to the radio at
   10473 samples/s while it is keyed, evenly spaced (2 stop bits per byte).
-- **PTT:** WSJT-X keys the radio by CAT (recommended). RTS/DTR (Windows, COM8) and VOX (Linux) also work.
+- **PTT:** WSJT-X keys the radio by CAT (recommended). RTS/DTR (Windows, COM8) also works.
 
 No audio cables or external sound card are needed: a laptop, the (tr)uSDX, a USB cable and an antenna.
 
@@ -204,7 +204,7 @@ with Ctrl+C in its window.
 If the driver's audio doesn't reach WSJT-X, open **pavucontrol** while the driver runs: on the *Playback* tab set the
 driver (python3) to **TRUSDX**, and on the *Recording* tab set it to **Monitor of TRUSDX**.
 
-On Linux, **VOX** PTT is also available (`./trusdx.sh --vox`), but CAT PTT is recommended.
+The driver no longer offers VOX PTT (`--vox` was removed): use CAT PTT.
 
 ---
 
@@ -221,7 +221,7 @@ Start the driver first and wait for `(tr)uSDX driver OK!`, then start WSJT-X.
 | Baud Rate | 115200 | 115200 | 115200 | 115200 |
 | Data Bits / Stop Bits / Handshake | Default | Default | Default | Default |
 | Poll Interval | **2–5 s** (any works) | same | same | same |
-| **PTT Method** | **CAT** (RTS/DTR also works) | **CAT** | **CAT** | **CAT** (or VOX) |
+| **PTT Method** | **CAT** (RTS/DTR also works) | **CAT** | **CAT** | **CAT** |
 | **Mode** | **USB** | USB | USB | USB |
 | Split Operation | None | None | None | None |
 | Force Control Lines (DTR / RTS) | **Low / Low** (see below) | **blank** | **blank** | **blank** |
@@ -349,6 +349,12 @@ radio back to USB (power-cycle it if it's frozen) and it carries on.
 When the driver stops or restarts while transmitting (Ctrl+C, a radio reconnect), it un-keys the radio first. Closing
 the window may end it too abruptly for that, so stop transmitting in WSJT-X before closing the driver.
 
+**Transmit lockout.** If a transmission is cut short for safety (longer than `--max-tx-seconds`, default 150 s; the
+CAT client disconnecting; the radio leaving TX audio mode; an optional duty-cycle or clipping limit; or a reconnect
+while the radio may have been transmitting), the driver un-keys the radio and refuses to transmit again until it is
+restarted. WSJT-X then reports a PTT error. Check the radio is receiving (switch it off if in doubt), find the cause,
+then stop the driver with Ctrl+C and start it again.
+
 ---
 
 ## 8. Setting the receive level
@@ -393,7 +399,6 @@ run the `.exe` from a command prompt).
 | `--tx-audio NAME` | Audio device the driver **records transmit audio from** (the app plays into it). |
 | `--alsa` | (Linux launcher `trusdx.sh` only) Use the ALSA loopback even when PulseAudio/PipeWire runs. |
 | `--no-rtsdtr` | (Windows) Ignore RTS/DTR on COM8 as PTT. **Recommended when every program uses CAT PTT**: otherwise a program that opens COM8 with DTR/RTS high keys the radio. |
-| `--vox` | (Linux) Key the radio when transmit audio arrives (VOX PTT). |
 | `--tx-rate N` | Transmit audio sample rate sent to the radio (default **10473**, what the link carries with 2 stop bits). |
 | `--stop-bits 1\|2` | Serial stop bits to the radio (default **2**: the link spaces the transmit audio evenly). `1` is the factory setting, for comparison only: with 1 stop bit, 11520 S/s fills the link and can leave the radio stuck keyed or rebooting, and lower rates sound garbled. |
 | `--rts-low` | Compatibility option, no longer needed: the driver and the network bridge now always open the radio's USB port with **DTR high and RTS low**, as DL2MAN's CAT spec describes (RTS high may key the radio). |

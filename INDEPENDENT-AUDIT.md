@@ -102,35 +102,40 @@ synthesis and `--forward-if`.
 - **L4. Documentation contradicted the branch (fixed).** The manual said Ctrl+C restarts the driver, that starting it
   again kills a running copy, and that RTS is high by default. The bridge script had lost its executable bit.
 
-## Findings not changed (owner decision or hardware needed)
+## Follow-up decisions (implemented after the first review)
 
-1. **VOX is effectively broken, and enabling it breaks CAT PTT (review, inherited from the original).**
-   `handle_vox` keys only when a 20 ms block's minimum is exactly 64 and its maximum exactly 191. That was "full
-   scale" when the original divided by 512; after its change to `// 256`, full scale is 0/255. Any other block
-   un-keys, including a CAT-initiated transmission when `--vox` is set. It currently fails mostly closed. Making
-   VOX actually work would make the transmitter key on loud audio, so it was not "fixed" blind. **Recommendation:**
-   remove VOX, or redesign it with an explicit threshold, hang time and the existing watchdog, then test it on a
-   dummy load.
-2. **Watchdog lockout is cleared by any CAT `RX;` (review).** WSJT-X sends `RX;` at the end of each transmission,
-   so a duration, duty or clipping trip only lasts until that happens. If a trip should require the operator, it
-   needs a separate reset, such as a restart or a front-end action.
-3. **`ser.flush()` (tcdrain) has no timeout on macOS and Linux (review).** A wedged USB adapter can block the only
-   writer thread, and with it the watchdog. A drain bounded by `out_waiting` polling would remove this, but its
-   behaviour with the CH340 and the radio's un-key timing needs hardware measurement.
-4. **If the TX worker does not stop, the driver exits without attempting RX (review).** This is deliberate (no
-   second writer) and the warning tells the operator to check the radio. It should stay prominent in the manual.
-5. **The RX elastic buffer counts USB chunks, not samples (review, inherited, on-air tested by W5PL).** Chunks are a
+1. **Driver VOX removed.** `handle_vox` keyed only when a 20 ms block's minimum was exactly 64 and its maximum
+   exactly 191 (full scale before the original's `// 512` became `// 256`), and with `--vox` set, every other block
+   un-keyed even a CAT transmission. A working VOX would key the radio on any loud audio, and digital modes have CAT
+   PTT, so `--vox` is gone (argparse now rejects it). The radio's own front-panel VOX should still be OFF.
+2. **Safety trips are a breaker.** A duration, duty, clipping, client-loss or radio-error trip, and any emergency
+   un-key, now locks TX out until the driver is restarted. The app's `RX;` is still always sent to the radio, but it
+   no longer clears the lockout. WSJT-X sends `RX;` after every transmission, so before this a trip only lasted
+   until the app's own un-key. Refused TX prints what to do.
+3. **Bounded drain.** Every radio `ser.flush()` (tcdrain, no timeout on macOS/Linux) became `drain()`. It polls
+   `out_waiting` and raises `SerialTimeoutException` if the queue makes no progress for 1 s, which the existing paths
+   treat as an uncertain TX (emergency RX, lockout). Ports without `out_waiting` (socket://) still use `flush()`.
+   **Hardware-unverified:** a CH340 that reports `out_waiting` wrongly would turn into a false trip, and once the
+   kernel queue is empty the final tcdrain can still wait on the adapter. Watch for `radio output stalled` on the M4.
+
+## Findings not changed (hardware needed)
+
+1. **The RX elastic buffer counts USB chunks, not samples (review, inherited, on-air tested by W5PL).** Chunks are a
    few to a few hundred bytes, so both the latency band (6–30 chunks) and the correction rate (one sample per chunk)
    vary with USB timing. A sample-based jitter buffer with a bounded correction rate (like the TCI fix) is
    recommended, but only after measuring real chunk sizes with `--rawlog`/`-v` on the M4.
-6. **TX sample timing depends on the CH340 baud accuracy (review).** The radio plays each byte as it arrives, so the
+2. **TX sample timing depends on the CH340 baud accuracy (review).** The radio plays each byte as it arrives, so the
    UART clock sets the TX sample rate. Any mismatch with the audio clock slowly grows or drains the 40 ms prefill
    over a 111 s WSPR transmission. Measure it with a dummy load and a calibrated receiver before relying on long
    transmissions.
-7. **`/tmp/trusdx` lives in shared `/tmp` (review).** Another local user could pre-create the name. This is low risk
+3. **If the TX worker does not stop, the driver exits without attempting RX (review).** This is deliberate (no
+   second writer). With the bounded drain this is now much less likely, but the warning stays.
+4. **`/tmp/trusdx` lives in shared `/tmp` (review).** Another local user could pre-create the name. This is low risk
    on a single-user Mac; a per-user path (`$TMPDIR`) with a compatibility symlink would close it.
-8. **Strict versus legacy RX framing, nG protocol and sample rate:** unchanged and still unverified; see
+5. **Strict versus legacy RX framing, nG protocol and sample rate:** unchanged and still unverified; see
    FIRMWARE-AUDIT.md.
+6. **The network bridge keeps its own per-transmission safety un-key** (mute until the driver's `RX;`), not a
+   breaker. The driver's own 150 s watchdog trips first and is now a breaker.
 
 ## What the tests do and do not show
 
@@ -160,7 +165,6 @@ synthesis and `--forward-if`.
 
 1. Run the receive-only qualification in FIRMWARE-AUDIT.md on the M4 with this branch: driver start, rigctl/WSJT-X
    CAT with the DL2MAN model, `--json-status` observed RX rate, and `-v` chunk statistics.
-2. Decide on VOX (remove, or redesign with a threshold and hang time) and on the lockout reset policy.
-3. Replace the chunk-count RX elastic buffer with a sample-based one, using the measured chunk sizes.
-4. Bound `ser.flush()`, then test un-key timing on a dummy load with an independent RF indicator.
-5. Try the TCI bridge with WSJT-X's TCI client on 40 m or 20 m WSPR reception before relying on it.
+2. Replace the chunk-count RX elastic buffer with a sample-based one, using the measured chunk sizes.
+3. Once licensed: un-key timing and the bounded drain on a dummy load with an independent RF indicator.
+4. Try the TCI bridge with WSJT-X's TCI client on 40 m or 20 m WSPR reception before relying on it.
