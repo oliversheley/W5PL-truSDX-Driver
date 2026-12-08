@@ -39,3 +39,40 @@ class TCI(unittest.TestCase):
         with patch.object(m.time,"monotonic",return_value=2):
             self.assertEqual(a.block(),[0.0]*m.FRAMES)
         self.assertEqual(a.underruns,1)
+
+class LiveTCI(unittest.IsolatedAsyncioTestCase):
+    async def test_websocket_loopback_rx_only(self):
+        import socket
+        from websockets.asyncio.client import connect
+        ready=asyncio.get_running_loop().create_future()
+        task=asyncio.create_task(m.serve(7038600,0,0,ready))
+        try:
+            port,pcm=await asyncio.wait_for(ready,5)
+            async with connect(f"ws://127.0.0.1:{port}") as ws:
+                initial=[]
+                while True:
+                    msg=await asyncio.wait_for(ws.recv(),3)
+                    initial.append(msg)
+                    if msg=="ready;": break
+                self.assertIn("receive_only:true;",initial)
+                await ws.send("trx:0,true,tci;")
+                self.assertEqual(await asyncio.wait_for(ws.recv(),3),"trx:0,false;")
+                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+                    await ws.send("audio_start:0;")
+                    self.assertEqual(await asyncio.wait_for(ws.recv(),3),"audio_start:0;")
+                    sock.sendto(bytes([32])*512,("127.0.0.1",pcm))
+                    heard=False
+                    for _ in range(20):
+                        frame=await asyncio.wait_for(ws.recv(),3)
+                        self.assertIsInstance(frame,bytes)
+                        fields=m.HEADER.unpack_from(frame)
+                        self.assertEqual(fields[1],48000)
+                        self.assertEqual(fields[5],m.FRAMES*2)
+                        self.assertEqual(fields[6],1)
+                        if any(x!=0 for x in struct.unpack("<%df"%(m.FRAMES*2),frame[64:])):
+                            heard=True
+                            break
+                    self.assertTrue(heard)
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)

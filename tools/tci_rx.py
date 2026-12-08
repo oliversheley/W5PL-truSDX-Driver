@@ -110,7 +110,7 @@ class Session:
                 replies.append("tx_enable:0,false;")
         return replies
 
-async def serve(hz,port,pcm_port):
+async def serve(hz,port,pcm_port,ready=None):
     from websockets.asyncio.server import serve as ws_serve
     audio=AudioInput()
     loop=asyncio.get_running_loop()
@@ -147,7 +147,9 @@ async def serve(hz,port,pcm_port):
             await asyncio.gather(*tasks,return_exceptions=True)
             active=False
     try:
-        async with ws_serve(handler,"127.0.0.1",port,origins=[None],max_size=4096,max_queue=4,write_limit=32768):
+        async with ws_serve(handler,"127.0.0.1",port,origins=[None],max_size=4096,max_queue=4,write_limit=32768) as server:
+            if ready is not None:
+                ready.set_result((server.sockets[0].getsockname()[1], transport.get_extra_info("sockname")[1]))
             print(f"Experimental TCI RX-only at ws://127.0.0.1:{port}; fixed dial {hz} Hz",flush=True)
             print(f"PCM input UDP 127.0.0.1:{pcm_port}; set actual radio dial manually.",flush=True)
             while True:

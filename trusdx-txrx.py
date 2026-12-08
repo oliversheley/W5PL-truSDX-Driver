@@ -591,6 +591,9 @@ def handle_cat(pastream, ser, cat):
         if not d.endswith(b";"):
             log("Incomplete CAT command discarded")
             return
+        if config["rx_pcm_port"] and d not in (b"ID;", b"FA;", b"FB;", b"MD;", b"IF;", b"RX;"):
+            print("WARNING: headless RX mode refuses CAT setters and PTT", file=sys.stderr)
+            return
         if (config["receive_only"] or config["rx_pcm_port"] or tx_lockout[0]) and d[:2] in (b"TX", b"KY"):
             print("WARNING: transmit CAT command refused (receive-only or watchdog lockout)", file=sys.stderr)
             return
