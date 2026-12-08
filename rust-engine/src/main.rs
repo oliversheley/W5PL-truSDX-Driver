@@ -196,6 +196,45 @@ mod tests {
         assert!(parse(args(&["--port","foo","--dial-hz","7038600","--rx-rate","0"])).is_err());
         assert!(parse(args(&["--port","foo","--dial-hz","7038600","--tx"])).is_err());
     }
+    #[test] fn actual_loopback_audio_and_ptt_refusal() {
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let addr=listener.local_addr().unwrap();
+        let shared=Arc::new(Mutex::new(Rx::new()));
+        let stop=Arc::new(AtomicBool::new(false));
+        let (radio,flag)=(shared.clone(),stop.clone());
+        let server=thread::spawn(move|| {
+            let (stream,_)=listener.accept().unwrap();
+            serve_client(stream,7038600,&radio,&flag)
+        });
+        let stream=TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (mut client,_)=tungstenite::client(format!("ws://{addr}"),stream).unwrap();
+        loop {
+            if client.read().unwrap().into_text().unwrap().as_str()=="ready;" { break; }
+        }
+        client.send(Message::Text("trx:0,true,tci;".into())).unwrap();
+        assert_eq!(client.read().unwrap().into_text().unwrap().as_str(),"trx:0,false;");
+        client.send(Message::Text("audio_start:0;".into())).unwrap();
+        assert_eq!(client.read().unwrap().into_text().unwrap().as_str(),"audio_start:0;");
+        {
+            let mut rx=shared.lock().unwrap();
+            rx.queue.push([0.5;4800]); rx.last=Some(Instant::now());
+        }
+        let mut heard=false;
+        for _ in 0..20 {
+            if let Message::Binary(f)=client.read().unwrap() {
+                assert_eq!(f.len(),64+960*8);
+                assert_eq!(&f[4..8],&48000u32.to_le_bytes());
+                assert_eq!(&f[24..28],&1u32.to_le_bytes());
+                if f[64..].iter().any(|b|*b!=0) { heard=true; break; }
+            }
+        }
+        stop.store(true,Ordering::Relaxed);
+        let _=client.close(None);
+        assert!(server.join().unwrap().is_ok());
+        assert!(heard);
+    }
     #[test] fn stale_frame_is_silence() {
         let mut r=Rx::new(); r.queue.push([0.5;960]); r.last=Some(Instant::now()-Duration::from_secs(1));
         let f=r.frame(); assert!(f[64..].iter().all(|x|*x==0)); assert_eq!(r.queue.missing,960);
