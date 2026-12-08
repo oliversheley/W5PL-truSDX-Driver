@@ -6,9 +6,9 @@ type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
 const BLOCK:usize=960;
 const PREFILL:usize=3*BLOCK;
 const MAX_QUEUE:usize=12*BLOCK;
-struct Rx { queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64, primed:bool, epoch:u64, source_epoch:u64, rate_start:Option<Instant>, rate_samples:u64 }
+struct Rx { queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64, primed:bool, epoch:u64, source_epoch:u64, rate_start:Option<Instant>, rate_samples:u64, resample_clips:u64 }
 impl Rx {
-    fn new()->Self { Self {queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0} }
+    fn new()->Self { Self {queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear();
     }
@@ -66,6 +66,7 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     if rx.epoch!=rx.source_epoch { resample.reset(); rx.source_epoch=rx.epoch; }
     if rx.streaming {
         resample.push(bytes,|s|rx.queue.push(std::iter::once(s)));
+        rx.resample_clips=resample.clipped;
     } else {
         rx.idle_samples+=bytes.len() as u64;
         resample.reset();
@@ -148,11 +149,11 @@ fn simulated(rate:u32,shared:&Mutex<Rx>,stop:&AtomicBool) {
 }
 // A socket timeout is per syscall, not a total handshake/read budget.
 // A trickling peer must not indefinitely delay shutdown or 20 ms audio scheduling.
-struct BudgetSocket { inner:TcpStream, read_until:Instant, write_until:Instant }
+struct BudgetSocket { inner:TcpStream, read_until:Instant, write_until:Instant, handshake_left:Option<usize> }
 impl BudgetSocket {
     fn new(inner:TcpStream, budget:Duration)->Self {
         let end=Instant::now()+budget;
-        Self{inner,read_until:end,write_until:end}
+        Self{inner,read_until:end,write_until:end,handshake_left:Some(16384)}
     }
     fn arm(&mut self, read:Duration, write:Duration) {
         let now=Instant::now(); self.read_until=now+read; self.write_until=now+write;
@@ -165,7 +166,11 @@ impl BudgetSocket {
 impl Read for BudgetSocket {
     fn read(&mut self,buf:&mut [u8])->io::Result<usize> {
         self.inner.set_read_timeout(Some(Self::remaining(self.read_until)?))?;
-        self.inner.read(buf)
+        let limit=self.handshake_left.unwrap_or(usize::MAX).min(buf.len());
+        if limit==0 && !buf.is_empty() {return Err(io::Error::new(io::ErrorKind::InvalidData,"handshake byte limit exceeded"));}
+        let n=self.inner.read(&mut buf[..limit])?;
+        if let Some(left)=&mut self.handshake_left {*left-=n;}
+        Ok(n)
     }
 }
 impl Write for BudgetSocket {
@@ -192,6 +197,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool)->Res
             Err(err)
         } else { Ok(response) }
     },Some(cfg)).map_err(|e|format!("handshake: {e}"))?;
+    ws.get_mut().handshake_left=None;
     ws.get_mut().arm(Duration::from_millis(5),Duration::from_millis(250));
     let mut s=Session::new(hz);
     { let mut rx=shared.lock().unwrap(); rx.set_streaming(false); }
@@ -250,7 +256,7 @@ fn run(o:Options)->Result<()> {
         while !stopped(&status_stop) {
             let line={ let rx=status_shared.lock().unwrap();
               let fresh=rx.last.map_or(false,|t|t.elapsed()<Duration::from_millis(500));
-              format!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={} prefill_silence={} observed_hz={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.observed_rate().map_or("unknown".to_string(),|v|format!("{v:.2}"))) };
+              format!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={} prefill_silence={} resample_clips={} observed_hz={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.observed_rate().map_or("unknown".to_string(),|v|format!("{v:.2}"))) };
             println!("{line}");
             for _ in 0..10 { if stopped(&status_stop) {break;} thread::sleep(Duration::from_millis(100)); }
         }
@@ -371,6 +377,19 @@ mod tests {
         let mut stream=BudgetSocket::new(client,Duration::ZERO);
         assert_eq!(stream.read(&mut [0;1]).unwrap_err().kind(),io::ErrorKind::TimedOut);
         assert_eq!(stream.write(b"x").unwrap_err().kind(),io::ErrorKind::TimedOut);
+    }
+    #[test] fn handshake_byte_budget_is_enforced() {
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server,_)=listener.accept().unwrap();
+        client.write_all(b"abcd").unwrap();
+        let mut stream=BudgetSocket::new(server,Duration::from_secs(2));
+        stream.handshake_left=Some(3);
+        let mut data=[0;3]; stream.read_exact(&mut data).unwrap();
+        assert_eq!(&data,b"abc");
+        assert_eq!(stream.read(&mut [0;1]).unwrap_err().kind(),io::ErrorKind::InvalidData);
+        stream.handshake_left=None;
+        let mut next=[0;1]; stream.read_exact(&mut next).unwrap(); assert_eq!(&next,b"d");
     }
     #[test] fn browser_origin_is_rejected() {
         use tungstenite::client::IntoClientRequest;

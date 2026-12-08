@@ -17,6 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
+      - run: rustup component add clippy
+      - run: cargo clippy --locked --all-targets -- -D clippy::correctness
       - run: cargo test --locked --all-targets
       - run: cargo test --locked --release --all-targets
       - run: cargo build --locked --release
