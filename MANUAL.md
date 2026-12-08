@@ -163,8 +163,9 @@ Works on Intel and Apple Silicon Macs. Everything except BlackHole and PortAudio
    `./trusdx.sh`. The first time, macOS may block the double-click: right-click → **Open** → **Open**.
 6. When it shows **`(tr)uSDX driver OK!`**, start WSJT-X (section 5: Serial Port **`/tmp/trusdx`**).
 
-Leave the Terminal window open while operating. To stop the driver, close the window. **Ctrl+C restarts it** rather
-than stopping it. Starting it again stops a copy that's already running.
+Leave the Terminal window open while operating. To stop the driver, press **Ctrl+C** and wait for it to exit (it
+un-keys the radio first). If a copy is already running, `./trusdx.sh` refuses to start a second one; stop the first
+with Ctrl+C in its window.
 
 ### 4.4 Linux
 
@@ -395,7 +396,7 @@ run the `.exe` from a command prompt).
 | `--vox` | (Linux) Key the radio when transmit audio arrives (VOX PTT). |
 | `--tx-rate N` | Transmit audio sample rate sent to the radio (default **10473**, what the link carries with 2 stop bits). |
 | `--stop-bits 1\|2` | Serial stop bits to the radio (default **2**: the link spaces the transmit audio evenly). `1` is the factory setting, for comparison only: with 1 stop bit, 11520 S/s fills the link and can leave the radio stuck keyed or rebooting, and lower rates sound garbled. |
-| `--rts-low` | Hold **RTS low** (and DTR high) on the radio's USB port, as DL2MAN's CAT spec describes. Default: both lines high, which has always worked. Tested 2026-11-08: no difference in operation. |
+| `--rts-low` | Compatibility option, no longer needed: the driver and the network bridge now always open the radio's USB port with **DTR high and RTS low**, as DL2MAN's CAT spec describes (RTS high may key the radio). |
 | `--serial-url URL` | Use a radio plugged into another computer that runs the network bridge, for example `socket://pi-ticulum.local:4532` (section 11.1). Stop bits and RTS are then set on the bridge. |
 | `--net-buffer MS` | With `--serial-url`: transmit audio queued ahead, so network delays never leave a gap (default **200** ms; it delays your transmit audio by the same amount). |
 | `--tx-gain X` | Scale the transmit audio before it goes to the radio (default **1**; `2` = +6 dB). Only helps when the app's audio arrives too quiet and TX Drive is below 8; louder audio clips at full scale and distorts. With `-v`, the driver logs each transmission's level, e.g. `TX audio peak 95% of full scale, 0 of 144001 samples clipped`: raise the gain only until the peak is just under 100%. Tested 2026-11-10 (TX Drive 7, WSJT-X peak 63%): gain 1.5 gave a 95% peak and +1.5 dB median on 38 PSK Reporter receivers; gain 2 clipped 38% of samples and was 2 dB *worse*. For low power, check TX Drive (menu 3.3) and the app's Pwr slider first. |
