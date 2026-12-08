@@ -27,13 +27,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct TruSDXApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @ObservedObject var engine = Engine.shared
+    let engine = Engine.shared
     var body: some Scene {
-        Window("truSDX Digital Radio Engine", id: "main") {
-            ContentView(e: engine).frame(minWidth: 1400, minHeight: 860)
+        Window("truSDX Digital Radio", id: "main") {
+            ContentView(e: engine).frame(minWidth: 1280, minHeight: 800)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1600, height: 940)
+        .defaultSize(width: 1500, height: 920)
         MenuBarExtra {
             MenuContent(engine: engine)
         } label: {
@@ -43,7 +43,7 @@ struct TruSDXApp: App {
 }
 
 struct MenuContent: View {
-    @ObservedObject var engine: Engine
+    var engine: Engine
     @Environment(\.openWindow) private var openWindow
     var body: some View {
         Text(engine.exitNote)
@@ -67,25 +67,26 @@ enum Snapshot {
         engine.resetLogbookForSnapshot()
         engine.simulate = true; engine.txEnabled = false; engine.captureEnabled = false
         engine.listenPort = 50071; engine.wsjtxEnabled = true; engine.wsjtxPort = 2237; engine.dialHz = 14_074_000
-        engine.myCall = ""; engine.myGrid = ""
+        engine.myCall = ""; engine.myGrid = ""; engine.pskEnabled = false; engine.solarEnabled = true; engine.lookupEnabled = false; engine.notifyCalls = false
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var steps: [(Double, () -> Void)] = [(1, {
             // Anchored under the menu bar; on a small CI display the bottom extends off screen, which the captures still include.
             if let w = NSApp.windows.filter({ $0.isVisible && $0.frame.width > 400 }).first {
                 let top = w.screen?.visibleFrame.maxY ?? 768
-                w.setFrame(NSRect(x: 0, y: top - 940, width: 1600, height: 940), display: true)
+                w.setFrame(NSRect(x: 0, y: top - 920, width: 1500, height: 920), display: true)
             }
             engine.start()
         })]
         for tab in Tab.allCases {
-            steps.append((tab == .radio ? 75 : 2, { engine.tab = tab }))
+            steps.append((tab == .operate ? 75 : 2, {
+                engine.tab = tab
+                if engine.selected == nil { engine.selected = engine.decodes.last(where: { $0.isCQ })?.id }
+            }))
             steps.append((1.5, { capture(dir, "rx-\(tab.rawValue)") }))
         }
         steps.append((0.5, { engine.stop { engine.txEnabled = true; engine.txMode = .segments; engine.start() } }))
-        steps.append((25, { engine.tab = .transmit }))
-        steps.append((1.5, { capture(dir, "tx-Transmit") }))
-        steps.append((0.5, { engine.tab = .radio }))
-        steps.append((2, { capture(dir, "tx-Radio") }))
+        steps.append((25, { engine.tab = .operate }))
+        steps.append((2, { capture(dir, "tx-Operate") }))
         steps.append((0.5, { engine.stop { NSApp.terminate(nil) } }))
         var delay = 0.0
         for (wait, action) in steps { delay += wait; DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action) }

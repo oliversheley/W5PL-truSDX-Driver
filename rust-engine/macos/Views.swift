@@ -131,352 +131,16 @@ struct LevelMeter: View {
     }
 }
 
-// MARK: - Top bar, status bar, banners
-
-struct TopBar: View {
-    @ObservedObject var e: Engine
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: 26, weight: .semibold))
-                .foregroundStyle(LinearGradient(colors: [Theme.cyan, Theme.blue], startPoint: .top, endPoint: .bottom))
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text("truSDX Digital Radio Engine v\(String(Engine.version.prefix(3)))").font(.system(size: 17, weight: .bold))
-                    Text("Rust").font(.system(size: 10.5, weight: .bold)).padding(.horizontal, 6).padding(.vertical, 1.5)
-                        .background(RoundedRectangle(cornerRadius: 4).fill(Color(red: 0.87, green: 0.33, blue: 0.13))).foregroundStyle(.white)
-                }
-                Text("TCI/CAT engine for (tr)uSDX · Receive / Transmit · FT8 · WSJT-X · JS8Call · WSPR")
-                    .font(.system(size: 11)).foregroundStyle(Theme.text2)
-            }
-            .fixedSize()
-            Spacer(minLength: 10)
-            HStack(spacing: 4) {
-                ForEach(Tab.allCases) { t in
-                    Button { e.tab = t } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: t.icon).font(.system(size: 17))
-                            Text(t.rawValue).font(.system(size: 12, weight: .medium))
-                        }
-                        .frame(width: 86, height: 50)
-                        .foregroundStyle(e.tab == t ? Color.white : Theme.text2)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(e.tab == t ? Theme.blue.opacity(0.28) : Color.clear))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(e.tab == t ? Theme.blue.opacity(0.8) : Color.clear))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            Spacer(minLength: 10)
-            connection
-            Text("(tr)uSDX nG").font(.system(size: 12)).foregroundStyle(Theme.text2)
-            Button { e.running ? e.stop() : e.start() } label: {
-                Label(e.running ? "Stop" : "Start", systemImage: e.running ? "stop.fill" : "play.fill").frame(width: 66)
-            }
-            .buttonStyle(.borderedProminent).tint(e.running ? Color.gray.opacity(0.5) : Theme.blue)
-            .disabled(e.phase == .stopping)
-            .keyboardShortcut("r", modifiers: .command)
-        }
-        .padding(.leading, 84).padding(.trailing, 14)
-        .frame(height: 64)
-    }
-    @ViewBuilder var connection: some View {
-        switch e.phase {
-        case .stopped: Pill(text: "Stopped", color: Theme.text2)
-        case .starting: Pill(text: "Starting…", color: Theme.amber)
-        case .stopping: Pill(text: "Stopping…", color: Theme.amber)
-        case .running:
-            if e.transmitting { Pill(text: "TRANSMITTING", color: Theme.red, filled: true) }
-            else if e.stale { Pill(text: "No status", color: Theme.amber) }
-            else if e.receiving { Pill(text: e.status?.simulated == true ? "Simulated" : "Connected", color: Theme.green) }
-            else { Pill(text: "No audio", color: Theme.amber) }
-        }
-    }
-}
-
-/// Shown only when something needs attention: transmit armed or active, a lockout, or lost status.
-struct AlertStrip: View {
-    @ObservedObject var e: Engine
-    var body: some View {
-        if let c = content {
-            let color = c.2
-            HStack(spacing: 8) {
-                Image(systemName: c.0)
-                Text(c.1).font(.system(size: 12, weight: .medium))
-                Spacer()
-            }
-            .padding(.horizontal, 12).padding(.vertical, 6)
-            .foregroundStyle(color)
-            .background(RoundedRectangle(cornerRadius: 8).fill(color.opacity(0.13)))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(color.opacity(0.5)))
-        }
-    }
-    var content: (String, String, Color)? {
-        if e.phase == .running {
-            if e.txState == "TxUncertain" { return ("exclamationmark.octagon.fill", "Transmit state uncertain. Check the radio now and switch it off if it is still transmitting.", Theme.red) }
-            if e.transmitting { return ("dot.radiowaves.up.forward", "TRANSMITTING at \(e.dial) Hz · HALT TX stops it", Theme.red) }
-            if e.lockedOut { return ("lock.fill", "Transmit locked out after a safety trip (\(e.status?.txFault ?? "fault")). Check the radio, then restart the engine (Transmit tab).", Theme.red) }
-            if e.stale { return ("questionmark.circle.fill", "No status from the engine for over 4 seconds. Check the radio.", Theme.amber) }
-        }
-        switch e.policy {
-        case "any_frequency": return ("exclamationmark.triangle.fill", "Transmit enabled on ANY frequency: no band or segment checks. You are responsible for every emission. Limit \(e.maxTx) s.", Theme.red)
-        case "receive_only": return nil
-        default: return ("checkmark.shield.fill", "Transmit armed: Amateur Extra data segments only, \(e.maxTx) s limit. A safety trip locks transmit until restart. Not a hardware interlock.", Theme.amber)
-        }
-    }
-}
-
-struct StatusBar: View {
-    @ObservedObject var e: Engine
-    var body: some View {
-        HStack(spacing: 18) {
-            HStack(spacing: 6) {
-                Dot(color: e.receiving ? Theme.green : (e.running ? Theme.amber : Theme.text3))
-                Text(radioText).font(.system(size: 12, weight: .semibold)).foregroundStyle(e.receiving ? Theme.green : Theme.text2)
-                Text(e.simulate ? "simulated" : (e.port.isEmpty ? "no device" : e.port)).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2)
-            }
-            item(e.status?.client == true, "TCI: " + (e.status?.client == true ? "client connected" : "listening :\(e.status?.tciPort ?? e.listenPort)"))
-            item(e.status?.radioDialHz != nil, "CAT: TS-480 (nG)")
-            item(e.status.map { $0.fresh && $0.observedHz != nil }, "Audio: 48 kHz " + (e.status?.observedHz != nil ? "(locked)" : "(waiting)"))
-            item(e.wsjtxLive, "WSJT-X: " + (e.wsjtxLive ? (e.wsjtxVersion.isEmpty ? "heard" : "v\(e.wsjtxVersion)") : (e.wsjtxEnabled ? "waiting" : "off")))
-            item(e.status != nil, "Drift: " + (e.status.map { String(format: "%+d ppm", $0.rateTrimPpm) } ?? "—"))
-            Spacer()
-            Text(String(format: "RX: %.1f kB/s", e.rxBps / 1000)).font(.system(size: 12).monospacedDigit())
-            Text(String(format: "TX: %.0f B/s", e.txBps)).font(.system(size: 12).monospacedDigit()).foregroundStyle(e.txBps > 0 ? Theme.red : Color.white)
-            Sparkline(values: e.queueHistory, color: Theme.green).frame(width: 90, height: 16)
-            TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                Text(Self.utc.string(from: ctx.date) + " UTC").font(.system(size: 12).monospacedDigit())
-            }
-        }
-        .padding(.horizontal, 16)
-        .frame(height: 30)
-        .background(Theme.panel.opacity(0.7))
-        .overlay(Rectangle().fill(Theme.border).frame(height: 1), alignment: .top)
-    }
-    var radioText: String {
-        if e.phase != .running { return e.phase == .stopped ? "Engine stopped" : "Engine starting" }
-        return e.status?.simulated == true ? "Simulated (tr)uSDX" : ((e.status?.connected ?? false) ? "(tr)uSDX Connected" : "(tr)uSDX not connected")
-    }
-    func item(_ ok: Bool?, _ text: String) -> some View {
-        HStack(spacing: 6) {
-            Dot(color: ok == true ? Theme.green : (ok == false ? Theme.amber : Theme.text3), size: 7)
-            Text(text).font(.system(size: 12)).lineLimit(1)
-        }
-    }
-    static let utc: DateFormatter = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"; f.timeZone = TimeZone(identifier: "UTC"); return f }()
-}
-
-// MARK: - Radio row 1
-
-struct FrequencyCard: View {
-    @ObservedObject var e: Engine
-    @State private var editing = false
-    @State private var entry = ""
-    @State private var step: UInt64 = 100
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button { entry = String(format: "%.6f", Double(e.dial) / 1e6); editing = true } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(mhz).font(.system(size: 38, weight: .medium, design: .rounded).monospacedDigit())
-                        Text(hz).font(.system(size: 30, weight: .regular, design: .rounded).monospacedDigit()).foregroundStyle(Color.white.opacity(0.85))
-                        Text("MHz").font(.system(size: 18, weight: .medium)).foregroundStyle(Theme.text2)
-                    }
-                    .foregroundStyle(e.transmitting ? Theme.red : Color.white)
-                }
-                .buttonStyle(.plain)
-                .help("Click to type a frequency")
-                .popover(isPresented: $editing) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Tune to (MHz)").font(.headline)
-                        TextField("14.074000", text: $entry).frame(width: 160).onSubmit(apply)
-                        HStack { Spacer(); Button("Cancel") { editing = false }; Button("Tune", action: apply).keyboardShortcut(.defaultAction) }
-                    }
-                    .padding(14)
-                }
-                Spacer(minLength: 0)
-                VStack(spacing: 2) {
-                    Button { e.tune(e.dial + step) } label: { Image(systemName: "chevron.up").frame(width: 22, height: 16) }
-                    Button { e.tune(e.dial > step ? e.dial - step : e.dial) } label: { Image(systemName: "chevron.down").frame(width: 22, height: 16) }
-                }
-                .buttonStyle(.bordered).controlSize(.small)
-                .disabled(e.transmitting)
-            }
-            .padding(.horizontal, 12).padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.inset))
-            HStack {
-                Text(Band.of(e.dial)?.label ?? "Out of band").font(.system(size: 12.5))
-                Spacer()
-                Picker("", selection: $step) {
-                    Text("10 Hz").tag(UInt64(10)); Text("100 Hz").tag(UInt64(100)); Text("1 kHz").tag(UInt64(1000)); Text("10 kHz").tag(UInt64(10000))
-                }
-                .labelsHidden().frame(width: 84).controlSize(.small)
-                .help("Tuning step")
-                Text("USB").font(.system(size: 12.5, weight: .semibold))
-                    .help("The engine assumes upper sideband, as the digital modes use")
-            }
-            .padding(.horizontal, 12).padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.inset))
-        }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.panel))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.border))
-    }
-    var mhz: String { let d = e.dial; return String(format: "%llu.%03llu", d / 1_000_000, (d / 1000) % 1000) }
-    var hz: String { String(format: "%03llu", e.dial % 1000) }
-    func apply() {
-        editing = false
-        let t = entry.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
-        guard let v = Double(t) else { e.flash("Not a frequency"); return }
-        e.tune(UInt64((v < 100 ? v * 1e6 : (v < 100_000 ? v * 1e3 : v)).rounded()))
-    }
-}
-
-struct SignalCard: View {
-    @ObservedObject var e: Engine
-    var body: some View {
-        Panel(title: "Signal") {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    GeometryReader { g in
-                        let v = min(60, max(0, e.signalOverNoise?.peak ?? 0))
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Theme.inset)
-                            Capsule().fill(LinearGradient(colors: [Theme.green, Color(red: 0.6, green: 1, blue: 0.3), Theme.amber], startPoint: .leading, endPoint: .trailing))
-                                .frame(width: max(6, g.size.width * v / 60))
-                        }
-                    }
-                    .frame(height: 13)
-                    HStack {
-                        ForEach([0, 10, 20, 30, 40, 50, 60], id: \.self) { t in
-                            Text("\(t)").font(.system(size: 10).monospacedDigit()).foregroundStyle(Theme.text2)
-                            if t < 60 { Spacer(minLength: 0) }
-                        }
-                    }
-                    Text("Strongest signal, dB above the noise floor (from receive audio)").font(.system(size: 10)).foregroundStyle(Theme.text3).lineLimit(1)
-                }
-                VStack(spacing: 2) {
-                    Text("Peak").font(.system(size: 11)).foregroundStyle(Theme.text2)
-                    Text(e.signalOverNoise.map { String(format: "+%.1f dB", $0.peak) } ?? "—")
-                        .font(.system(size: 18, weight: .semibold).monospacedDigit()).foregroundStyle(Theme.green)
-                    Text(e.signalOverNoise.map { String(format: "floor %.0f dBFS", $0.floor) } ?? "")
-                        .font(.system(size: 9.5)).foregroundStyle(Theme.text3)
-                }
-                .frame(width: 92, height: 62)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Theme.inset))
-            }
-        }
-    }
-}
-
-struct AudioTimingCard: View {
-    @ObservedObject var e: Engine
-    var body: some View {
-        Panel(title: "Audio & Timing") {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 5) {
-                    row(e.status != nil, "Sample rate: ", "48,000 Hz (TCI)")
-                    row(e.status?.observedHz != nil, "Radio clock: ", clock)
-                    row(bufferOK, "Buffer: ", buffer)
-                }
-                Sparkline(values: e.queueHistory, color: Theme.green)
-                    .frame(maxWidth: 150, maxHeight: 48)
-                    .padding(4)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Theme.inset))
-                    .help("TCI audio buffer over the last 90 s")
-            }
-        }
-    }
-    func row(_ ok: Bool?, _ k: String, _ v: String) -> some View {
-        HStack(spacing: 6) {
-            Dot(color: ok == true ? Theme.green : (ok == false ? Theme.amber : Theme.text3), size: 7)
-            Text(k).font(.system(size: 12)).foregroundColor(Theme.text2) + Text(v).font(.system(size: 12).monospacedDigit())
-        }
-        .lineLimit(1)
-    }
-    var clock: String {
-        guard let hz = e.status?.observedHz else { return e.running ? "measuring…" : "—" }
-        return String(format: "%.1f Hz (%+.3f%%)", hz, (hz / 7812.5 - 1) * 100)
-    }
-    var bufferOK: Bool? { e.status.map { $0.dropped == 0 && $0.missing == 0 } }
-    var buffer: String {
-        guard let s = e.status else { return "—" }
-        if !s.streaming { return "idle (no TCI stream)" }
-        return "\(s.queue / 48) ms " + (s.dropped == 0 && s.missing == 0 ? "(stable)" : "(\(s.dropped + s.missing) lost)")
-    }
-}
-
-struct HealthCard: View {
-    @ObservedObject var e: Engine
-    var body: some View {
-        Panel(title: "System Health") {
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Check(ok: e.status.map { $0.client }, text: "TCI: " + (e.status?.client == true ? "client connected" : "listening :\(e.status?.tciPort ?? e.listenPort)"))
-                    Check(ok: e.status.map { $0.radioDialHz != nil }, text: "CAT: " + (e.status?.radioDialHz != nil ? "ready (TS-480 / nG)" : "waiting"))
-                    Check(ok: e.status.map { $0.fresh && $0.observedHz != nil }, text: "Audio: " + (e.status?.observedHz != nil ? "locked" : (e.status?.fresh == true ? "measuring" : "no audio")))
-                    Check(ok: e.status.map { _ in !e.lockedOut }, text: "Safety: " + safety)
-                }
-                Spacer(minLength: 0)
-                VStack(alignment: .trailing, spacing: 5) {
-                    metric("CPU", e.cpu.map { String(format: "%.1f%%", $0) } ?? "—")
-                    metric("Mem", e.memMB.map { String(format: "%.0f MB", $0) } ?? "—")
-                    metric("Up", e.status.map { duration($0.uptimeS) } ?? "—")
-                }
-            }
-        }
-    }
-    var safety: String {
-        if e.lockedOut { return "LOCKED OUT" }
-        switch e.policy { case "receive_only": return "receive only"; case "any_frequency": return "armed · any freq"; default: return "armed · segments" }
-    }
-    func metric(_ k: String, _ v: String) -> some View {
-        HStack(spacing: 6) {
-            Text(k).font(.system(size: 11)).foregroundStyle(Theme.text2)
-            Text(v).font(.system(size: 11.5).monospacedDigit()).frame(width: 62, alignment: .trailing)
-                .padding(.horizontal, 5).padding(.vertical, 2).background(RoundedRectangle(cornerRadius: 4).fill(Theme.inset))
-        }
-    }
-    func duration(_ s: Double) -> String { let t = Int(s); return t >= 3600 ? String(format: "%dh%02dm", t / 3600, (t / 60) % 60) : String(format: "%dm%02ds", t / 60, t % 60) }
-}
-
-// MARK: - Spectrum and waterfall
-
-struct SpectrumWaterfall: View {
-    @ObservedObject var e: Engine
-    var spectrumHeight: CGFloat = 120
-    static let gutter: CGFloat = 62
-    var body: some View {
-        VStack(spacing: 0) {
-            SpectrumCanvas(e: e).frame(height: spectrumHeight)
-            FrequencyAxis(dial: e.dial).frame(height: 18).padding(.leading, Self.gutter)
-            HStack(spacing: 0) {
-                TimeGutter(times: e.rowTimes).frame(width: Self.gutter)
-                ZStack {
-                    Rectangle().fill(Color(red: 0.02, green: 0.03, blue: 0.12))
-                    if let img = e.waterfall {
-                        Image(decorative: img, scale: 1).resizable().interpolation(.medium)
-                    } else {
-                        Text(e.running ? "Waiting for receive audio…" : "Start the engine to see the band").foregroundStyle(Theme.text2)
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 4))
-            }
-        }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.inset))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.border))
-    }
-}
 
 struct SpectrumCanvas: View {
-    @ObservedObject var e: Engine
+    @Bindable var e: Engine
     var body: some View {
         let trace = e.trace, peak = e.peak, lv = e.levels
         let tags = e.signalLabels ? labels() : []
         let rx = e.wsjtxLive ? e.wsjtx?.rxDf : nil
         let tx = e.wsjtxLive ? e.wsjtx?.txDf : nil
         Canvas { ctx, size in
-            let g = SpectrumWaterfall.gutter
+            let g = Scope.gutter
             let w = size.width - g, h = size.height
             let top: CGFloat = 22
             func x(_ hz: Double) -> CGFloat { g + w * hz / Engine.spanHz }
@@ -589,153 +253,6 @@ extension StatusBar {
     static let utcTime: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; f.timeZone = TimeZone(identifier: "UTC"); return f }()
 }
 
-struct DisplayControls: View {
-    @ObservedObject var e: Engine
-    var body: some View {
-        VStack(spacing: 10) {
-            Panel(title: "Spectrum", icon: "waveform.path", iconColor: Theme.cyan) {
-                LabeledSlider(label: "Range", value: $e.specRange, range: 40...120, step: 10) { String(format: "%.0f dB", $0) }
-                LabeledSlider(label: "Ref level", value: $e.specRef, range: -100...0, step: 5) { String(format: "%.0f dBFS", $0) }
-                    .disabled(e.autoScale).opacity(e.autoScale ? 0.45 : 1)
-                LabeledSlider(label: "Average", value: $e.averaging, range: 0...0.95) { $0 < 0.05 ? "Off" : ($0 < 0.5 ? "Fast" : ($0 < 0.8 ? "Medium" : "Slow")) }
-                LabeledSlider(label: "Smoothing", value: $e.smoothing, range: 1...9, step: 2) { $0 < 1.5 ? "Off" : String(format: "%.0f bins", $0) }
-                HStack {
-                    Toggle("Auto scale", isOn: $e.autoScale)
-                    Toggle("Peak hold", isOn: $e.peakHold)
-                }
-                .toggleStyle(.checkbox).font(.system(size: 11.5))
-                Toggle("Signal labels (WSJT-X decodes)", isOn: $e.signalLabels).toggleStyle(.checkbox).font(.system(size: 11.5))
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            Panel(title: "Waterfall", icon: "square.stack.3d.down.forward", iconColor: Theme.cyan) {
-                RoundedRectangle(cornerRadius: 4).fill(LinearGradient(gradient: Engine.gradient(e.palette), startPoint: .leading, endPoint: .trailing)).frame(height: 12)
-                HStack {
-                    Text("Palette").font(.system(size: 11)).foregroundStyle(Theme.text2).frame(width: 64, alignment: .leading)
-                    Picker("", selection: $e.palette) { ForEach(0..<Engine.paletteNames.count, id: \.self) { Text(Engine.paletteNames[$0]).tag($0) } }
-                        .labelsHidden().controlSize(.small)
-                }
-                HStack {
-                    Text("Speed").font(.system(size: 11)).foregroundStyle(Theme.text2).frame(width: 64, alignment: .leading)
-                    Picker("", selection: $e.speed) { Text("Fast (1 min)").tag(0); Text("Normal (3 min)").tag(1); Text("Slow (6 min)").tag(2) }
-                        .labelsHidden().controlSize(.small)
-                }
-                LabeledSlider(label: "Contrast", value: $e.contrast, range: 0.5...2.5) { String(format: "%.0f%%", $0 * 100) }
-                LabeledSlider(label: "Brightness", value: $e.brightness, range: -0.4...0.4) { String(format: "%+.0f%%", $0 * 100) }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-// MARK: - Decodes, timing, map, band activity
-
-struct DecodePanel: View {
-    @ObservedObject var e: Engine
-    var body: some View {
-        Panel(title: "Decode (\(e.currentMode))", icon: e.wsjtxLive ? "checkmark.circle.fill" : "circle.dashed", iconColor: e.wsjtxLive ? Theme.green : Theme.text3,
-              accessory: AnyView(header)) {
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    col("UTC", 64); col("dB", 36, .trailing); col("DT", 38, .trailing); col("Freq", 48, .trailing)
-                    Text("Message").frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 14)
-                }
-                .font(.system(size: 11)).foregroundStyle(Theme.text2).padding(.vertical, 3)
-                Divider().overlay(Theme.border)
-                if e.decodes.isEmpty {
-                    Text(e.wsjtxEnabled ? "Waiting for WSJT-X decodes on UDP :\(e.wsjtxPort).\nIn WSJT-X: Settings → Reporting → UDP Server 127.0.0.1 port \(e.wsjtxPort), and enable Accept UDP requests."
-                         : "WSJT-X UDP is off (Settings).")
-                        .font(.system(size: 11.5)).foregroundStyle(Theme.text2).padding(.top, 10).frame(maxWidth: .infinity, alignment: .leading)
-                    Spacer(minLength: 0)
-                } else {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(spacing: 0) {
-                                ForEach(e.decodes) { d in row(d).id(d.id) }
-                            }
-                        }
-                        .onAppear { if let l = e.decodes.last { proxy.scrollTo(l.id, anchor: .bottom) } }
-                        .onChange(of: e.decodes.last?.id) { id in if let id = id { proxy.scrollTo(id, anchor: .bottom) } }
-                    }
-                }
-            }
-        }
-    }
-    var header: some View {
-        TimelineView(.periodic(from: .now, by: 0.5)) { ctx in
-            let p = e.period
-            let left = p - ctx.date.timeIntervalSince1970.truncatingRemainder(dividingBy: p)
-            let cutoff = ctx.date.addingTimeInterval(-p - 2)
-            let recent = e.decodes.filter { $0.received > cutoff }.count
-            HStack(spacing: 12) {
-                Text(String(format: "%.1f s", left)).foregroundStyle(Theme.green)
-                Text("\(recent) this cycle").foregroundStyle(Theme.text2)
-                Text(String(format: "%.1f%% lost", e.audioLossPercent)).foregroundStyle(e.audioLossPercent > 0.5 ? Theme.amber : Theme.text2)
-            }
-            .font(.system(size: 11.5).monospacedDigit())
-        }
-    }
-    func col(_ t: String, _ w: CGFloat, _ a: Alignment = .leading) -> some View { Text(t).frame(width: w, alignment: a) }
-    func row(_ d: Decode) -> some View {
-        let mine = d.addressedTo(e.myCall)
-        let bg: Color = mine ? Theme.red.opacity(0.25) : (d.isCQ ? Theme.green.opacity(0.14) : Color.clear)
-        return HStack(spacing: 0) {
-            Text(d.utc).frame(width: 64, alignment: .leading)
-            Text("\(d.snr)").frame(width: 36, alignment: .trailing)
-            Text(String(format: "%.1f", d.dt)).frame(width: 38, alignment: .trailing)
-            Text("\(d.df)").frame(width: 48, alignment: .trailing)
-            Text(d.message).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 14)
-                .foregroundStyle(mine ? Theme.red : (d.isCQ ? Theme.green : Color.white))
-                .opacity(d.lowConfidence ? 0.6 : 1)
-        }
-        .font(Theme.mono)
-        .padding(.vertical, 2.5)
-        .background(bg)
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) { e.reply(to: d) }
-        .help(d.wspr ? "WSPR spot" : "Double-click to call this station (Reply to WSJT-X; needs transmit enabled)")
-    }
-}
-
-struct TimingPanel: View {
-    @ObservedObject var e: Engine
-    var body: some View {
-        let recent = recentDecodes
-        let dts = recent.map(\.dt)
-        let mean = dts.isEmpty ? nil : dts.reduce(0, +) / Double(dts.count)
-        let spread = dts.count > 1 ? sqrt(dts.map { pow($0 - (mean ?? 0), 2) }.reduce(0, +) / Double(dts.count - 1)) : nil
-        let snrs = recent.map(\.snr).sorted()
-        Panel(title: "Timing (DT)", icon: "clock.arrow.2.circlepath", iconColor: Theme.cyan) {
-            HStack(spacing: 10) {
-                Histogram(values: dts).frame(minWidth: 150).background(RoundedRectangle(cornerRadius: 6).fill(Theme.inset))
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Signal metrics").font(.system(size: 11.5, weight: .semibold))
-                    metric("Decodes (2 cycles)", "\(recent.count)")
-                    metric("Median SNR", snrs.isEmpty ? "—" : "\(snrs[snrs.count / 2]) dB")
-                    metric("Mean DT", mean.map { String(format: "%+.2f s", $0) } ?? "—")
-                    metric("DT spread", spread.map { String(format: "%.2f s", $0) } ?? "—")
-                    clock(mean, count: dts.count)
-                }
-                .frame(width: 168)
-            }
-        }
-    }
-    var recentDecodes: [Decode] {
-        let cutoff = Date().addingTimeInterval(-e.period * 2 - 3)
-        return e.decodes.filter { $0.received > cutoff && !$0.wspr }
-    }
-    func metric(_ k: String, _ v: String) -> some View {
-        HStack { Text(k).foregroundStyle(Theme.text2); Spacer(); Text(v).monospacedDigit() }.font(.system(size: 11.5))
-    }
-    @ViewBuilder func clock(_ mean: Double?, count: Int) -> some View {
-        if let m = mean, count >= 3 {
-            let a = abs(m)
-            Pill(text: a < 0.3 ? "Clock in sync" : (a < 1 ? "Check clock sync" : "Clock is off"), color: a < 0.3 ? Theme.green : (a < 1 ? Theme.amber : Theme.red))
-        } else {
-            Pill(text: "Need decodes", color: Theme.text3)
-        }
-    }
-}
 
 struct Histogram: View {
     let values: [Double]
@@ -767,337 +284,799 @@ struct Histogram: View {
     }
 }
 
-struct Pin: Identifiable {
-    let id: String
-    let coordinate: CLLocationCoordinate2D
-    let snr: Int
-    let isHome: Bool
-}
 
-struct ActivityMap: View {
-    @ObservedObject var e: Engine
+struct LogPanel: View {
+    @Bindable var e: Engine
     var body: some View {
-        let pins = makePins()
-        let home = Maidenhead.coordinate(e.myGrid).map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
-        Panel(title: "Activity (\(Band.of(e.dial)?.name ?? "—"))", icon: "dot.radiowaves.left.and.right", iconColor: Theme.green,
-              accessory: AnyView(Text("\(pins.count) stations · 30 min").font(.system(size: 11)).foregroundStyle(Theme.text2))) {
-            Group {
-                if #available(macOS 14.0, *) {
-                    Map(initialPosition: .rect(MKMapRect.world)) {
-                        if let h = home {
-                            ForEach(pins) { p in
-                                MapPolyline(coordinates: [h, p.coordinate]).stroke(Theme.amber.opacity(0.35), lineWidth: 1)
-                            }
-                            Annotation("", coordinate: h) { Image(systemName: "house.fill").font(.system(size: 10)).foregroundStyle(Theme.amber) }
-                        }
-                        ForEach(pins) { p in
-                            Annotation("", coordinate: p.coordinate) { Dot(color: color(p.snr), size: 7) }
-                        }
-                    }
-                    .mapStyle(.standard(emphasis: .muted))
-                } else {
-                    Map(coordinateRegion: .constant(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 20, longitude: -40),
-                                                                         span: MKCoordinateSpan(latitudeDelta: 140, longitudeDelta: 330))),
-                        annotationItems: pins) { p in MapAnnotation(coordinate: p.coordinate) { Dot(color: color(p.snr), size: 7) } }
-                }
-            }
-            .environment(\.colorScheme, .dark)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-        }
-    }
-    func makePins() -> [Pin] {
-        e.stations.values.compactMap { s in
-            guard let g = s.grid, let c = Maidenhead.coordinate(g) else { return nil }
-            return Pin(id: s.call, coordinate: CLLocationCoordinate2D(latitude: c.lat, longitude: c.lon), snr: s.snr, isHome: false)
-        }
-    }
-    func color(_ snr: Int) -> Color { snr >= -5 ? Theme.green : (snr >= -15 ? Theme.amber : Theme.red) }
-}
-
-struct BandActivity: View {
-    @ObservedObject var e: Engine
-    var body: some View {
-        let list = e.stations.values.sorted { $0.last > $1.last }
-        Panel(title: "Band Activity", icon: "dot.radiowaves.left.and.right", iconColor: Theme.green) {
-            VStack(spacing: 0) {
-                HStack(spacing: 0) { col("Callsign", 86); col("Grid", 50); col("dB", 34, .trailing); col("Freq", 46, .trailing); col("Mode", 46, .trailing); col("km", 52, .trailing) }
-                    .font(.system(size: 11)).foregroundStyle(Theme.text2).padding(.vertical, 3)
-                Divider().overlay(Theme.border)
+        Panel(title: "Log", icon: "doc.text", iconColor: Theme.cyan, accessory: AnyView(HStack {
+            Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.log.map { "[\(StatusBar.utcTime.string(from: $0.time))] \($0.text)" }.joined(separator: "\n"), forType: .string) }
+            Button("Clear") { e.log.removeAll() }
+        }.controlSize(.small))) {
+            ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(list) { s in
-                            HStack(spacing: 0) {
-                                Text(s.call).frame(width: 86, alignment: .leading)
-                                Text(s.grid ?? "").frame(width: 50, alignment: .leading)
-                                Text("\(s.snr)").frame(width: 34, alignment: .trailing)
-                                Text("\(s.df)").frame(width: 46, alignment: .trailing)
-                                Text(s.mode).frame(width: 46, alignment: .trailing)
-                                Text(s.grid.flatMap { Maidenhead.distanceKm(e.myGrid, $0) }.map { String(format: "%.0f", $0) } ?? "").frame(width: 52, alignment: .trailing)
-                            }
-                            .font(Theme.mono).padding(.vertical, 2.5)
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(e.log) { l in
+                            (Text("[\(StatusBar.utcTime.string(from: l.time))]  ").foregroundColor(Theme.text3) + Text(l.text).foregroundColor(color(l.kind)))
+                                .font(.system(size: 11.5, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).id(l.id)
                         }
                     }
+                    .textSelection(.enabled)
                 }
+                .onChange(of: e.log.last?.id) { _, id in if let id = id { proxy.scrollTo(id, anchor: .bottom) } }
             }
         }
     }
-    func col(_ t: String, _ w: CGFloat, _ a: Alignment = .leading) -> some View { Text(t).frame(width: w, alignment: a) }
+    func color(_ k: LogLine.Kind) -> Color { switch k { case .info: return .white; case .warning: return Theme.amber; case .error: return Theme.red; case .app: return Theme.cyan } }
 }
 
-// MARK: - Radio row 4
 
-struct TxControlPanel: View {
-    @ObservedObject var e: Engine
+// MARK: - Top bar and status bar
+
+struct TopBar: View {
+    @Bindable var e: Engine
     var body: some View {
-        Panel(title: "") {
-            HStack(spacing: 0) {
-                seg("Receive", on: !e.transmitting, color: Theme.blue)
-                seg("Transmit", on: e.transmitting, color: Theme.red)
+        HStack(spacing: 12) {
+            Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(LinearGradient(colors: [Theme.cyan, Theme.blue], startPoint: .top, endPoint: .bottom))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("truSDX Digital Radio v\(String(Engine.version.prefix(3)))").font(.system(size: 17, weight: .bold))
+                Text("(tr)uSDX / nG  ·  FT8  ·  WSPR  ·  JS8Call  ·  TCI").font(.system(size: 11)).foregroundStyle(Theme.text2)
             }
-            .background(RoundedRectangle(cornerRadius: 6).fill(Theme.inset))
+            .fixedSize()
+            Spacer(minLength: 10)
+            HStack(spacing: 4) {
+                ForEach(Tab.allCases) { t in
+                    Button { e.tab = t } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: t.icon).font(.system(size: 17))
+                            Text(t.rawValue).font(.system(size: 12, weight: .medium))
+                        }
+                        .frame(width: 92, height: 50)
+                        .foregroundStyle(e.tab == t ? Color.white : Theme.text2)
+                        .background(RoundedRectangle(cornerRadius: 9).fill(e.tab == t ? Theme.blue.opacity(0.3) : Color.clear))
+                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(e.tab == t ? Theme.blue.opacity(0.85) : Color.clear))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Spacer(minLength: 10)
+            connection
+            Text("(tr)uSDX nG").font(.system(size: 12)).foregroundStyle(Theme.text2)
+            Button { e.running ? e.stop() : e.start() } label: {
+                Label(e.running ? "Stop" : "Start", systemImage: e.running ? "stop.fill" : "play.fill").frame(width: 66)
+            }
+            .buttonStyle(.borderedProminent).tint(e.running ? Color.gray.opacity(0.5) : Theme.blue)
+            .disabled(e.phase == .stopping)
+            .keyboardShortcut("r", modifiers: .command)
+        }
+        .padding(.leading, 84).padding(.trailing, 14)
+        .frame(height: 66)
+    }
+    @ViewBuilder var connection: some View {
+        switch e.phase {
+        case .stopped: Pill(text: "Stopped", color: Theme.text2)
+        case .starting: Pill(text: "Starting…", color: Theme.amber)
+        case .stopping: Pill(text: "Stopping…", color: Theme.amber)
+        case .running:
+            if e.transmitting { Pill(text: "TRANSMITTING", color: Theme.red, filled: true) }
+            else if e.status?.reconnecting == true { Pill(text: "Reconnecting…", color: Theme.amber) }
+            else if e.stale { Pill(text: "No status", color: Theme.amber) }
+            else if e.receiving { Pill(text: e.status?.simulated == true ? "Simulated" : "Connected", color: Theme.green, filled: true) }
+            else { Pill(text: "No audio", color: Theme.amber) }
+        }
+    }
+}
+
+/// Shown only when something needs attention: transmit armed or active, a lockout, a lost radio, a bad clock.
+struct AlertStrip: View {
+    @Bindable var e: Engine
+    var body: some View {
+        if let c = content {
+            let color = c.2
+            HStack(spacing: 8) {
+                Image(systemName: c.0)
+                Text(c.1).font(.system(size: 12, weight: .medium))
+                Spacer()
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .foregroundStyle(color)
+            .background(RoundedRectangle(cornerRadius: 8).fill(color.opacity(0.13)))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(color.opacity(0.5)))
+        }
+    }
+    var content: (String, String, Color)? {
+        if e.phase == .running {
+            if e.txState == "TxUncertain" { return ("exclamationmark.octagon.fill", "Transmit state uncertain. Check the radio now and switch it off if it is still transmitting.", Theme.red) }
+            if e.transmitting { return ("dot.radiowaves.up.forward", "TRANSMITTING at \(e.dial) Hz · HALT TX (Esc) stops it", Theme.red) }
+            if e.lockedOut { return ("lock.fill", "Transmit locked out after a safety trip (\(e.status?.txFault ?? "fault")). Check the radio, then restart the engine.", Theme.red) }
+            if e.status?.reconnecting == true { return ("cable.connector.slash", "Radio disconnected. Waiting for it to return; it will resume receiving only.", Theme.amber) }
+            if e.stale { return ("questionmark.circle.fill", "No status from the engine for over 4 seconds. Check the radio.", Theme.amber) }
+        }
+        if let o = e.clockOffsetMs, abs(o) > 1000 {
+            return ("clock.badge.exclamationmark", String(format: "This Mac's clock is %.1f s off UTC. FT8 needs under 1 s: System Settings → General → Date & Time.", abs(o) / 1000), Theme.amber)
+        }
+        switch e.policy {
+        case "any_frequency": return ("exclamationmark.triangle.fill", "Transmit enabled on ANY frequency: no band or segment checks. You are responsible for every emission. Limit \(e.maxTx) s.", Theme.red)
+        default: return nil
+        }
+    }
+}
+
+struct StatusBar: View {
+    @Bindable var e: Engine
+    var body: some View {
+        HStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Dot(color: e.receiving ? Theme.green : (e.running ? Theme.amber : Theme.text3))
+                Text(radioText).font(.system(size: 12, weight: .semibold)).foregroundStyle(e.receiving ? Theme.green : Theme.text2)
+            }
+            sep
+            Label(e.simulate ? "simulated radio" : (e.port.isEmpty ? "no device" : e.port), systemImage: "cable.connector")
+                .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2).lineLimit(1)
+            sep
+            Label("SNR (avg): " + (avgSNR.map { String(format: "%+.0f dB", $0) } ?? "—"), systemImage: "chart.bar.fill").font(.system(size: 12))
+            sep
+            Label("Buffer: " + (e.status.map { $0.streaming ? "\($0.queue / 48) ms" : "idle" } ?? "—"), systemImage: "clock").font(.system(size: 12))
+            sep
+            Label("Radio clock: " + (e.status?.observedHz.map { String(format: "%+.4f%%", ($0 / 7812.5 - 1) * 100) } ?? "—"), systemImage: "waveform.path.ecg").font(.system(size: 12))
+            sep
+            Label("Mac clock: " + (e.clockOffsetMs.map { String(format: "%+.0f ms", $0) } ?? "—"), systemImage: "checkmark.seal")
+                .font(.system(size: 12)).foregroundStyle((e.clockOffsetMs.map { abs($0) > 500 } ?? false) ? Theme.amber : Color.white)
+            sep
+            Label("CPU " + (e.cpu.map { String(format: "%.1f%%", $0) } ?? "—"), systemImage: "cpu").font(.system(size: 12))
+            if e.fieldActive { sep; Label("Field mode", systemImage: "leaf.fill").font(.system(size: 12)).foregroundStyle(Theme.green) }
+            Spacer()
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                Text(Self.utcTime.string(from: ctx.date) + " UTC").font(.system(size: 12.5, weight: .medium).monospacedDigit())
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 32)
+        .background(Theme.panel.opacity(0.7))
+        .overlay(Rectangle().fill(Theme.border).frame(height: 1), alignment: .top)
+    }
+    var sep: some View { Rectangle().fill(Theme.border).frame(width: 1, height: 14).padding(.horizontal, 12) }
+    var avgSNR: Double? {
+        let cutoff = Date().addingTimeInterval(-e.period * 2 - 3)
+        let s = e.decodes.filter { $0.received > cutoff }.map(\.snr)
+        return s.isEmpty ? nil : Double(s.reduce(0, +)) / Double(s.count)
+    }
+    var radioText: String {
+        if e.phase != .running { return e.phase == .stopped ? "Engine stopped" : "Engine starting" }
+        if e.status?.reconnecting == true { return "(tr)uSDX reconnecting" }
+        return e.status?.simulated == true ? "Simulated (tr)uSDX" : ((e.status?.connected ?? false) ? "(tr)uSDX Connected" : "(tr)uSDX not connected")
+    }
+}
+
+// MARK: - Operate: left column
+
+struct FrequencyDisplay: View {
+    @Bindable var e: Engine
+    @State private var editing = false
+    @State private var entry = ""
+    @State private var step: UInt64 = 100
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Button { entry = String(format: "%.6f", Double(e.dial) / 1e6); editing = true } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text(mhz).font(.system(size: 34, weight: .semibold, design: .rounded).monospacedDigit())
+                        Text(hz).font(.system(size: 26, weight: .regular, design: .rounded).monospacedDigit()).foregroundStyle(Color.white.opacity(0.85))
+                        Text("MHz").font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.text2)
+                    }
+                    .foregroundStyle(e.transmitting ? Theme.red : Color.white)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                }
+                .buttonStyle(.plain)
+                .help("Click to type a frequency")
+                .popover(isPresented: $editing) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Tune to (MHz)").font(.headline)
+                        TextField("14.074000", text: $entry).frame(width: 160).onSubmit(apply)
+                        HStack { Spacer(); Button("Cancel") { editing = false }; Button("Tune", action: apply).keyboardShortcut(.defaultAction) }
+                    }
+                    .padding(14)
+                }
+                Spacer(minLength: 0)
+                VStack(spacing: 2) {
+                    Button { e.tune(e.dial + step) } label: { Image(systemName: "chevron.up").frame(width: 20, height: 14) }
+                    Button { e.tune(e.dial > step ? e.dial - step : e.dial) } label: { Image(systemName: "chevron.down").frame(width: 20, height: 14) }
+                }
+                .buttonStyle(.bordered).controlSize(.small)
+                .disabled(e.transmitting)
+                .contextMenu {
+                    ForEach([UInt64(10), 100, 1000, 10000], id: \.self) { s in Button("Step \(s >= 1000 ? "\(s / 1000) kHz" : "\(s) Hz")") { step = s } }
+                }
+                .help("Tune by \(step) Hz (right-click to change the step)")
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.inset))
+            HStack(spacing: 8) {
+                Picker("", selection: Binding(get: { Band.of(e.dial)?.name ?? "" }, set: { n in if let b = Band.all.first(where: { $0.name == n }) { e.tune(band: b) } })) {
+                    if Band.of(e.dial) == nil { Text("Out of band").tag("") }
+                    ForEach(Band.all) { Text($0.label).tag($0.name) }
+                }
+                .labelsHidden()
+                .disabled(e.transmitting)
+                Text("USB").font(.system(size: 12.5, weight: .semibold)).padding(.horizontal, 12).padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 6).stroke(Theme.border))
+                    .help("The engine assumes upper sideband, as the digital modes use")
+            }
+        }
+    }
+    var mhz: String { let d = e.dial; return String(format: "%llu.%03llu", d / 1_000_000, (d / 1000) % 1000) }
+    var hz: String { String(format: "%03llu", e.dial % 1000) }
+    func apply() {
+        editing = false
+        let t = entry.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        guard let v = Double(t) else { e.flash("Not a frequency"); return }
+        e.tune(UInt64((v < 100 ? v * 1e6 : (v < 100_000 ? v * 1e3 : v)).rounded()))
+    }
+}
+
+struct ModeCard: View {
+    @Bindable var e: Engine
+    var body: some View {
+        Panel(title: "Mode", icon: "waveform.path", iconColor: Theme.cyan) {
+            HStack(spacing: 6) {
+                ForEach(Modes.plans, id: \.self) { m in
+                    Button {
+                        e.plan = m
+                        if let b = Band.of(e.dial), Modes.dials[m]?[b.name] != nil { e.tune(band: b) }
+                    } label: {
+                        Text(m).font(.system(size: 13, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
+                            .foregroundStyle(e.plan == m ? Color.white : Theme.text2)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(e.plan == m ? Theme.blue : Theme.inset))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(e.plan == m ? Theme.blue : Theme.border))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(e.transmitting)
+                }
+            }
+            Text("Tunes to the \(e.plan) frequency on this band. Set the same mode in WSJT-X.").font(.system(size: 10.5)).foregroundStyle(Theme.text3)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct TransmitCard: View {
+    @Bindable var e: Engine
+    var body: some View {
+        Panel(title: "Transmit", icon: "dot.radiowaves.up.forward", iconColor: e.transmitting ? Theme.red : Theme.amber) {
             HStack(spacing: 12) {
                 Button { e.halt() } label: {
-                    Text("HALT TX").font(.system(size: 15, weight: .heavy)).frame(width: 112, height: 40)
+                    Label("HALT TX", systemImage: "stop.circle.fill").font(.system(size: 15, weight: .heavy))
+                        .frame(width: 136, height: 44)
                         .foregroundStyle(hot ? Color.white : Theme.text2)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(hot ? Theme.red : Theme.inset))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(hot ? Theme.red : Theme.border, lineWidth: 1.5))
+                        .background(RoundedRectangle(cornerRadius: 9).fill(hot ? Theme.red : Theme.inset))
+                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(hot ? Theme.red : Theme.border, lineWidth: 1.5))
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.escape, modifiers: [])
-                .help("Stop any transmission now (Esc). Also tells WSJT-X to halt.")
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(state).font(.system(size: 12, weight: .semibold)).foregroundStyle(stateColor)
-                    Text("Limit \(e.status?.maxTxS ?? e.maxTx) s · \(e.status?.txCount ?? 0) transmissions").font(.system(size: 11)).foregroundStyle(Theme.text2)
-                    Text("WSJT-X Enable Tx: " + (e.wsjtxLive ? ((e.wsjtx?.txEnabled ?? false) ? "on" : "off") : "—")).font(.system(size: 11)).foregroundStyle(Theme.text2)
+                .help("Stop any transmission now (Esc). Also tells WSJT-X to halt. WSJT-X does the keying; this app never starts a transmission.")
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Enable TX", isOn: $e.txEnabled).toggleStyle(.checkbox).disabled(e.running)
+                    Text(state).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(stateColor).lineLimit(1)
                 }
-                Spacer(minLength: 0)
             }
-            VStack(spacing: 5) {
-                meter("RX Audio", e.status?.rxLevelDbfs)
-                meter("TX Audio", e.status?.txLevelDbfs)
+            HStack {
+                Text("Time limit").font(.system(size: 12))
+                Spacer()
+                Picker("", selection: $e.maxTx) {
+                    ForEach([15, 30, 60, 120, 150, 300], id: \.self) { Text("\($0) s").tag($0) }
+                    if ![15, 30, 60, 120, 150, 300].contains(e.maxTx) { Text("\(e.maxTx) s").tag(e.maxTx) }
+                }
+                .labelsHidden().frame(width: 90).disabled(e.running)
             }
+            HStack {
+                Text("Frequencies").font(.system(size: 12))
+                Spacer()
+                Text(e.txMode == .anyFrequency ? "ANY (operator)" : "Extra data segments").font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(e.txMode == .anyFrequency ? Theme.red : Theme.text2)
+            }
+            if e.running { Text("Stop the engine to change transmit settings.").font(.system(size: 10.5)).foregroundStyle(Theme.text3) }
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
     var hot: Bool { e.transmitting || (e.wsjtxLive && (e.wsjtx?.txEnabled ?? false)) }
     var state: String {
         if e.transmitting { return "TRANSMITTING" }
-        if e.lockedOut { return "Transmit locked out" }
-        switch e.policy { case "receive_only": return "Transmit off (receive only)"; case "any_frequency": return "Armed · any frequency"; default: return "Armed · Extra data segments" }
+        if e.lockedOut { return "Locked out (restart engine)" }
+        switch e.policy { case "receive_only": return "Receive only"; case "any_frequency": return "Armed · any frequency"; default: return "Armed · data segments" }
     }
     var stateColor: Color { e.transmitting || e.lockedOut ? Theme.red : (e.policy == "receive_only" ? Theme.text2 : Theme.amber) }
-    func seg(_ t: String, on: Bool, color: Color) -> some View {
-        Text(t).font(.system(size: 12.5, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 5)
-            .foregroundStyle(on ? Color.white : Theme.text2)
-            .background(RoundedRectangle(cornerRadius: 6).fill(on ? color : Color.clear))
+}
+
+struct AudioCard: View {
+    @Bindable var e: Engine
+    var body: some View {
+        Panel(title: "Audio", icon: "speaker.wave.2.fill", iconColor: Theme.cyan) {
+            meter("RX", e.status?.rxLevelDbfs)
+            meter("TX", e.status?.txLevelDbfs)
+            HStack(spacing: 8) {
+                Toggle(isOn: $e.monitorOn) { Label("Monitor", systemImage: "headphones") }.toggleStyle(.checkbox)
+                    .help("Play the radio's receive audio on this Mac")
+                Slider(value: $e.monitorVolume, in: 0...1).controlSize(.mini).disabled(!e.monitorOn)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
     func meter(_ label: String, _ v: Double?) -> some View {
         HStack(spacing: 8) {
-            Text(label).font(.system(size: 11)).foregroundStyle(Theme.text2).frame(width: 60, alignment: .leading)
+            Text(label).font(.system(size: 11)).foregroundStyle(Theme.text2).frame(width: 22, alignment: .leading)
             LevelMeter(dbfs: v).frame(height: 9)
-            Text(v.map { String(format: "%.0f dBFS", $0) } ?? "— dBFS").font(.system(size: 10.5).monospacedDigit()).foregroundStyle(Theme.text2).frame(width: 58, alignment: .trailing)
+            Text(v.map { String(format: "%.0f dBFS", $0) } ?? "—").font(.system(size: 10.5).monospacedDigit()).foregroundStyle(Theme.text2).frame(width: 60, alignment: .trailing)
         }
     }
 }
 
-struct ModeBandPanel: View {
-    @ObservedObject var e: Engine
-    var body: some View {
-        Panel(title: "") {
-            HStack(alignment: .bottom, spacing: 10) {
-                field("Frequency plan") {
-                    Picker("", selection: $e.plan) { ForEach(Modes.plans, id: \.self) { Text($0).tag($0) } }.labelsHidden()
-                }
-                field("Band") {
-                    Picker("", selection: Binding(get: { Band.of(e.dial)?.name ?? "" }, set: { n in if let b = Band.all.first(where: { $0.name == n }) { e.tune(band: b) } })) {
-                        if Band.of(e.dial) == nil { Text("—").tag("") }
-                        ForEach(Band.all.filter { Modes.dials[e.plan]?[$0.name] != nil }) { Text($0.name).tag($0.name) }
-                    }
-                    .labelsHidden()
-                    .disabled(e.transmitting)
-                }
-                Button("Tune") { if let b = Band.of(e.dial) { e.tune(band: b) } }
-                    .disabled(e.transmitting || Band.of(e.dial) == nil)
-                    .help("Tune to the \(e.plan) frequency on this band")
-            }
-            HStack(spacing: 14) {
-                Label("Passband 0–3.9 kHz USB", systemImage: "slider.horizontal.below.rectangle").font(.system(size: 11.5)).foregroundStyle(Theme.text2)
-            }
-            HStack(spacing: 14) {
-                Check(ok: e.policy == "receive_only" ? Optional<Bool>.none : Optional(e.policy == "extra"), text: e.policy == "any_frequency" ? "TX lockout OFF (any freq)" : "TX lockout (safe)")
-                Check(ok: true, text: "Time limit \(e.status?.maxTxS ?? e.maxTx) s")
-            }
-        }
-    }
-    func field<C: View>(_ label: String, @ViewBuilder _ c: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 3) { Text(label).font(.system(size: 11)).foregroundStyle(Theme.text2); c() }
-    }
-}
+// MARK: - Operate: band scope
 
-struct CyclePanel: View {
-    @ObservedObject var e: Engine
+enum Scope { static let gutter: CGFloat = 58 }
+
+struct BandScope: View {
+    @Bindable var e: Engine
     var body: some View {
-        Panel(title: "") {
-            HStack(spacing: 2) {
-                ForEach(["FT8", "FT4", "WSPR", "JS8"], id: \.self) { m in
-                    Text(m).font(.system(size: 12, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 5)
-                        .foregroundStyle(e.currentMode == m ? Color.white : Theme.text2)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(e.currentMode == m ? Theme.blue : Color.clear))
-                }
-            }
-            .background(RoundedRectangle(cornerRadius: 6).fill(Theme.inset))
-            Text(summary).font(.system(size: 12)).lineLimit(1)
-            TimelineView(.periodic(from: .now, by: 0.1)) { ctx in
-                let p = e.period
-                let t = ctx.date.timeIntervalSince1970.truncatingRemainder(dividingBy: p)
-                VStack(spacing: 4) {
-                    HStack {
-                        Text("Period").foregroundStyle(Theme.text2)
-                        Spacer()
-                        Text(String(format: "%.1f s / %.1f s", t, p)).monospacedDigit()
-                    }
-                    .font(.system(size: 11.5))
-                    GeometryReader { g in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Theme.inset)
-                            Capsule().fill(e.wsjtx?.transmitting == true ? Theme.red : Theme.green).frame(width: g.size.width * t / p)
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                HStack(spacing: 2) {
+                    ForEach(0..<3, id: \.self) { i in
+                        let t = ["Spectrum", "Waterfall", "Combined"][i]
+                        Button { e.viewMode = i } label: {
+                            Text(t).font(.system(size: 13, weight: .semibold)).padding(.horizontal, 22).padding(.vertical, 6)
+                                .foregroundStyle(e.viewMode == i ? Color.white : Theme.text2)
+                                .background(RoundedRectangle(cornerRadius: 7).fill(e.viewMode == i ? Theme.blue : Color.clear))
                         }
+                        .buttonStyle(.plain)
                     }
-                    .frame(height: 8)
                 }
-            }
-        }
-    }
-    var summary: String {
-        let mode = e.currentMode
-        var s = "\(mode) • \(e.period.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(e.period)) : String(e.period)) s T/R"
-        if e.wsjtxLive, let w = e.wsjtx { s += " • Rx \(w.rxDf) Hz • Tx \(w.txDf) Hz" + (w.transmitting ? " • TX" : (w.decoding ? " • decoding" : "")) }
-        else { s += " • WSJT-X not heard" }
-        return s
-    }
-}
-
-struct MessagePanel: View {
-    @ObservedObject var e: Engine
-    @State private var macrosShown = false
-    var body: some View {
-        Panel(title: "") {
-            HStack(spacing: 2) {
-                seg("Message", !macrosShown) { macrosShown = false }
-                seg("Macros", macrosShown) { macrosShown = true }
+                .padding(2).background(RoundedRectangle(cornerRadius: 9).fill(Theme.inset))
                 Spacer()
+                chip("Span", "3.9 kHz (USB)").help("The radio sends 0–3.9 kHz of audio above the dial")
+                Menu {
+                    Button("Auto") { e.autoScale = true }
+                    Divider()
+                    ForEach([-20.0, -40, -60, -80], id: \.self) { r in Button(String(format: "Top %.0f dBFS", r)) { e.autoScale = false; e.specRef = r } }
+                } label: { chip("Level", e.autoScale ? "Auto" : String(format: "%.0f dBFS", e.specRef)) }
+                .menuStyle(.borderlessButton).fixedSize()
+                Menu {
+                    Button("Off") { e.averaging = 0 }; Button("Fast") { e.averaging = 0.4 }; Button("Medium") { e.averaging = 0.7 }; Button("Slow") { e.averaging = 0.9 }
+                } label: { chip("Averaging", e.averaging < 0.05 ? "Off" : (e.averaging < 0.5 ? "Fast" : (e.averaging < 0.8 ? "Medium" : "Slow"))) }
+                .menuStyle(.borderlessButton).fixedSize()
+                Menu {
+                    ForEach(0..<Engine.paletteNames.count, id: \.self) { i in Button(Engine.paletteNames[i]) { e.palette = i } }
+                    Divider()
+                    Toggle("Peak hold", isOn: $e.peakHold); Toggle("Callsign labels", isOn: $e.signalLabels)
+                    Divider()
+                    Button("Waterfall: fast (1 min)") { e.speed = 0 }; Button("Waterfall: normal (3 min)") { e.speed = 1 }; Button("Waterfall: slow (6 min)") { e.speed = 2 }
+                } label: { chip("Display", Engine.paletteNames[max(0, min(e.palette, Engine.paletteNames.count - 1))]) }
+                .menuStyle(.borderlessButton).fixedSize()
             }
-            if macrosShown {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(e.macros, id: \.self) { m in
-                            Button(e.expand(m).isEmpty ? m : e.expand(m)) { e.message = e.expand(m); macrosShown = false }
-                                .controlSize(.small)
+            GeometryReader { g in
+                let axis: CGFloat = 20
+                let h = g.size.height - axis
+                VStack(spacing: 0) {
+                    if e.viewMode != 1 { SpectrumCanvas(e: e).frame(height: e.viewMode == 0 ? h : max(110, h * 0.36)) }
+                    FrequencyAxis(dial: e.dial).frame(height: axis).padding(.leading, Scope.gutter).padding(.trailing, 16)
+                    if e.viewMode != 0 {
+                        HStack(spacing: 0) {
+                            TimeGutter(times: e.rowTimes).frame(width: Scope.gutter)
+                            ZStack {
+                                Rectangle().fill(Color(red: 0.02, green: 0.03, blue: 0.12))
+                                if let img = e.waterfall {
+                                    Image(decorative: img, scale: 1).resizable().interpolation(.medium)
+                                } else {
+                                    Text(e.running ? "Waiting for receive audio…" : "Start the engine to see the band").foregroundStyle(Theme.text2)
+                                }
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            RoundedRectangle(cornerRadius: 3).fill(LinearGradient(gradient: Engine.gradient(e.palette), startPoint: .bottom, endPoint: .top))
+                                .frame(width: 8).padding(.leading, 8)
                         }
                     }
                 }
-                Text("Edit macros in Settings. {MYCALL} {MYGRID} {DXCALL} are filled in.").font(.system(size: 10.5)).foregroundStyle(Theme.text3)
-            } else {
-                HStack(spacing: 6) {
-                    TextField("CQ \(e.myCall.isEmpty ? "CALL" : e.myCall) \(e.myGrid.isEmpty ? "GRID" : String(e.myGrid.prefix(4)))", text: $e.message)
-                        .textFieldStyle(.roundedBorder).font(.system(size: 13, design: .monospaced))
-                        .onSubmit { e.freeText(e.message, send: false) }
-                    Button("Set") { e.freeText(e.message, send: false) }.help("Put this in WSJT-X's free-text message (Tx5)")
-                    Button { e.freeText(e.message, send: true) } label: { Image(systemName: "play.fill") }
-                        .help("Queue it in WSJT-X for the next transmit period (WSJT-X's Enable Tx still applies)")
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.panel))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.border))
+    }
+    func chip(_ k: String, _ v: String) -> some View {
+        HStack(spacing: 6) {
+            Text(k + ":").foregroundStyle(Theme.text2)
+            Text(v)
+        }
+        .font(.system(size: 12.5))
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Theme.inset))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.border))
+    }
+}
+
+// MARK: - Operate: decodes, messages, band activity, detail
+
+struct ActivityArea: View {
+    @Bindable var e: Engine
+    @State private var tab = 0
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 2) {
+                        ForEach(0..<3, id: \.self) { i in
+                            let t = ["Decode", "Messages", "Band Activity"][i]
+                            Button { tab = i } label: {
+                                Text(t + (i == 1 && mine.count > 0 ? " (\(mine.count))" : "")).font(.system(size: 13, weight: .semibold))
+                                    .padding(.horizontal, 18).padding(.vertical, 6)
+                                    .foregroundStyle(tab == i ? Color.white : Theme.text2)
+                                    .background(RoundedRectangle(cornerRadius: 7).fill(tab == i ? Theme.blue : Color.clear))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(2).background(RoundedRectangle(cornerRadius: 9).fill(Theme.inset))
+                    Spacer()
+                    header
                 }
-                Text("Next TX: " + ((e.wsjtxLive ? e.wsjtx?.txMessage : nil).flatMap { $0.isEmpty ? nil : $0 } ?? "—"))
-                    .font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.text2).lineLimit(1)
+                switch tab {
+                case 0: DecodeTable(e: e, rows: e.decodes)
+                case 1:
+                    VStack(spacing: 8) {
+                        DecodeTable(e: e, rows: mine, empty: e.myCall.isEmpty ? "Set your callsign in Settings to see messages to you." : "No messages to or from \(e.myCall.uppercased()) yet.")
+                        Composer(e: e)
+                    }
+                default: BandActivityTable(e: e)
+                }
             }
+            DetailCard(e: e).frame(width: 300)
         }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.panel))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.border))
     }
-    func seg(_ t: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(t).font(.system(size: 12, weight: .semibold)).padding(.horizontal, 14).padding(.vertical, 5)
-                .foregroundStyle(on ? Color.white : Theme.text2)
-                .background(RoundedRectangle(cornerRadius: 6).fill(on ? Theme.blue : Theme.inset))
+    var mine: [Decode] {
+        let me = e.myCall.uppercased()
+        guard !me.isEmpty else { return [] }
+        return e.decodes.filter { $0.addressedTo(me) || $0.sender?.call.uppercased() == me }
+    }
+    var header: some View {
+        TimelineView(.periodic(from: .now, by: e.fieldActive ? 1 : 0.5)) { ctx in
+            let p = e.period
+            let left = p - ctx.date.timeIntervalSince1970.truncatingRemainder(dividingBy: p)
+            let cutoff = ctx.date.addingTimeInterval(-p * 2 - 3)
+            let dts = e.decodes.filter { $0.received > cutoff && !$0.wspr }.map(\.dt)
+            let dt = dts.isEmpty ? nil : dts.reduce(0, +) / Double(dts.count)
+            HStack(spacing: 8) {
+                Dot(color: e.wsjtxLive ? Theme.green : Theme.text3, size: 8)
+                Text(e.wsjtxLive ? "Decoding \(e.currentMode)" : "WSJT-X not heard")
+                Text("·").foregroundStyle(Theme.text3)
+                Text(String(format: "%.0f s", p))
+                Text("·").foregroundStyle(Theme.text3)
+                Text("Δt: " + (dt.map { String(format: "%.1f s", $0) } ?? "—"))
+                Text("·").foregroundStyle(Theme.text3)
+                Text(String(format: "next %.0f s", left)).foregroundStyle(Theme.green)
+            }
+            .font(.system(size: 12.5).monospacedDigit())
         }
-        .buttonStyle(.plain)
     }
 }
 
-// MARK: - Tabs
-
-struct RadioTab: View {
-    @ObservedObject var e: Engine
+struct DecodeTable: View {
+    @Bindable var e: Engine
+    let rows: [Decode]
+    var empty: String? = nil
     var body: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                FrequencyCard(e: e).frame(width: 380)
-                SignalCard(e: e)
-                AudioTimingCard(e: e)
-                HealthCard(e: e).frame(width: 330)
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                col("UTC", 80); col("SNR (dB)", 70, .trailing); col("Δt (s)", 60, .trailing); col("Freq (Hz)", 80, .trailing)
+                Text("Message").frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 26)
             }
-            .frame(height: 116)
-            HStack(spacing: 10) {
-                SpectrumWaterfall(e: e)
-                DisplayControls(e: e).frame(width: 236)
+            .font(.system(size: 12)).foregroundStyle(Theme.text2).padding(.vertical, 6).padding(.horizontal, 10)
+            .background(Theme.inset)
+            if rows.isEmpty {
+                Text(empty ?? (e.wsjtxEnabled ? "Waiting for WSJT-X decodes on UDP :\(e.wsjtxPort). In WSJT-X: Settings → Reporting → UDP Server 127.0.0.1 port \(e.wsjtxPort), and tick Accept UDP requests."
+                               : "WSJT-X UDP is off (Settings → Network)."))
+                    .font(.system(size: 12)).foregroundStyle(Theme.text2).padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                Spacer(minLength: 0)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) { ForEach(rows) { d in row(d).id(d.id) } }
+                    }
+                    .onAppear { if let l = rows.last { proxy.scrollTo(l.id, anchor: .bottom) } }
+                    .onChange(of: rows.last?.id) { _, id in if let id = id { proxy.scrollTo(id, anchor: .bottom) } }
+                }
             }
-            .frame(minHeight: 300, maxHeight: .infinity)
-            HStack(spacing: 10) {
-                DecodePanel(e: e).frame(width: 440)
-                TimingPanel(e: e).frame(width: 360)
-                ActivityMap(e: e)
-                BandActivity(e: e).frame(width: 330)
+        }
+        .background(RoundedRectangle(cornerRadius: 8).fill(Theme.inset.opacity(0.5)))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+    func col(_ t: String, _ w: CGFloat, _ a: Alignment = .leading) -> some View { Text(t).frame(width: w, alignment: a) }
+    func row(_ d: Decode) -> some View {
+        let mine = d.addressedTo(e.myCall)
+        let sel = e.selected == d.id
+        let bg: Color = sel ? Color(red: 0.1, green: 0.5, blue: 0.15) : (mine ? Theme.red.opacity(0.22) : (d.isCQ ? Theme.green.opacity(0.1) : Color.clear))
+        return HStack(spacing: 0) {
+            Text(d.utc).frame(width: 80, alignment: .leading)
+            Text("\(d.snr)").frame(width: 70, alignment: .trailing)
+            Text(String(format: "%.1f", d.dt)).frame(width: 60, alignment: .trailing)
+            Text("\(d.df)").frame(width: 80, alignment: .trailing)
+            Text(d.message.split(separator: " ").joined(separator: "   ")).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 26)
+                .foregroundStyle(sel ? Color.white : (mine ? Theme.red : (d.isCQ ? Theme.green : Color.white)))
+                .opacity(d.lowConfidence ? 0.6 : 1)
+        }
+        .font(.system(size: 13, design: .monospaced))
+        .padding(.vertical, 4).padding(.horizontal, 10)
+        .background(RoundedRectangle(cornerRadius: 4).fill(bg))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { e.selected = d.id; e.reply(to: d) }
+        .onTapGesture { e.selected = d.id }
+        .help(d.wspr ? "WSPR spot" : "Click for details; double-click to call (Reply to WSJT-X; needs transmit enabled)")
+    }
+}
+
+struct BandActivityTable: View {
+    @Bindable var e: Engine
+    var body: some View {
+        let list = e.stations.values.sorted { $0.last > $1.last }
+        VStack(spacing: 0) {
+            HStack(spacing: 0) { col("Callsign", 110); col("Grid", 70); col("dB", 50, .trailing); col("Freq", 70, .trailing); col("Mode", 70, .trailing); col("km", 80, .trailing); col("Heard", 80, .trailing); Spacer() }
+                .font(.system(size: 12)).foregroundStyle(Theme.text2).padding(.vertical, 6).padding(.horizontal, 10).background(Theme.inset)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(list) { s in
+                        HStack(spacing: 0) {
+                            Text(s.call).frame(width: 110, alignment: .leading)
+                            Text(s.grid ?? "").frame(width: 70, alignment: .leading)
+                            Text("\(s.snr)").frame(width: 50, alignment: .trailing)
+                            Text("\(s.df)").frame(width: 70, alignment: .trailing)
+                            Text(s.mode).frame(width: 70, alignment: .trailing)
+                            Text(s.grid.flatMap { Maidenhead.distanceKm(e.myGrid, $0) }.map { String(format: "%.0f", $0) } ?? "").frame(width: 80, alignment: .trailing)
+                            Text("×\(s.count)").frame(width: 80, alignment: .trailing).foregroundStyle(Theme.text2)
+                            Spacer()
+                        }
+                        .font(.system(size: 13, design: .monospaced)).padding(.vertical, 4).padding(.horizontal, 10)
+                    }
+                }
             }
-            .frame(height: 206)
-            HStack(spacing: 10) {
-                TxControlPanel(e: e).frame(width: 400)
-                ModeBandPanel(e: e).frame(width: 330)
-                CyclePanel(e: e)
-                MessagePanel(e: e).frame(width: 400)
-            }
-            .frame(height: 132)
+        }
+        .background(RoundedRectangle(cornerRadius: 8).fill(Theme.inset.opacity(0.5)))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+    func col(_ t: String, _ w: CGFloat, _ a: Alignment = .leading) -> some View { Text(t).frame(width: w, alignment: a) }
+}
+
+struct Composer: View {
+    @Bindable var e: Engine
+    var body: some View {
+        HStack(spacing: 6) {
+            Menu {
+                ForEach(e.macros, id: \.self) { m in Button(e.expand(m).isEmpty ? m : e.expand(m)) { e.message = e.expand(m) } }
+            } label: { Label("Macros", systemImage: "text.bubble") }
+            .menuStyle(.borderlessButton).fixedSize()
+            TextField("CQ \(e.myCall.isEmpty ? "CALL" : e.myCall.uppercased()) \(e.myGrid.isEmpty ? "GRID" : String(e.myGrid.prefix(4)).uppercased())", text: $e.message)
+                .textFieldStyle(.roundedBorder).font(.system(size: 13, design: .monospaced))
+                .onSubmit { e.freeText(e.message, send: false) }
+            Button("Set") { e.freeText(e.message, send: false) }.help("Put this in WSJT-X's free-text message (Tx5)")
+            Button { e.freeText(e.message, send: true) } label: { Image(systemName: "play.fill") }
+                .help("Queue it in WSJT-X for the next transmit period (WSJT-X's Enable Tx still applies)")
         }
     }
 }
 
-struct WaterfallTab: View {
-    @ObservedObject var e: Engine
+struct DetailCard: View {
+    @Bindable var e: Engine
     var body: some View {
-        HStack(spacing: 10) {
-            VStack(spacing: 10) {
-                HStack(spacing: 10) { FrequencyCard(e: e).frame(width: 380); SignalCard(e: e); AudioTimingCard(e: e) }.frame(height: 116)
-                SpectrumWaterfall(e: e, spectrumHeight: 200)
+        let d = current
+        VStack(alignment: .leading, spacing: 10) {
+            if let d = d {
+                Text(d.message.split(separator: " ").joined(separator: "   ")).font(.system(size: 17, weight: .bold, design: .monospaced)).lineLimit(1).minimumScaleFactor(0.6)
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 5) {
+                    kv("SNR:", "\(d.snr) dB"); kv("Δt:", String(format: "%.1f s", d.dt)); kv("Freq:", "\(d.df) Hz"); kv("Mode:", d.mode)
+                    if let s = d.sender {
+                        let grid = s.grid ?? e.stations[s.call]?.grid
+                        kv("Grid:", grid ?? "—")
+                        if let g = grid, let km = Maidenhead.distanceKm(e.myGrid, g) { kv("Distance:", String(format: "%.0f km", km)) }
+                        if let info = e.lookups[s.call] {
+                            kv("Name:", info.name); kv("QTH:", info.location)
+                            if !info.licence.isEmpty { kv("Class:", info.licence) }
+                        }
+                    }
+                }
+                .font(.system(size: 12.5))
+                Spacer(minLength: 0)
+                HStack(spacing: 8) {
+                    Button { e.reply(to: d) } label: { Label("Call", systemImage: "phone.arrow.up.right") }
+                        .disabled(e.policy == "receive_only" || d.wspr)
+                        .help(e.policy == "receive_only" ? "Enable transmit to call stations" : "Reply to this station in WSJT-X")
+                    Button { e.logManually(d) } label: { Label("Log QSO", systemImage: "plus") }.buttonStyle(.borderedProminent).tint(Theme.blue)
+                    Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(d.message, forType: .string) } label: { Label("Copy", systemImage: "doc.on.doc") }
+                }
+                .controlSize(.regular)
+            } else {
+                Text("No decode selected").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.text2)
+                Text("Click a decode to see details, look up the callsign and log it.").font(.system(size: 12)).foregroundStyle(Theme.text3)
+                Spacer(minLength: 0)
             }
-            DisplayControls(e: e).frame(width: 250)
+        }
+        .padding(14)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.inset))
+        .overlay(alignment: .leading) { RoundedRectangle(cornerRadius: 2).fill(Theme.green).frame(width: 3).padding(.vertical, 10) }
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.green.opacity(0.35)))
+        .onChange(of: d?.sender?.call) { _, c in if let c = c { e.lookup(c) } }
+        .onAppear { if let c = d?.sender?.call { e.lookup(c) } }
+    }
+    var current: Decode? {
+        if let id = e.selected, let d = e.decodes.last(where: { $0.id == id }) { return d }
+        return e.decodes.last(where: { $0.isCQ })
+    }
+    @ViewBuilder func kv(_ k: String, _ v: String) -> some View { GridRow { Text(k).foregroundStyle(Theme.text2); Text(v).lineLimit(1) } }
+}
+
+struct OperateTab: View {
+    @Bindable var e: Engine
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            ScrollView {
+                VStack(spacing: 12) {
+                    Panel(title: "Radio", icon: "dot.radiowaves.left.and.right", iconColor: Theme.cyan) { FrequencyDisplay(e: e) }.fixedSize(horizontal: false, vertical: true)
+                    ModeCard(e: e)
+                    TransmitCard(e: e)
+                    AudioCard(e: e)
+                }
+            }
+            .scrollIndicators(.never)
+            .frame(width: 330)
+            VStack(spacing: 12) {
+                BandScope(e: e).frame(minHeight: 330)
+                ActivityArea(e: e).frame(height: 300)
+            }
         }
     }
 }
 
-struct DecodeTab: View {
-    @ObservedObject var e: Engine
+// MARK: - Map
+
+struct Pin: Identifiable {
+    let id: String
+    let coordinate: CLLocationCoordinate2D
+    let snr: Int?
+    let spot: Bool
+}
+
+struct WorldMap: View {
+    @Bindable var e: Engine
     var body: some View {
-        HStack(spacing: 10) {
-            DecodePanel(e: e).frame(minWidth: 560)
-            VStack(spacing: 10) {
-                ActivityMap(e: e)
-                HStack(spacing: 10) { BandActivity(e: e); TimingPanel(e: e).frame(width: 360) }.frame(height: 300)
+        let heard = e.stations.values.compactMap { s -> Pin? in
+            guard let g = s.grid, let c = Maidenhead.coordinate(g) else { return nil }
+            return Pin(id: "rx-" + s.call, coordinate: CLLocationCoordinate2D(latitude: c.lat, longitude: c.lon), snr: s.snr, spot: false)
+        }
+        var seen = Set<String>()
+        let spots = e.spots.compactMap { s -> Pin? in
+            guard !seen.contains(s.receiver), let c = Maidenhead.coordinate(String(s.locator.prefix(6))) ?? Maidenhead.coordinate(String(s.locator.prefix(4))) else { return nil }
+            seen.insert(s.receiver)
+            return Pin(id: "sp-" + s.receiver, coordinate: CLLocationCoordinate2D(latitude: c.lat, longitude: c.lon), snr: s.snr, spot: true)
+        }
+        let home = Maidenhead.coordinate(e.myGrid).map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
+        return TimelineView(.periodic(from: .now, by: 300)) { ctx in
+            let night = GreyLine.night(ctx.date).map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
+            Map(initialPosition: .rect(MKMapRect.world)) {
+                MapPolygon(coordinates: night).foregroundStyle(Color.black.opacity(0.32))
+                if let h = home {
+                    ForEach(spots) { p in MapPolyline(coordinates: [h, p.coordinate]).stroke(Theme.purple.opacity(0.4), lineWidth: 1) }
+                    Annotation("", coordinate: h) { Image(systemName: "house.fill").font(.system(size: 11)).foregroundStyle(Theme.amber) }
+                }
+                ForEach(heard) { p in Annotation("", coordinate: p.coordinate) { Dot(color: color(p.snr), size: 7) } }
+                ForEach(spots) { p in Annotation("", coordinate: p.coordinate) { Circle().stroke(Theme.purple, lineWidth: 2).frame(width: 9, height: 9) } }
             }
+            .mapStyle(.standard(emphasis: .muted))
+            .environment(\.colorScheme, .dark)
+        }
+    }
+    func color(_ snr: Int?) -> Color { guard let s = snr else { return Theme.text2 }; return s >= -5 ? Theme.green : (s >= -15 ? Theme.amber : Theme.red) }
+}
+
+struct MapTab: View {
+    @Bindable var e: Engine
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 16) {
+                    Label("Heard by you (\(e.stations.values.filter { $0.grid != nil }.count))", systemImage: "circle.fill").foregroundStyle(Theme.green)
+                    Label("Hearing you, PSK Reporter (\(Set(e.spots.map(\.receiver)).count))", systemImage: "circle").foregroundStyle(Theme.purple)
+                    Label("Night (grey line)", systemImage: "moon.fill").foregroundStyle(Theme.text2)
+                    Spacer()
+                }
+                .font(.system(size: 12))
+                WorldMap(e: e).clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Theme.panel))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.border))
+            VStack(spacing: 12) {
+                SolarPanel(e: e)
+                PSKPanel(e: e)
+                Panel(title: "Band Activity (\(Band.of(e.dial)?.name ?? "—"))", icon: "dot.radiowaves.left.and.right", iconColor: Theme.green) { BandActivityTable(e: e) }
+            }
+            .frame(width: 400)
         }
     }
 }
+
+struct SolarPanel: View {
+    @Bindable var e: Engine
+    var body: some View {
+        Panel(title: "Conditions", icon: "sun.max.fill", iconColor: Theme.amber,
+              accessory: AnyView(Text("hamqsl.com").font(.system(size: 10.5)).foregroundStyle(Theme.text3))) {
+            if let s = e.solar {
+                HStack(spacing: 14) { kv("SFI", s.flux); kv("SSN", s.sunspots); kv("A", s.aIndex); kv("K", s.kIndex); kv("X-ray", s.xray) }
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 3) {
+                    GridRow { Text("Bands").foregroundStyle(Theme.text2); Text("Day").foregroundStyle(Theme.text2); Text("Night").foregroundStyle(Theme.text2) }
+                    ForEach(s.bands.keys.sorted(), id: \.self) { k in
+                        GridRow { Text(k); cond(s.bands[k]?.day ?? ""); cond(s.bands[k]?.night ?? "") }
+                    }
+                }
+                .font(.system(size: 12))
+                Text("Geomagnetic: \(s.geomag) · \(s.updated)").font(.system(size: 10.5)).foregroundStyle(Theme.text3).lineLimit(1)
+            } else {
+                Text(e.solarEnabled ? "Loading solar data…" : "Solar data is off (Settings).").font(.system(size: 12)).foregroundStyle(Theme.text2)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    func kv(_ k: String, _ v: String) -> some View { VStack(spacing: 1) { Text(k).font(.system(size: 10.5)).foregroundStyle(Theme.text2); Text(v.isEmpty ? "—" : v).font(.system(size: 14, weight: .semibold).monospacedDigit()) } }
+    func cond(_ v: String) -> some View { Text(v.isEmpty ? "—" : v).foregroundStyle(v == "Good" ? Theme.green : (v == "Fair" ? Theme.amber : (v == "Poor" ? Theme.red : Theme.text2))) }
+}
+
+struct PSKPanel: View {
+    @Bindable var e: Engine
+    var body: some View {
+        Panel(title: "Who hears me", icon: "ear", iconColor: Theme.purple,
+              accessory: AnyView(Text("PSK Reporter · last hour").font(.system(size: 10.5)).foregroundStyle(Theme.text3))) {
+            if !e.pskEnabled {
+                Text("PSK Reporter is off (Settings).").font(.system(size: 12)).foregroundStyle(Theme.text2)
+            } else if !Callsign.looksLike(e.myCall.uppercased()) {
+                Text("Set your callsign in Settings to see who receives your signal.").font(.system(size: 12)).foregroundStyle(Theme.text2)
+            } else {
+                HStack(spacing: 18) {
+                    stat("Reports", "\(e.spots.count)")
+                    stat("Stations", "\(Set(e.spots.map(\.receiver)).count)")
+                    stat("Best DX", e.bestSpotKm.map { String(format: "%.0f km", $0) } ?? "—")
+                }
+                if let err = e.spotsError { Text(err).font(.system(size: 11)).foregroundStyle(Theme.amber) }
+                Text("Updated " + (e.spotsUpdated.map { StatusBar.utcTime.string(from: $0) + " UTC" } ?? "—") + " · refreshes every 5 min").font(.system(size: 10.5)).foregroundStyle(Theme.text3)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    func stat(_ k: String, _ v: String) -> some View { VStack(alignment: .leading, spacing: 1) { Text(k).font(.system(size: 10.5)).foregroundStyle(Theme.text2); Text(v).font(.system(size: 16, weight: .semibold).monospacedDigit()) } }
+}
+
+// MARK: - Logbook
 
 struct LogbookTab: View {
-    @ObservedObject var e: Engine
+    @Bindable var e: Engine
     var body: some View {
-        Panel(title: "Logbook", icon: "book.closed", iconColor: Theme.cyan, accessory: AnyView(HStack {
-            Text("\(e.qsos.count) QSOs · logged by WSJT-X over UDP").font(.system(size: 11.5)).foregroundStyle(Theme.text2)
+        Panel(title: "Logbook", icon: "book.closed", iconColor: Theme.cyan, accessory: AnyView(HStack(spacing: 8) {
+            Text("\(e.qsos.count) QSOs").font(.system(size: 12)).foregroundStyle(Theme.text2)
+            if e.uploading { ProgressView().controlSize(.small) }
+            Button { e.uploadQRZ() } label: { Label("Upload to QRZ", systemImage: "icloud.and.arrow.up") }.disabled(e.qsos.isEmpty || e.uploading)
+            Button { e.uploadLoTW() } label: { Label("Upload to LoTW", systemImage: "checkmark.seal") }.disabled(e.qsos.isEmpty || e.uploading)
+                .help(LoTW.installed ? "Sign and upload with ARRL's TQSL" : "Needs ARRL's TQSL installed with your LoTW certificate")
             Button("Export ADIF…") { e.exportAdif() }.disabled(e.qsos.isEmpty)
         })) {
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     col("Date (UTC)", 96); col("On", 70); col("Off", 70); col("Call", 100); col("Grid", 64); col("Band", 56); col("Freq MHz", 96)
-                    col("Mode", 60); col("Sent", 52); col("Rcvd", 52); col("km", 64, .trailing); Text("Name / comments").frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 14)
+                    col("Mode", 60); col("Sent", 52); col("Rcvd", 52); col("km", 64, .trailing); col("QRZ", 44, .center); col("LoTW", 48, .center)
+                    Text("Name / comments").frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 14)
                 }
-                .font(.system(size: 11)).foregroundStyle(Theme.text2).padding(.vertical, 4)
-                Divider().overlay(Theme.border)
+                .font(.system(size: 11.5)).foregroundStyle(Theme.text2).padding(.vertical, 6).padding(.horizontal, 8).background(Theme.inset)
                 if e.qsos.isEmpty {
-                    Text("No QSOs yet. When you log a contact in WSJT-X it appears here and is kept on this Mac.").font(.system(size: 12)).foregroundStyle(Theme.text2).padding(.top, 12)
+                    Text("No QSOs yet. Contacts you log in WSJT-X (or with Log QSO on the Operate tab) appear here and are kept on this Mac.")
+                        .font(.system(size: 12)).foregroundStyle(Theme.text2).padding(.top, 12)
                     Spacer()
                 } else {
                     ScrollView {
@@ -1115,9 +1094,11 @@ struct LogbookTab: View {
                                     Text(q.rstSent).frame(width: 52, alignment: .leading)
                                     Text(q.rstRcvd).frame(width: 52, alignment: .leading)
                                     Text(Maidenhead.distanceKm(q.myGrid, q.grid).map { String(format: "%.0f", $0) } ?? "").frame(width: 64, alignment: .trailing)
+                                    Image(systemName: q.qrzLogId != nil ? "checkmark.circle.fill" : "circle").foregroundStyle(q.qrzLogId != nil ? Theme.green : Theme.text3).frame(width: 44)
+                                    Image(systemName: q.lotwSent == true ? "checkmark.circle.fill" : "circle").foregroundStyle(q.lotwSent == true ? Theme.green : Theme.text3).frame(width: 48)
                                     Text([q.name, q.comments].filter { !$0.isEmpty }.joined(separator: " · ")).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 14)
                                 }
-                                .font(Theme.mono).padding(.vertical, 3)
+                                .font(.system(size: 12.5, design: .monospaced)).padding(.vertical, 4).padding(.horizontal, 8)
                                 .contextMenu { Button("Delete QSO", role: .destructive) { e.deleteQso(q) } }
                             }
                         }
@@ -1130,136 +1111,30 @@ struct LogbookTab: View {
     static let date: DateFormatter = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.timeZone = TimeZone(identifier: "UTC"); return f }()
 }
 
-struct TransmitTab: View {
-    @ObservedObject var e: Engine
-    @State private var confirmAny = false
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Panel(title: "Transmit settings", icon: "dot.radiowaves.up.forward", iconColor: Theme.amber) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle("Enable transmit (WSJT-X keys the radio through TCI)", isOn: $e.txEnabled)
-                    Picker("Licence", selection: .constant("extra")) { Text("Amateur Extra (US)").tag("extra") }.frame(maxWidth: 320)
-                    Picker("Allowed frequencies", selection: modeBinding) {
-                        Text("Data segments for my licence").tag(TxMode.segments)
-                        Text("Any frequency — I am responsible").tag(TxMode.anyFrequency)
-                    }
-                    .pickerStyle(.radioGroup)
-                    Text(e.txMode == .segments
-                         ? "Keys only inside: 160 m 1.800–2.000 · 80 m 3.500–3.600 · 40 m 7.000–7.125 · 30 m 10.100–10.150 · 20 m 14.000–14.150 · 17 m 18.068–18.110 · 15 m 21.000–21.200 · 12 m 24.890–24.930 · 10 m 28.000–28.300 MHz. 60 m is excluded. The dial is re-read from the radio before every transmission."
-                         : "No band or segment check, for emergencies and deliberate operation outside the data segments. Every emission is the control operator's responsibility. The time limit and safety lockout still apply.")
-                        .font(.system(size: 11.5)).foregroundStyle(Theme.text2).fixedSize(horizontal: false, vertical: true)
-                    Stepper("Maximum single transmission: \(e.maxTx) s", value: $e.maxTx, in: 1...300)
-                    Text("FT8 transmits ~13 s, WSPR ~111 s. Reaching the limit, losing the TCI client, or a transport error un-keys the radio and locks transmit until the engine restarts.")
-                        .font(.system(size: 11.5)).foregroundStyle(Theme.text2).fixedSize(horizontal: false, vertical: true)
-                    if e.running { Label("Stop the engine to change transmit settings.", systemImage: "info.circle").font(.system(size: 12)).foregroundStyle(Theme.amber) }
-                }
-                .disabled(e.running)
-            }
-            .frame(width: 560)
-            VStack(spacing: 10) {
-                Panel(title: "Live transmit state", icon: "waveform", iconColor: Theme.cyan) {
-                    let s = e.status
-                    Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
-                        row("State", s?.txState ?? "—"); row("Keyed", s.map { $0.txKeyed ? "YES" : "no" } ?? "—"); row("Policy", s?.txPolicy ?? "—")
-                        row("Transmissions", s.map { "\($0.txCount)" } ?? "—"); row("Last refusal", s?.txRefused ?? "none"); row("Safety trip", s?.txFault ?? "none")
-                        row("Bytes sent", s.map { "\($0.txSentBytes)" } ?? "—"); row("Underrun / dropped", s.map { "\($0.txUnderrunBytes) / \($0.txDroppedBytes) bytes" } ?? "—")
-                    }
-                    HStack {
-                        Button { e.halt() } label: { Label("HALT TX", systemImage: "stop.circle.fill") }.buttonStyle(.borderedProminent).tint(Theme.red)
-                        if e.lockedOut && e.running {
-                            Button { e.restart() } label: { Label("Restart engine to clear the lockout", systemImage: "arrow.counterclockwise") }
-                        }
-                    }
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                TxControlPanel(e: e).frame(height: 150)
-                Spacer()
-            }
-        }
-        .alert("Transmit on any frequency?", isPresented: $confirmAny) {
-            Button("Allow any frequency", role: .destructive) { e.txMode = .anyFrequency }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("The engine will key the radio wherever it is tuned, with no band, segment or mode check. You accept responsibility, as control operator, for every emission.")
-        }
-    }
-    var modeBinding: Binding<TxMode> {
-        Binding(get: { e.txMode }, set: { new in if new == .anyFrequency && e.txMode != .anyFrequency { confirmAny = true } else { e.txMode = new } })
-    }
-    @ViewBuilder func row(_ k: String, _ v: String) -> some View {
-        GridRow { Text(k).foregroundStyle(Theme.text2); Text(v).font(.system(size: 12.5).monospacedDigit()).textSelection(.enabled) }
-    }
-}
+// MARK: - Tools
 
-struct SettingsTab: View {
-    @ObservedObject var e: Engine
-    @State private var macroText = ""
+struct ToolsTab: View {
+    @Bindable var e: Engine
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(spacing: 10) {
-                Panel(title: "Radio", icon: "dot.radiowaves.left.and.right", iconColor: Theme.cyan) {
-                    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 9) {
-                        GridRow {
-                            Text("Connection").foregroundStyle(Theme.text2)
-                            Picker("", selection: $e.simulate) { Text("Simulated radio").tag(true); Text("Physical radio").tag(false) }.pickerStyle(.segmented).labelsHidden()
+        HStack(alignment: .top, spacing: 12) {
+            VStack(spacing: 12) {
+                TimingPanel(e: e).frame(height: 190)
+                Panel(title: "Clock", icon: "clock.badge.checkmark", iconColor: Theme.cyan) {
+                    HStack(spacing: 18) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("This Mac vs \(e.timeServer)").font(.system(size: 11)).foregroundStyle(Theme.text2)
+                            Text(e.clockOffsetMs.map { String(format: "%+.0f ms", $0) } ?? "—").font(.system(size: 20, weight: .semibold).monospacedDigit())
+                                .foregroundStyle((e.clockOffsetMs.map { abs($0) > 500 } ?? false) ? Theme.amber : Theme.green)
                         }
-                        GridRow {
-                            Text("Serial device").foregroundStyle(Theme.text2)
-                            HStack {
-                                Picker("", selection: $e.port) {
-                                    Text("Choose…").tag("")
-                                    ForEach(portChoices, id: \.self) { Text($0).tag($0) }
-                                }
-                                .labelsHidden()
-                                Button { e.refreshPorts() } label: { Image(systemName: "arrow.clockwise") }.help("Rescan")
-                            }
-                            .disabled(e.simulate)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Radio sample clock").font(.system(size: 11)).foregroundStyle(Theme.text2)
+                            Text(e.status?.observedHz.map { String(format: "%.2f Hz", $0) } ?? "—").font(.system(size: 20, weight: .semibold).monospacedDigit())
                         }
-                        GridRow {
-                            Text("Start dial").foregroundStyle(Theme.text2)
-                            HStack { TextField("", value: $e.dialHz, format: .number.grouping(.never)).frame(width: 110); Text("Hz").foregroundStyle(Theme.text2) }
-                        }
-                        GridRow {
-                            Text("RX sample rate").foregroundStyle(Theme.text2)
-                            HStack { TextField("", value: $e.rxRate, format: .number.grouping(.never)).frame(width: 70); Text("Hz (nG: 7812)").foregroundStyle(Theme.text2) }
-                        }
-                        GridRow { Text("Framing").foregroundStyle(Theme.text2); Toggle("Strict US framing", isOn: $e.strict).toggleStyle(.checkbox) }
+                        Spacer()
+                        Button("Check now") { e.checkClock() }.disabled(!e.running)
                     }
-                    .disabled(e.running)
-                    Text("Opening the port resets the radio (DTR is wired to its reset). If one CH340 shows two devices, use cu.wchusbserial.")
-                        .font(.system(size: 11)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true)
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                Panel(title: "Network", icon: "arrow.left.arrow.right", iconColor: Theme.cyan) {
-                    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 9) {
-                        GridRow {
-                            Text("TCI server").foregroundStyle(Theme.text2)
-                            HStack {
-                                TextField("", value: $e.listenPort, format: .number.grouping(.never)).frame(width: 70).disabled(e.running)
-                                Text(e.endpoint).font(.system(size: 12, design: .monospaced))
-                                Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.endpoint, forType: .string) } label: { Image(systemName: "doc.on.doc") }
-                            }
-                        }
-                        GridRow {
-                            Text("WSJT-X UDP").foregroundStyle(Theme.text2)
-                            HStack {
-                                Toggle("Listen on 127.0.0.1 port", isOn: $e.wsjtxEnabled).toggleStyle(.checkbox)
-                                TextField("", value: $e.wsjtxPort, format: .number.grouping(.never)).frame(width: 70)
-                            }
-                            .disabled(e.running)
-                        }
-                    }
-                    Text("WSJT-X: Settings → Radio: Rig “TCI Client”, Network Server 127.0.0.1:\(e.status?.tciPort ?? e.listenPort). Settings → Reporting: UDP Server 127.0.0.1, port \(e.wsjtxPort), tick Accept UDP requests (for Reply, Halt Tx and free text). Only one program can use the UDP port at a time.")
-                        .font(.system(size: 11)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true)
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                Panel(title: "Station", icon: "person.crop.circle", iconColor: Theme.cyan) {
-                    HStack {
-                        Text("Callsign").foregroundStyle(Theme.text2); TextField("", text: $e.myCall).frame(width: 110)
-                        Text("Grid").foregroundStyle(Theme.text2); TextField("", text: $e.myGrid).frame(width: 80)
-                        if !e.myGrid.isEmpty && !Maidenhead.valid(e.myGrid) { Text("not a grid").foregroundStyle(Theme.amber).font(.system(size: 11)) }
-                    }
-                    Text("Used for macros, highlighting calls to you, distances and the map. Filled from WSJT-X if empty.").font(.system(size: 11)).foregroundStyle(Theme.text3)
+                    Text(e.clockError.map { "Last check failed: \($0)" } ?? "Checked every 15 minutes while the engine runs. FT8 needs the Mac within 1 s of UTC.")
+                        .font(.system(size: 11)).foregroundStyle(e.clockError == nil ? Theme.text3 : Theme.amber)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 Panel(title: "Capture & Replay", icon: "cylinder", iconColor: Theme.cyan) {
@@ -1272,92 +1147,217 @@ struct SettingsTab: View {
                     Text(e.captureURL?.path ?? (e.simulate ? "Captures record a physical radio." : "No capture file chosen.")).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.text3).lineLimit(1).truncationMode(.middle)
                 }
                 .fixedSize(horizontal: false, vertical: true)
+                Panel(title: "Diagnostics", icon: "stethoscope", iconColor: Theme.cyan) {
+                    if let s = e.status {
+                        Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 4) {
+                            GridRow { kv("Input samples", "\(s.inputSamples)"); kv("Idle samples", "\(s.idleSamples)") }
+                            GridRow { kv("Queue", "\(s.queue) (\(s.queue / 48) ms)"); kv("Prefill silence", "\(s.prefillSilence)") }
+                            GridRow { kv("Dropped / gaps", "\(s.dropped) / \(s.missing)"); kv("Malformed", "\(s.malformed)") }
+                            GridRow { kv("Resample clips", "\(s.resampleClips)"); kv("Drift trim", "\(s.rateTrimPpm) ppm") }
+                            GridRow { kv("Reconnects", "\(s.reconnects)"); kv("TX state", s.txState) }
+                            GridRow { kv("TX sent", "\(s.txSentBytes) B"); kv("Underrun / dropped", "\(s.txUnderrunBytes) / \(s.txDroppedBytes)") }
+                        }
+                        .font(.system(size: 12).monospacedDigit())
+                    } else { Text("Engine stopped").foregroundStyle(Theme.text2) }
+                    HStack {
+                        Button("Copy status JSON") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.rawStatus, forType: .string) }.disabled(e.rawStatus.isEmpty)
+                        Button("Copy engine command") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString((["trusdx-engine"] + e.arguments()).joined(separator: " "), forType: .string) }
+                    }
+                    .controlSize(.small)
+                }
+                .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
-            .frame(width: 600)
-            VStack(spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
+            .frame(width: 620)
+            LogPanel(e: e)
+        }
+    }
+    @ViewBuilder func kv(_ k: String, _ v: String) -> some View { Text(k).foregroundStyle(Theme.text2); Text(v) }
+}
+
+struct TimingPanel: View {
+    @Bindable var e: Engine
+    var body: some View {
+        let cutoff = Date().addingTimeInterval(-e.period * 2 - 3)
+        let recent = e.decodes.filter { $0.received > cutoff && !$0.wspr }
+        let dts = recent.map(\.dt)
+        let mean = dts.isEmpty ? nil : dts.reduce(0, +) / Double(dts.count)
+        let spread = dts.count > 1 ? sqrt(dts.map { pow($0 - (mean ?? 0), 2) }.reduce(0, +) / Double(dts.count - 1)) : nil
+        let snrs = recent.map(\.snr).sorted()
+        Panel(title: "Timing (DT of decodes)", icon: "clock.arrow.2.circlepath", iconColor: Theme.cyan) {
+            HStack(spacing: 12) {
+                Histogram(values: dts).frame(minWidth: 220).background(RoundedRectangle(cornerRadius: 6).fill(Theme.inset))
+                VStack(alignment: .leading, spacing: 5) {
+                    metric("Decodes (2 cycles)", "\(recent.count)")
+                    metric("Median SNR", snrs.isEmpty ? "—" : "\(snrs[snrs.count / 2]) dB")
+                    metric("Mean DT", mean.map { String(format: "%+.2f s", $0) } ?? "—")
+                    metric("DT spread", spread.map { String(format: "%.2f s", $0) } ?? "—")
+                    if let m = mean, dts.count >= 3 {
+                        Pill(text: abs(m) < 0.3 ? "Timing good" : (abs(m) < 1 ? "Check clock sync" : "Clock is off"), color: abs(m) < 0.3 ? Theme.green : (abs(m) < 1 ? Theme.amber : Theme.red))
+                    } else { Pill(text: "Need decodes", color: Theme.text3) }
+                }
+                .frame(width: 190)
+            }
+        }
+    }
+    func metric(_ k: String, _ v: String) -> some View { HStack { Text(k).foregroundStyle(Theme.text2); Spacer(); Text(v).monospacedDigit() }.font(.system(size: 12)) }
+}
+
+// MARK: - Settings
+
+struct SettingsTab: View {
+    @Bindable var e: Engine
+    @State private var macroText = ""
+    @State private var qrzKey = ""
+    @State private var confirmAny = false
+    var body: some View {
+        ScrollView {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(spacing: 12) {
+                    Panel(title: "Radio", icon: "dot.radiowaves.left.and.right", iconColor: Theme.cyan) {
+                        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 9) {
+                            GridRow {
+                                Text("Connection").foregroundStyle(Theme.text2)
+                                Picker("", selection: $e.simulate) { Text("Simulated radio").tag(true); Text("Physical radio").tag(false) }.pickerStyle(.segmented).labelsHidden()
+                            }
+                            GridRow {
+                                Text("Serial device").foregroundStyle(Theme.text2)
+                                HStack {
+                                    Picker("", selection: $e.port) { Text("Choose…").tag(""); ForEach(portChoices, id: \.self) { Text($0).tag($0) } }.labelsHidden()
+                                    Button { e.refreshPorts() } label: { Image(systemName: "arrow.clockwise") }.help("Rescan")
+                                }
+                                .disabled(e.simulate)
+                            }
+                            GridRow { Text("Start dial").foregroundStyle(Theme.text2); HStack { TextField("", value: $e.dialHz, format: .number.grouping(.never)).frame(width: 110); Text("Hz").foregroundStyle(Theme.text2) } }
+                            GridRow { Text("RX sample rate").foregroundStyle(Theme.text2); HStack { TextField("", value: $e.rxRate, format: .number.grouping(.never)).frame(width: 70); Text("Hz (nG: 7812)").foregroundStyle(Theme.text2) } }
+                            GridRow { Text("Framing").foregroundStyle(Theme.text2); Toggle("Strict US framing", isOn: $e.strict).toggleStyle(.checkbox) }
+                        }
+                        .disabled(e.running)
+                        note("Opening the port resets the radio (DTR is wired to its reset). If the cable drops, the engine waits for the radio and resumes receiving only. If one CH340 shows two devices, use cu.wchusbserial.")
+                    }
+                    Panel(title: "Transmit", icon: "dot.radiowaves.up.forward", iconColor: Theme.amber) {
+                        VStack(alignment: .leading, spacing: 9) {
+                            Toggle("Enable transmit (WSJT-X keys the radio through TCI)", isOn: $e.txEnabled)
+                            Picker("Licence", selection: .constant("extra")) { Text("Amateur Extra (US)").tag("extra") }.frame(maxWidth: 320)
+                            Picker("Allowed frequencies", selection: modeBinding) {
+                                Text("Data segments for my licence").tag(TxMode.segments)
+                                Text("Any frequency — I am responsible").tag(TxMode.anyFrequency)
+                            }
+                            .pickerStyle(.radioGroup)
+                            Stepper("Maximum single transmission: \(e.maxTx) s", value: $e.maxTx, in: 1...300)
+                            note(e.txMode == .segments
+                                 ? "Keys only inside: 160 m 1.800–2.000 · 80 m 3.500–3.600 · 40 m 7.000–7.125 · 30 m 10.100–10.150 · 20 m 14.000–14.150 · 17 m 18.068–18.110 · 15 m 21.000–21.200 · 12 m 24.890–24.930 · 10 m 28.000–28.300 MHz (60 m excluded). The dial is re-read from the radio before every transmission."
+                                 : "No band or segment check. Every emission is the control operator's responsibility. The time limit and safety lockout still apply.")
+                        }
+                        .disabled(e.running)
+                        if e.running { note("Stop the engine to change transmit settings.") }
+                    }
+                    Panel(title: "Network", icon: "arrow.left.arrow.right", iconColor: Theme.cyan) {
+                        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 9) {
+                            GridRow {
+                                Text("TCI server").foregroundStyle(Theme.text2)
+                                HStack {
+                                    TextField("", value: $e.listenPort, format: .number.grouping(.never)).frame(width: 70).disabled(e.running)
+                                    Text(e.endpoint).font(.system(size: 12, design: .monospaced))
+                                    Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.endpoint, forType: .string) } label: { Image(systemName: "doc.on.doc") }
+                                }
+                            }
+                            GridRow {
+                                Text("WSJT-X UDP").foregroundStyle(Theme.text2)
+                                HStack {
+                                    Toggle("Listen on 127.0.0.1 port", isOn: $e.wsjtxEnabled).toggleStyle(.checkbox)
+                                    TextField("", value: $e.wsjtxPort, format: .number.grouping(.never)).frame(width: 70)
+                                }
+                                .disabled(e.running)
+                            }
+                            GridRow { Text("Time server").foregroundStyle(Theme.text2); TextField("", text: $e.timeServer).frame(width: 200) }
+                        }
+                        note("WSJT-X: Settings → Radio: Rig “TCI Client”, Network Server 127.0.0.1:\(e.status?.tciPort ?? e.listenPort). Settings → Reporting: UDP Server 127.0.0.1, port \(e.wsjtxPort), tick Accept UDP requests. Only one program can use the UDP port at a time.")
+                    }
+                }
+                .frame(width: 600)
+                VStack(spacing: 12) {
+                    Panel(title: "Station", icon: "person.crop.circle", iconColor: Theme.cyan) {
+                        HStack {
+                            Text("Callsign").foregroundStyle(Theme.text2); TextField("", text: $e.myCall).frame(width: 110)
+                            Text("Grid").foregroundStyle(Theme.text2); TextField("", text: $e.myGrid).frame(width: 80)
+                            if !e.myGrid.isEmpty && !Maidenhead.valid(e.myGrid) { Text("not a grid").foregroundStyle(Theme.amber).font(.system(size: 11)) }
+                        }
+                        note("Used for macros, messages to you, distances, the map and PSK Reporter. Filled from WSJT-X if empty.")
+                    }
+                    Panel(title: "Online services", icon: "network", iconColor: Theme.cyan) {
+                        Toggle("PSK Reporter: who hears me (every 5 min)", isOn: $e.pskEnabled)
+                        Toggle("Solar and band conditions (hamqsl.com, every 30 min)", isOn: $e.solarEnabled)
+                        Toggle("Callsign lookup (callook.info, US licences)", isOn: $e.lookupEnabled)
+                        Toggle("Notify me when a station calls me", isOn: $e.notifyCalls)
+                        Divider().overlay(Theme.border)
+                        HStack {
+                            Text("QRZ logbook API key").foregroundStyle(Theme.text2)
+                            SecureField("from qrz.com → Logbook → Settings", text: $qrzKey).frame(width: 220)
+                            Button("Save") { Keychain.set("qrz-logbook", qrzKey.trimmingCharacters(in: .whitespaces)); e.flash(qrzKey.isEmpty ? "QRZ key removed" : "QRZ key saved in the Keychain") }
+                        }
+                        Toggle("Upload each new QSO to QRZ", isOn: $e.qrzAuto)
+                        note("LoTW uploads use ARRL's TQSL with your certificate: " + (LoTW.installed ? "TQSL found." : "TQSL not found in /Applications/TrustedQSL."))
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    Panel(title: "Display and power", icon: "display", iconColor: Theme.cyan) {
+                        Picker("Field mode", selection: $e.fieldMode) { Text("Automatic on battery").tag(0); Text("Always").tag(1); Text("Off").tag(2) }.frame(maxWidth: 360)
+                        note("Field mode updates the spectrum every 600 ms instead of 200 ms to save battery. " + (e.onBattery ? "Now on battery." : "Now on mains power."))
+                        LabeledSlider(label: "Contrast", value: $e.contrast, range: 0.5...2.5) { String(format: "%.0f%%", $0 * 100) }
+                        LabeledSlider(label: "Brightness", value: $e.brightness, range: -0.4...0.4) { String(format: "%+.0f%%", $0 * 100) }
+                        LabeledSlider(label: "Range", value: $e.specRange, range: 40...120, step: 10) { String(format: "%.0f dB", $0) }
+                        LabeledSlider(label: "Smoothing", value: $e.smoothing, range: 1...9, step: 2) { $0 < 1.5 ? "Off" : String(format: "%.0f bins", $0) }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
                     Panel(title: "Macros", icon: "text.bubble", iconColor: Theme.cyan) {
-                        TextEditor(text: $macroText).font(.system(size: 12, design: .monospaced)).frame(height: 110).scrollContentBackground(.hidden)
+                        TextEditor(text: $macroText).font(.system(size: 12, design: .monospaced)).frame(height: 100).scrollContentBackground(.hidden)
                             .background(RoundedRectangle(cornerRadius: 6).fill(Theme.inset))
                         HStack {
-                            Text("One per line · {MYCALL} {MYGRID} {DXCALL}").font(.system(size: 11)).foregroundStyle(Theme.text3)
+                            note("One per line · {MYCALL} {MYGRID} {DXCALL}")
                             Spacer()
                             Button("Save") { e.macros = macroText.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
                         }
                     }
-                    Panel(title: "Diagnostics", icon: "stethoscope", iconColor: Theme.cyan) {
-                        if let s = e.status {
-                            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 3) {
-                                pair("Input samples", "\(s.inputSamples)"); pair("Idle samples", "\(s.idleSamples)"); pair("Queue", "\(s.queue) (\(s.queue / 48) ms)")
-                                pair("Dropped / gaps", "\(s.dropped) / \(s.missing)"); pair("Malformed", "\(s.malformed)"); pair("Resample clips", "\(s.resampleClips)")
-                                pair("Prefill silence", "\(s.prefillSilence)"); pair("Drift trim", "\(s.rateTrimPpm) ppm")
-                            }
-                            .font(.system(size: 11.5).monospacedDigit())
-                        } else { Text("Engine stopped").foregroundStyle(Theme.text2) }
-                        HStack {
-                            Button("Copy status JSON") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.rawStatus, forType: .string) }.disabled(e.rawStatus.isEmpty)
-                            Button("Copy engine command") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString((["trusdx-engine"] + e.arguments()).joined(separator: " "), forType: .string) }
-                        }
-                        .controlSize(.small)
-                    }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
-                .frame(height: 200)
-                LogPanel(e: e)
             }
         }
-        .onAppear { macroText = e.macros.joined(separator: "\n"); if e.ports.isEmpty { e.refreshPorts() } }
+        .onAppear { macroText = e.macros.joined(separator: "\n"); qrzKey = Keychain.get("qrz-logbook") ?? ""; if e.ports.isEmpty { e.refreshPorts() } }
+        .alert("Transmit on any frequency?", isPresented: $confirmAny) {
+            Button("Allow any frequency", role: .destructive) { e.txMode = .anyFrequency }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The engine will key the radio wherever it is tuned, with no band, segment or mode check. You accept responsibility, as control operator, for every emission.")
+        }
     }
     var portChoices: [String] { var p = e.ports; if !e.port.isEmpty && !p.contains(e.port) { p.insert(e.port, at: 0) }; return p }
-    @ViewBuilder func pair(_ k: String, _ v: String) -> some View { GridRow { Text(k).foregroundStyle(Theme.text2); Text(v) } }
-}
-
-struct LogPanel: View {
-    @ObservedObject var e: Engine
-    var body: some View {
-        Panel(title: "Log", icon: "doc.text", iconColor: Theme.cyan, accessory: AnyView(HStack {
-            Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.log.map { "[\(StatusBar.utcTime.string(from: $0.time))] \($0.text)" }.joined(separator: "\n"), forType: .string) }
-            Button("Clear") { e.log.removeAll() }
-        }.controlSize(.small))) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(e.log) { l in
-                            (Text("[\(StatusBar.utcTime.string(from: l.time))]  ").foregroundColor(Theme.text3) + Text(l.text).foregroundColor(color(l.kind)))
-                                .font(.system(size: 11.5, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).id(l.id)
-                        }
-                    }
-                    .textSelection(.enabled)
-                }
-                .onChange(of: e.log.last?.id) { id in if let id = id { proxy.scrollTo(id, anchor: .bottom) } }
-            }
-        }
+    var modeBinding: Binding<TxMode> {
+        Binding(get: { e.txMode }, set: { new in if new == .anyFrequency && e.txMode != .anyFrequency { confirmAny = true } else { e.txMode = new } })
     }
-    func color(_ k: LogLine.Kind) -> Color { switch k { case .info: return .white; case .warning: return Theme.amber; case .error: return Theme.red; case .app: return Theme.cyan } }
+    func note(_ t: String) -> some View { Text(t).font(.system(size: 11)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true) }
 }
 
 // MARK: - Window
 
 struct ContentView: View {
-    @ObservedObject var e: Engine
+    @Bindable var e: Engine
     var body: some View {
         VStack(spacing: 0) {
             TopBar(e: e)
-            VStack(spacing: 8) {
+            VStack(spacing: 10) {
                 AlertStrip(e: e)
                 Group {
                     switch e.tab {
-                    case .radio: RadioTab(e: e)
-                    case .waterfall: WaterfallTab(e: e)
-                    case .decode: DecodeTab(e: e)
+                    case .operate: OperateTab(e: e)
                     case .logbook: LogbookTab(e: e)
-                    case .transmit: TransmitTab(e: e)
+                    case .map: MapTab(e: e)
+                    case .tools: ToolsTab(e: e)
                     case .settings: SettingsTab(e: e)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(.horizontal, 10).padding(.bottom, 8)
+            .padding(.horizontal, 12).padding(.bottom, 10)
             StatusBar(e: e)
         }
         .background(Theme.bg)
@@ -1368,7 +1368,7 @@ struct ContentView: View {
                 Text(t).font(.system(size: 12.5, weight: .medium)).padding(.horizontal, 14).padding(.vertical, 8)
                     .background(Capsule().fill(Color(red: 0.15, green: 0.18, blue: 0.26)))
                     .overlay(Capsule().stroke(Theme.amber.opacity(0.6)))
-                    .padding(.top, 70)
+                    .padding(.top, 72)
                     .transition(.opacity)
             }
         }

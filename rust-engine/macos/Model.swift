@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import Observation
 
 // MARK: - Engine messages (one JSON line each, see rust-engine/src/main.rs and wsjtx.rs)
 
@@ -39,7 +40,12 @@ struct EngineStatus: Decodable {
     var wsjtxPort: Int?
     var wsjtx: String?
     var tunePending: Bool
+    var reconnects: Int
+    var reconnecting: Bool
+    var monitor: Bool
 }
+
+struct ClockMsg: Decodable { var server: String; var ok: Bool; var offsetMs: Double?; var rttMs: Double?; var error: String? }
 
 struct WsjtxStatus: Decodable {
     var id: String
@@ -173,6 +179,8 @@ struct QSO: Codable, Identifiable {
     var comments: String
     var myCall: String
     var myGrid: String
+    var qrzLogId: String? = nil
+    var lotwSent: Bool? = nil
 }
 
 enum Callsign {
@@ -247,15 +255,14 @@ enum Modes {
 enum Phase { case stopped, starting, running, stopping }
 enum TxMode: String { case segments, anyFrequency }
 enum Tab: String, CaseIterable, Identifiable {
-    case radio = "Radio", waterfall = "Waterfall", decode = "Decode", logbook = "Logbook", transmit = "Transmit", settings = "Settings"
+    case operate = "Operate", logbook = "Logbook", map = "Map", tools = "Tools", settings = "Settings"
     var id: Tab { self }
     var icon: String {
         switch self {
-        case .radio: return "antenna.radiowaves.left.and.right"
-        case .waterfall: return "chart.bar.xaxis"
-        case .decode: return "text.viewfinder"
+        case .operate: return "antenna.radiowaves.left.and.right"
         case .logbook: return "book.closed"
-        case .transmit: return "dot.radiowaves.up.forward"
+        case .map: return "globe.americas"
+        case .tools: return "wrench.and.screwdriver"
         case .settings: return "gearshape"
         }
     }
@@ -271,90 +278,116 @@ struct LogLine: Identifiable {
 
 // MARK: - Engine controller
 
-final class Engine: ObservableObject {
+@Observable
+final class Engine {
     static let shared = Engine()
     static let bins = 512
     static let rowsShown = 300
     static let spanHz = 3906.25
-    static let version = "0.3.0"
+    static let version = "0.4.0"
 
     // Persisted settings
-    @Published var simulate: Bool { didSet { save() } }
-    @Published var port: String { didSet { save() } }
-    @Published var dialHz: Int { didSet { save() } }
-    @Published var rxRate: Int { didSet { save() } }
-    @Published var strict: Bool { didSet { save() } }
-    @Published var listenPort: Int { didSet { save() } }
-    @Published var txEnabled: Bool { didSet { save() } }
-    @Published var txMode: TxMode { didSet { save() } }
-    @Published var maxTx: Int { didSet { save() } }
-    @Published var wsjtxEnabled: Bool { didSet { save() } }
-    @Published var wsjtxPort: Int { didSet { save() } }
-    @Published var myCall: String { didSet { save() } }
-    @Published var myGrid: String { didSet { save() } }
-    @Published var macros: [String] { didSet { save() } }
+    var simulate: Bool { didSet { save() } }
+    var port: String { didSet { save() } }
+    var dialHz: Int { didSet { save() } }
+    var rxRate: Int { didSet { save() } }
+    var strict: Bool { didSet { save() } }
+    var listenPort: Int { didSet { save() } }
+    var txEnabled: Bool { didSet { save() } }
+    var txMode: TxMode { didSet { save() } }
+    var maxTx: Int { didSet { save() } }
+    var wsjtxEnabled: Bool { didSet { save() } }
+    var wsjtxPort: Int { didSet { save() } }
+    var myCall: String { didSet { save() } }
+    var myGrid: String { didSet { save() } }
+    var macros: [String] { didSet { save() } }
     // Display settings (persisted)
-    @Published var specRange: Double { didSet { save(); render() } }
-    @Published var specRef: Double { didSet { save(); render() } }
-    @Published var autoScale: Bool { didSet { save(); render() } }
-    @Published var averaging: Double { didSet { save() } }
-    @Published var smoothing: Double { didSet { save() } }
-    @Published var peakHold: Bool { didSet { save(); peak = [] } }
-    @Published var signalLabels: Bool { didSet { save() } }
-    @Published var palette: Int { didSet { save(); render() } }
-    @Published var speed: Int { didSet { save() } }
-    @Published var contrast: Double { didSet { save(); render() } }
-    @Published var brightness: Double { didSet { save(); render() } }
-    @Published var plan: String { didSet { save() } }
+    var specRange: Double { didSet { save(); render() } }
+    var specRef: Double { didSet { save(); render() } }
+    var autoScale: Bool { didSet { save(); render() } }
+    var averaging: Double { didSet { save() } }
+    var smoothing: Double { didSet { save() } }
+    var peakHold: Bool { didSet { save(); peak = [] } }
+    var signalLabels: Bool { didSet { save() } }
+    var palette: Int { didSet { save(); render() } }
+    var speed: Int { didSet { save() } }
+    var contrast: Double { didSet { save(); render() } }
+    var brightness: Double { didSet { save(); render() } }
+    var plan: String { didSet { save() } }
+    var viewMode: Int { didSet { save() } }   // 0 spectrum, 1 waterfall, 2 combined
+    var monitorOn: Bool { didSet { save(); applyMonitor() } }
+    var monitorVolume: Double { didSet { save(); monitor.volume = Float(monitorVolume) } }
+    var notifyCalls: Bool { didSet { save(); if notifyCalls && !loading { Notify.authorize() } } }
+    var pskEnabled: Bool { didSet { save(); if pskEnabled { refreshSpots() } } }
+    var solarEnabled: Bool { didSet { save(); if solarEnabled { refreshSolar() } } }
+    var lookupEnabled: Bool { didSet { save() } }
+    var qrzAuto: Bool { didSet { save() } }
+    var fieldMode: Int { didSet { save(); applyFieldMode() } }   // 0 auto (on battery), 1 on, 2 off
+    var timeServer: String { didSet { save() } }
 
     // Session state
-    @Published var tab: Tab = .radio
-    @Published var phase: Phase = .stopped
-    @Published var status: EngineStatus?
-    @Published var stale = false
-    @Published var exitNote = "Engine stopped"
-    @Published var log: [LogLine] = []
-    @Published var ports: [String] = []
-    @Published var captureURL: URL?
-    @Published var captureEnabled = false
-    @Published var replayRunning = false
-    @Published var waterfall: CGImage?
-    @Published var trace: [Double] = []
-    @Published var peak: [Double] = []
-    @Published var levels: (lo: Double, hi: Double) = (-120, -40)
-    @Published var rowTimes: [Date] = []
-    @Published var wsjtx: WsjtxStatus?
-    @Published var wsjtxHeard: Date?
-    @Published var wsjtxVersion = ""
-    @Published var decodes: [Decode] = []
-    @Published var stations: [String: Station] = [:]
-    @Published var qsos: [QSO] = []
-    @Published var cpu: Double?
-    @Published var memMB: Double?
-    @Published var rxBps: Double = 0
-    @Published var txBps: Double = 0
-    @Published var queueHistory: [Double] = []
-    @Published var trimHistory: [Double] = []
-    @Published var toast: String?
-    @Published var message = ""
-    var rawStatus = ""
-    var snapshot = false
+    var tab: Tab = .radio
+    var phase: Phase = .stopped
+    var status: EngineStatus?
+    var stale = false
+    var exitNote = "Engine stopped"
+    var log: [LogLine] = []
+    var ports: [String] = []
+    var captureURL: URL?
+    var captureEnabled = false
+    var replayRunning = false
+    var waterfall: CGImage?
+    var trace: [Double] = []
+    var peak: [Double] = []
+    var levels: (lo: Double, hi: Double) = (-120, -40)
+    var rowTimes: [Date] = []
+    var wsjtx: WsjtxStatus?
+    var wsjtxHeard: Date?
+    var wsjtxVersion = ""
+    var decodes: [Decode] = []
+    var stations: [String: Station] = [:]
+    var qsos: [QSO] = []
+    var cpu: Double?
+    var memMB: Double?
+    var rxBps: Double = 0
+    var txBps: Double = 0
+    var queueHistory: [Double] = []
+    var trimHistory: [Double] = []
+    var toast: String?
+    var message = ""
+    var selected: UUID?
+    var spots: [Spot] = []
+    var spotsUpdated: Date?
+    var spotsError: String?
+    var solar: Solar?
+    var clockOffsetMs: Double?
+    var clockError: String?
+    var clockChecked: Date?
+    var lookups: [String: CallInfo] = [:]
+    var onBattery = false
+    var uploading = false
+    @ObservationIgnored let monitor = Monitor()
+    @ObservationIgnored private var notified: [String: Date] = [:]
+    @ObservationIgnored private var lookupPending: Set<String> = []
+    @ObservationIgnored private var wfContext: CGContext?
+    @ObservationIgnored var rawStatus = ""
+    @ObservationIgnored var snapshot = false
 
-    private var process: Process?
-    private var input: Pipe?
-    private var pending = Data()
-    private var lastStatus: TimeInterval?
-    private var prevCounters: (uptime: Double, input: UInt64, sent: UInt64)?
-    private var activity: NSObjectProtocol?
-    private var rows: [[Double]] = []
-    private var accum: [Double] = []
-    private var accumCount = 0
-    private var avg: [Double] = []
-    private var lineID = 0
-    private var exitWaiters: [() -> Void] = []
-    private var timers: [Timer] = []
-    private var loading = true
-    private let defaults = UserDefaults.standard
+    @ObservationIgnored private var process: Process?
+    @ObservationIgnored private var input: Pipe?
+    @ObservationIgnored private var pending = Data()
+    @ObservationIgnored private var lastStatus: TimeInterval?
+    @ObservationIgnored private var prevCounters: (uptime: Double, input: UInt64, sent: UInt64)?
+    @ObservationIgnored private var activity: NSObjectProtocol?
+    @ObservationIgnored private var rows: [[Double]] = []
+    @ObservationIgnored private var accum: [Double] = []
+    @ObservationIgnored private var accumCount = 0
+    @ObservationIgnored private var avg: [Double] = []
+    @ObservationIgnored private var lineID = 0
+    @ObservationIgnored private var exitWaiters: [() -> Void] = []
+    @ObservationIgnored private var timers: [Timer] = []
+    @ObservationIgnored private var loading = true
+    @ObservationIgnored private let defaults = UserDefaults.standard
 
     private init() {
         let d = UserDefaults.standard
@@ -371,10 +404,21 @@ final class Engine: ObservableObject {
         averaging = f("averaging", 0.5); smoothing = f("smoothing", 1); peakHold = b("peakHold", false); signalLabels = b("signalLabels", true)
         palette = i("palette", 0); speed = i("speed", 1); contrast = f("contrast", 1); brightness = f("brightness", 0)
         plan = d.string(forKey: "plan") ?? "FT8"
+        viewMode = i("viewMode", 2); monitorOn = b("monitorOn", false); monitorVolume = f("monitorVolume", 0.6)
+        notifyCalls = b("notifyCalls", true); pskEnabled = b("pskEnabled", true); solarEnabled = b("solarEnabled", true)
+        lookupEnabled = b("lookupEnabled", true); qrzAuto = b("qrzAuto", false); fieldMode = i("fieldMode", 0)
+        timeServer = d.string(forKey: "timeServer") ?? "time.apple.com"
         loading = false
+        onBattery = Power.onBattery
         loadQsos()
         timers.append(Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() })
         timers.append(Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.sampleProcess() })
+        timers.append(Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in self?.refreshSpots() })     // PSK Reporter's limit
+        timers.append(Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in self?.refreshSolar() })
+        timers.append(Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in self?.checkClock() })
+        timers.append(Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.powerTick() })
+        if notifyCalls { Notify.authorize() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refreshSolar(); self?.refreshSpots() }
     }
 
     private func save() {
@@ -388,6 +432,10 @@ final class Engine: ObservableObject {
         d.set(averaging, forKey: "averaging"); d.set(smoothing, forKey: "smoothing"); d.set(peakHold, forKey: "peakHold")
         d.set(signalLabels, forKey: "signalLabels"); d.set(palette, forKey: "palette"); d.set(speed, forKey: "speed")
         d.set(contrast, forKey: "contrast"); d.set(brightness, forKey: "brightness"); d.set(plan, forKey: "plan")
+        d.set(viewMode, forKey: "viewMode"); d.set(monitorOn, forKey: "monitorOn"); d.set(monitorVolume, forKey: "monitorVolume")
+        d.set(notifyCalls, forKey: "notifyCalls"); d.set(pskEnabled, forKey: "pskEnabled"); d.set(solarEnabled, forKey: "solarEnabled")
+        d.set(lookupEnabled, forKey: "lookupEnabled"); d.set(qrzAuto, forKey: "qrzAuto"); d.set(fieldMode, forKey: "fieldMode")
+        d.set(timeServer, forKey: "timeServer")
     }
 
     // MARK: derived state
@@ -464,7 +512,7 @@ final class Engine: ObservableObject {
         p.arguments = arguments()
         p.standardOutput = out; p.standardError = out; p.standardInput = inp
         pending.removeAll(); lastStatus = nil; status = nil; stale = false; rawStatus = ""; prevCounters = nil
-        rows.removeAll(); rowTimes.removeAll(); waterfall = nil; trace = []; peak = []; avg = []; accum = []; accumCount = 0
+        rows.removeAll(); rowTimes.removeAll(); waterfall = nil; wfContext = nil; trace = []; peak = []; avg = []; accum = []; accumCount = 0
         queueHistory = []; trimHistory = []; rxBps = 0; txBps = 0
         out.fileHandleForReading.readabilityHandler = { [weak self, weak p] handle in
             let data = handle.availableData
@@ -476,7 +524,7 @@ final class Engine: ObservableObject {
                 guard let self = self, self.process === finished else { return }
                 if !self.pending.isEmpty { self.consume(Data([10])) }
                 self.process = nil; self.input = nil; self.phase = .stopped; self.status = nil; self.stale = false
-                self.cpu = nil; self.memMB = nil
+                self.cpu = nil; self.memMB = nil; self.monitor.stop()
                 self.endActivity()
                 self.exitNote = "Engine stopped (exit \(finished.terminationStatus))"
                 self.note(self.exitNote, .app)
@@ -592,7 +640,7 @@ final class Engine: ObservableObject {
         if pending.count > 65536 { note(String(decoding: pending, as: UTF8.self), .info); pending.removeAll() }
     }
 
-    private let decoder: JSONDecoder = { let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase; return d }()
+    @ObservationIgnored private let decoder: JSONDecoder = { let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase; return d }()
     private func decode<T: Decodable>(_ type: T.Type, _ line: String, _ prefix: String) -> T? {
         try? decoder.decode(T.self, from: Data(line.dropFirst(prefix.count).utf8))
     }
@@ -605,8 +653,22 @@ final class Engine: ObservableObject {
                 noteChanges(from: status, to: s)
                 updateRates(s)
                 status = s; rawStatus = String(line.dropFirst(14)); lastStatus = ProcessInfo.processInfo.systemUptime; stale = false
-                if phase == .starting { phase = .running; exitNote = s.simulated ? "Running · simulated radio" : "Running · physical radio" }
+                if phase == .starting {
+                    phase = .running; exitNote = s.simulated ? "Running · simulated radio" : "Running · physical radio"
+                    applyMonitor(); applyFieldMode(); checkClock()
+                }
             } else { note(line, .warning) }
+        } else if line.hasPrefix("TRUSDX_AUDIO ") {
+            if monitorOn, let data = Data(base64Encoded: String(line.dropFirst(13))) { monitor.play([UInt8](data)) }
+        } else if line.hasPrefix("TRUSDX_CLOCK ") {
+            if let c = decode(ClockMsg.self, line, "TRUSDX_CLOCK ") {
+                clockChecked = Date()
+                if c.ok, let o = c.offsetMs {
+                    clockOffsetMs = o; clockError = nil
+                    note(String(format: "Clock vs %@: %+.0f ms (round trip %.0f ms)", c.server, o, c.rttMs ?? 0), abs(o) > 500 ? .warning : .app)
+                    if abs(o) > 1000 { flash(String(format: "This Mac's clock is %.1f s off; FT8 needs under 1 s. Sync it in System Settings → Date & Time.", abs(o) / 1000)) }
+                } else { clockError = c.error; note("Clock check failed: \(c.error ?? "?")", .warning) }
+            }
         } else if line.hasPrefix("TRUSDX_DECODE ") {
             if let m = decode(DecodeMsg.self, line, "TRUSDX_DECODE ") {
                 wsjtxHeard = Date()
@@ -663,6 +725,8 @@ final class Engine: ObservableObject {
         if old?.txKeyed == true && !s.txKeyed { note("Transmission ended", .app) }
         if old?.txFault == nil, let f = s.txFault { note("Safety trip (\(f)): transmit locked out until restart", .error) }
         if let r = s.txRefused, r != old?.txRefused { flash("TX refused: \(r)") }
+        if old?.reconnecting != true && s.reconnecting { note("Radio connection lost; waiting for it to return", .warning); flash("Radio disconnected: waiting for it to return (receive only)") }
+        if let o = old, s.reconnects > o.reconnects { note("Radio reconnected", .app); flash("Radio reconnected") }
     }
 
     private func updateRates(_ s: EngineStatus) {
@@ -684,6 +748,13 @@ final class Engine: ObservableObject {
 
     private func add(_ d: Decode) {
         decodes.append(d)
+        if notifyCalls, d.addressedTo(myCall), let s = d.sender {
+            let last = notified[s.call]
+            if last.map({ Date().timeIntervalSince($0) > 120 }) ?? true {
+                notified[s.call] = Date()
+                Notify.post("\(s.call) is calling you", "\(d.message) · \(d.snr) dB · \(d.df) Hz")
+            }
+        }
         if decodes.count > 600 { decodes.removeFirst(decodes.count - 600) }
         if let s = d.sender {
             var st = stations[s.call] ?? Station(call: s.call, grid: nil, snr: d.snr, df: d.df, mode: d.mode, last: d.received, count: 0)
@@ -758,34 +829,46 @@ final class Engine: ObservableObject {
             rows.insert(accum, at: 0); rowTimes.insert(Date(), at: 0)
             if rows.count > Engine.rowsShown { rows.removeLast(rows.count - Engine.rowsShown); rowTimes.removeLast(rowTimes.count - Engine.rowsShown) }
             accum = []; accumCount = 0
-            render()
+            pushRow(rows[0])
         }
     }
 
+    /// Colour one waterfall line.
+    private func colorize(_ row: [Double], into p: UnsafeMutablePointer<UInt8>) {
+        let pal = Engine.palettes[max(0, min(palette, Engine.palettes.count - 1))]
+        let lo = levels.lo, span = max(10, levels.hi - levels.lo), c = contrast, b = brightness
+        for x in 0..<row.count {
+            let t = ((row[x] - lo) / span - 0.5) * c + 0.5 + b
+            let color = pal[Int(max(0, min(1, t)) * 255)]
+            p[x * 4] = color.0; p[x * 4 + 1] = color.1; p[x * 4 + 2] = color.2; p[x * 4 + 3] = 255
+        }
+    }
+    private func makeContext() -> CGContext? {
+        CGContext(data: nil, width: Engine.bins, height: Engine.rowsShown, bitsPerComponent: 8, bytesPerRow: Engine.bins * 4,
+                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    }
+    /// New line: shift the bitmap down one line (one memory move) and colour only the new line.
+    private func pushRow(_ row: [Double]) {
+        if wfContext == nil { render(); return }
+        guard let ctx = wfContext, let base = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return }
+        let rowBytes = Engine.bins * 4
+        memmove(base + rowBytes, base, rowBytes * (Engine.rowsShown - 1))
+        colorize(row, into: base)
+        waterfall = ctx.makeImage()
+    }
+    /// Full redraw: only when display settings change or on the first line.
     func render() {
         guard !loading else { return }
-        let w = Engine.bins, h = Engine.rowsShown
+        if wfContext == nil { wfContext = makeContext() }
+        guard let ctx = wfContext, let base = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return }
+        let rowBytes = Engine.bins * 4
         let pal = Engine.palettes[max(0, min(palette, Engine.palettes.count - 1))]
-        let lo = levels.lo, span = max(10, levels.hi - levels.lo)
-        let c = contrast, b = brightness
-        var px = [UInt8](repeating: 0, count: w * h * 4)
-        let empty = pal[0]
-        for y in 0..<h {
-            let row: [Double]? = y < rows.count ? rows[y] : nil
-            for x in 0..<w {
-                var color = empty
-                if let row = row {
-                    let t = ((row[x] - lo) / span - 0.5) * c + 0.5 + b
-                    color = pal[Int(max(0, min(1, t)) * 255)]
-                }
-                let o = (y * w + x) * 4
-                px[o] = color.0; px[o + 1] = color.1; px[o + 2] = color.2; px[o + 3] = 255
-            }
+        for y in 0..<Engine.rowsShown {
+            let p = base + y * rowBytes
+            if y < rows.count { colorize(rows[y], into: p) }
+            else { for x in 0..<Engine.bins { p[x * 4] = pal[0].0; p[x * 4 + 1] = pal[0].1; p[x * 4 + 2] = pal[0].2; p[x * 4 + 3] = 255 } }
         }
-        guard let provider = CGDataProvider(data: Data(px) as CFData) else { return }
-        waterfall = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
-                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        waterfall = ctx.makeImage()
     }
 
     /// Strongest signal in the FT8 passband (200-3000 Hz) above the median noise floor, in dB.
@@ -795,6 +878,98 @@ final class Engine: ObservableObject {
         let a = Int(200 / Engine.spanHz * Double(Engine.bins)), b = Int(3000 / Engine.spanHz * Double(Engine.bins))
         let peak = trace[a..<b].max() ?? floor
         return (peak - floor, floor)
+    }
+
+    // MARK: monitor, field mode, clock, network services
+
+    private func applyMonitor() {
+        guard running else { if !monitorOn { monitor.stop() }; return }
+        if monitorOn { monitor.start(); monitor.volume = Float(monitorVolume) } else { monitor.stop() }
+        send("MONITOR \(monitorOn ? 1 : 0)")
+    }
+    /// Field mode: on battery (or forced), spectra every 600 ms instead of 200 ms and a slower waterfall.
+    var fieldActive: Bool { fieldMode == 1 || (fieldMode == 0 && onBattery) }
+    private func applyFieldMode() { if running && phase == .running { send("SPECTRUM \(fieldActive ? 600 : 200)") } }
+    private func powerTick() {
+        let b = Power.onBattery
+        if b != onBattery { onBattery = b; applyFieldMode(); note(b ? "On battery: field mode" : "On mains power", .app) }
+    }
+    func checkClock() { if running { send("CLOCK \(timeServer)") } }
+
+    func refreshSpots() {
+        guard pskEnabled, !snapshot else { return }
+        let call = myCall.trimmingCharacters(in: .whitespaces).uppercased()
+        guard Callsign.looksLike(call) else { return }
+        if let t = spotsUpdated, Date().timeIntervalSince(t) < 290 { return }
+        spotsUpdated = Date()
+        Task { @MainActor in
+            do { spots = try await PSKReporter.fetch(call: call); spotsError = nil }
+            catch { spotsError = error.localizedDescription }
+        }
+    }
+    func refreshSolar() {
+        guard solarEnabled else { return }   // read-only public data; also used in CI screenshots
+        Task { @MainActor in if let s = try? await SolarService.fetch() { solar = s } }
+    }
+    func lookup(_ call: String) {
+        guard lookupEnabled, !snapshot, lookups[call] == nil, !lookupPending.contains(call), Callsign.looksLike(call) else { return }
+        lookupPending.insert(call)
+        Task { @MainActor in
+            if let info = await Lookup.callook(call) { lookups[call] = info }
+            lookupPending.remove(call)
+        }
+    }
+    /// Best (most distant) report of us, in km.
+    var bestSpotKm: Double? { spots.compactMap { Maidenhead.distanceKm(myGrid, String($0.locator.prefix(6))) }.max() }
+
+    func logManually(_ d: Decode) {
+        guard let s = d.sender else { flash("No callsign in that message"); return }
+        let now = Date()
+        let q = QSO(timeOn: now, timeOff: now, call: s.call, grid: s.grid ?? stations[s.call]?.grid ?? "", freqHz: dial + UInt64(max(0, d.df)),
+                    mode: d.mode, rstSent: "", rstRcvd: String(format: "%+03d", d.snr), txPower: "", name: lookups[s.call]?.name ?? "",
+                    comments: "Logged from the decode list", myCall: myCall, myGrid: myGrid)
+        qsos.insert(q, at: 0); saveQsos(); flash("Logged \(q.call)")
+        if qrzAuto { uploadQRZ([q]) }
+    }
+    func adifRecord(_ q: QSO) -> String { adif(only: [q]).components(separatedBy: "<EOH>\n").last ?? "" }
+    func uploadQRZ(_ list: [QSO]? = nil) {
+        guard let key = Keychain.get("qrz-logbook"), !key.isEmpty else { flash("Add your QRZ logbook API key in Settings"); return }
+        let todo = (list ?? qsos).filter { $0.qrzLogId == nil }
+        guard !todo.isEmpty else { flash("Nothing new to upload to QRZ"); return }
+        uploading = true
+        Task { @MainActor in
+            var ok = 0
+            var failed: String?
+            for q in todo {
+                do {
+                    let id = try await QRZLogbook.insert(key: key, adif: adifRecord(q))
+                    if let i = qsos.firstIndex(where: { $0.id == q.id }) { qsos[i].qrzLogId = id }
+                    ok += 1
+                } catch { failed = error.localizedDescription }
+            }
+            saveQsos(); uploading = false
+            flash(failed.map { "QRZ: \(ok) uploaded; \($0)" } ?? "QRZ: \(ok) uploaded")
+            note("QRZ logbook upload: \(ok) of \(todo.count)" + (failed.map { " (\($0))" } ?? ""), failed == nil ? .app : .warning)
+        }
+    }
+    func uploadLoTW() {
+        guard LoTW.installed else {
+            flash("Install ARRL's TQSL (with your LoTW certificate) to upload")
+            NSWorkspace.shared.open(URL(string: "https://lotw.arrl.org/lotw-help/installation/")!)
+            return
+        }
+        let todo = qsos.filter { $0.lotwSent != true }
+        guard !todo.isEmpty else { flash("Nothing new to upload to LoTW"); return }
+        uploading = true
+        Task { @MainActor in
+            let (status, out) = await LoTW.upload(adif: adif(only: todo))
+            uploading = false
+            for l in out.split(separator: "\n") { note("TQSL: \(l)", .info) }
+            if status == 0 || status == 9 {   // 9: some were already uploaded (duplicates skipped)
+                for q in todo { if let i = qsos.firstIndex(where: { $0.id == q.id }) { qsos[i].lotwSent = true } }
+                saveQsos(); flash("LoTW: \(todo.count) QSOs signed and uploaded")
+            } else { flash("TQSL failed (exit \(status)); see Tools → Log") }
+        }
     }
 
     // MARK: serial devices, capture and replay
@@ -881,16 +1056,18 @@ final class Engine: ObservableObject {
                     mode: m.mode, rstSent: m.rstSent, rstRcvd: m.rstRcvd, txPower: m.txPower, name: m.name, comments: m.comments,
                     myCall: m.myCall.isEmpty ? myCall : m.myCall, myGrid: m.myGrid.isEmpty ? myGrid : m.myGrid)
         qsos.insert(q, at: 0); saveQsos()
+        if qrzAuto { uploadQRZ([q]) }
         note("QSO logged: \(q.call) \(q.mode) \(Band.of(q.freqHz)?.name ?? "")", .app)
     }
     func deleteQso(_ q: QSO) { qsos.removeAll { $0.id == q.id }; saveQsos() }
 
-    func adif() -> String {
+    func adif() -> String { adif(only: qsos) }
+    func adif(only list: [QSO]) -> String {
         func f(_ tag: String, _ v: String) -> String { v.isEmpty ? "" : "<\(tag):\(v.utf8.count)>\(v) " }
         let date = DateFormatter(); date.dateFormat = "yyyyMMdd"; date.timeZone = TimeZone(identifier: "UTC")
         let time = DateFormatter(); time.dateFormat = "HHmmss"; time.timeZone = TimeZone(identifier: "UTC")
         var out = "truSDX Digital Radio Engine \(Engine.version) logbook export\n<ADIF_VER:5>3.1.4 <PROGRAMID:6>truSDX <EOH>\n"
-        for q in qsos.reversed() {
+        for q in list.reversed() {
             var mode = q.mode, sub = ""
             if ["FT4", "JS8", "FST4", "Q65"].contains(q.mode) { mode = "MFSK"; sub = q.mode }
             out += f("CALL", q.call) + f("GRIDSQUARE", q.grid) + f("MODE", mode) + f("SUBMODE", sub)

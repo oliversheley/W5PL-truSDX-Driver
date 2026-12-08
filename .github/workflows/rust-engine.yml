@@ -11,6 +11,8 @@ jobs:
     # macOS (Apple Silicon) only: the project targets MacBook Air portable operation.
     timeout-minutes: 25
     runs-on: macos-latest
+    env:
+      HAS_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.AC_API_KEY_P8 != '' }}
     defaults:
       run:
         working-directory: rust-engine
@@ -29,8 +31,18 @@ jobs:
           path: rust-engine/target/release/trusdx-engine
           retention-days: 14
       - name: Build bundled SwiftUI and Rust macOS app
+        run: bash macos/build.sh
+      - name: Sign and notarise (only when Developer ID secrets are configured)
+        if: env.HAS_SIGNING == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          AC_API_KEY_P8: ${{ secrets.AC_API_KEY_P8 }}
+          AC_API_KEY_ID: ${{ secrets.AC_API_KEY_ID }}
+          AC_API_ISSUER: ${{ secrets.AC_API_ISSUER }}
+        run: bash macos/sign.sh
+      - name: Package app
         run: |
-          bash macos/build.sh
           ditto -c -k --keepParent build/truSDX.app build/truSDX-macos.zip
           shasum -a 256 build/truSDX-macos.zip > build/SHA256SUMS.txt
       - name: Screenshot the app running against the simulated radio
