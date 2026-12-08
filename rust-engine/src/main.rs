@@ -208,11 +208,13 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool)->Res
         match ws.read() {
             Ok(Message::Text(msg))=>{
                 let old_epoch=s.epoch;
-                for reply in s.commands(msg.as_str()) { ws.send(Message::Text(reply.into()))?; }
+                let replies=s.commands(msg.as_str());
                 if old_epoch != s.epoch {
                     let mut rx=shared.lock().unwrap(); rx.set_streaming(s.streaming);
                     deadline=Instant::now();
                 }
+                // Commit the stream state before acknowledging it to the client.
+                for reply in replies { ws.send(Message::Text(reply.into()))?; }
             },
             Ok(Message::Close(_))=>break,
             Ok(_)=>{},
@@ -336,6 +338,7 @@ mod tests {
         assert_eq!(client.read().unwrap().into_text().unwrap().as_str(),"audio_start:0;");
         {
             let mut rx=shared.lock().unwrap();
+            assert!(rx.streaming,"audio_start ACK preceded stream state commit");
             rx.queue.push([0.5;4800]); rx.last=Some(Instant::now());
         }
         let mut heard=false;
