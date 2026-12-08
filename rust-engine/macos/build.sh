@@ -9,7 +9,19 @@ cargo build --locked --release
 APP="build/truSDX.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
-xcrun swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-macos14.0" \
+# Newer SDKs implement parts of SwiftUI (e.g. @State) as compiler plugins that ship inside the SDK. Xcode passes
+# their location automatically; a plain swiftc run from the Command Line Tools must be told.
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+TOOLCHAIN="$(cd "$(dirname "$(xcrun -f swiftc)")/.." && pwd)"
+PLUGINS=()
+for dir in "$SDK/usr/lib/swift/host/plugins" "$SDK/usr/local/lib/swift/host/plugins"; do
+    if [ -d "$dir" ]; then
+        if [ -x "$TOOLCHAIN/bin/swift-plugin-server" ]; then PLUGINS+=(-external-plugin-path "$dir#$TOOLCHAIN/bin/swift-plugin-server"); else PLUGINS+=(-plugin-path "$dir"); fi
+    fi
+done
+echo "swiftc: $(xcrun swiftc --version 2>&1 | head -1)"
+echo "SDK: $SDK; plugin options: ${PLUGINS[*]:-none}"
+xcrun swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-macos14.0" -sdk "$SDK" ${PLUGINS[@]+"${PLUGINS[@]}"} \
     macos/App.swift macos/Model.swift macos/Services.swift macos/Views.swift -o "$APP/Contents/MacOS/truSDX"
 cp target/release/trusdx-engine "$APP/Contents/MacOS/trusdx-engine"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
