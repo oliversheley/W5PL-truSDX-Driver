@@ -32,6 +32,14 @@ class TCI(unittest.TestCase):
         self.assertTrue(s.streaming)
         self.assertEqual(s.commands("audio_stop:0;"),["audio_stop:0;"])
         self.assertFalse(s.streaming)
+    def test_configurable_sample_rate_preserved_on_gap(self):
+        a=m.AudioInput(7825)
+        self.assertEqual(a.resampler.source,7825)
+        a.last_packet=1
+        with patch.object(m.time,"monotonic",return_value=2):
+            a.datagram_received(bytes([32])*100,("127.0.0.1",9999))
+        self.assertEqual(a.resampler.source,7825)
+
     def test_stale_audio_is_silenced(self):
         a=m.AudioInput()
         a.samples.extend([0.5]*1000)

@@ -846,6 +846,20 @@ class RxParsing(unittest.TestCase):
         cat.discard_pending()
         self.assertEqual(cat.inWaiting(),0)
 
+    def test_rx_rate_is_measured_only_over_continuous_audio(self):
+        from unittest.mock import patch
+        m=load_driver()
+        with patch.object(m.time,"monotonic",return_value=100.0):
+            m.queue_rx_audio(bytes(100))
+        for i in range(1,61):
+            with patch.object(m.time,"monotonic",return_value=100+i/10):
+                m.queue_rx_audio(bytes(782))
+        self.assertEqual(m.diagnostic_snapshot(106)["rx_rate_observed_hz"],7820)
+        self.assertIsNone(m.diagnostic_snapshot(107)["rx_rate_observed_hz"])
+        with patch.object(m.time,"monotonic",return_value=107):
+            m.queue_rx_audio(bytes(782))
+        self.assertIsNone(m.diagnostic_snapshot(107)["rx_rate_observed_hz"])
+
     def test_ua_echo_not_forwarded(self):
         m = load_driver(); cat = FakeCat(); m.status[3] = True
         m.handle_rx_audio(None, cat, None, b"UA2;")

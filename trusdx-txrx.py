@@ -104,6 +104,7 @@ tx_cat_session = [None]  # TCP session that initiated CAT PTT
 tx_may_be_keyed = [False]  # conservative latch: set before writing TX0, clear only after sending RX
 tx_broken = [False]  # set when the trx answers E; during TX (left audio mode): stop sending TX audio
 reply_cache = {}  # last trx reply per CAT command (b'IF' -> b'IF...;'), answers hamlib polls during TX
+RX_RATE = [None, None, 0]  # first/last receive chunk time, samples since first chunk
 rx_seen_ts = [0.0]  # last time RX audio stream data arrived from the trx (it sends none while transmitting)
 status = [False, False, True, False, False]	# tx_state, cat_streaming_state, running, cat_active, keyed_by_rts_dtr
 RAWLOG = [None, 0]  # debug: --rawlog FILE (or TRUSDX_RAWLOG=FILE) records raw trx reads
@@ -180,7 +181,13 @@ def mark_audio():
     rx_seen_ts[0] = now
 
 def queue_rx_audio(data):
+    now = time.monotonic()
     with buf_lock:
+        if RX_RATE[1] is None or now - RX_RATE[1] > 0.5:
+            RX_RATE[:] = [now, now, 0]  # exclude the first burst from rate estimation
+        else:
+            RX_RATE[1] = now
+            RX_RATE[2] += len(data)
         buf.append(data)
         STATS['audio'] += len(data)
 
@@ -491,7 +498,9 @@ def start_tx(ser, pastream, why, cat_session=None, session_check=None):
     tx_cat_session[0] = cat_session
     tx_may_be_keyed[0] = True  # a partial write or failed flush can still key the physical radio
     rx_parser_epoch[0] += 1
-    with buf_lock: buf.clear()
+    with buf_lock:
+        buf.clear()
+        RX_RATE[:] = [None, None, 0]
     rx_seen_ts[0] = 0
     write_radio(ser, b"TX0;")   # only TX0 takes TX audio over the CAT stream (plain TX; makes the trx flood "E;")
     ser.flush()
@@ -967,6 +976,7 @@ def reset_connection_state():
     """Never carry stale radio observations or queued commands into a new connection."""
     with buf_lock:
         buf.clear()
+        RX_RATE[:] = [None, None, 0]
     for slot in (unkey_ts, ua_ts, audio_streak_ts, rx_any_ts, t_unkey,
                  second_unkey_at, reset_check_at, rx_seen_ts, pause_until, ua_tries, urs):
         slot[0] = 0
@@ -1008,6 +1018,9 @@ def diagnostic_snapshot(now=None):
     freq = reply_cache.get(b'FA', b'')
     mode = reply_cache.get(b'MD', b'')
     peak, clipped, samples = TX_LEVEL[:]
+    with buf_lock:
+        first, last, received = RX_RATE[:]
+    observed = received / (last-first) if first is not None and last-first >= 5 and now-last < 0.5 else None
     return {
         "schema": 1, "connection_generation": RUN_GEN[0],
         "receive_only": config['receive_only'],
@@ -1018,6 +1031,7 @@ def diagnostic_snapshot(now=None):
         "frequency_hz_cached": int(freq[2:-1]) if freq[2:-1].isdigit() else None,
         "mode_cached": mode[2:-1].decode('ascii', errors='replace') or None,
         "rx_queue_chunks": len(buf), "rx_underruns": urs[0],
+        "rx_rate_configured_hz": audio_rx_rate, "rx_rate_observed_hz": round(observed, 2) if observed is not None else None,
         "rx_age_seconds": max(0, now - rx_seen_ts[0]) if rx_seen_ts[0] else None,
         "tx_peak_percent": min(100, peak / 327.68),
         "tx_clipped_percent": 100 * clipped / samples if samples else None,
@@ -1269,6 +1283,7 @@ def build_parser():
     #parser.add_argument("-B", "--block-size", type=int, default=512 if platform == "win32" else 32, help="RX Block size")
     parser.add_argument("-B", "--block-size", type=int, default=512, help="RX Block size")
     parser.add_argument("-T", "--tx-block-size", type=int, default=48, help="TX Block size")
+    parser.add_argument("--rx-rate", type=int, choices=range(7000,9001), metavar="HZ", default=7812, help="nominal RX sample rate; legacy measured default 7812, documented 7825; use measured value")
     parser.add_argument("--tx-rate", type=int, default=10473, help="TX audio sample rate sent to the trx (default 10473 = what 2 stop bits carry; 11520 overflows it)")
     parser.add_argument("--stop-bits", type=int, choices=[1, 2], default=2, help="serial stop bits to the trx (2 = even byte pacing with spare time for the trx; 1 = factory)")
     parser.add_argument("--rts-low", action="store_true", default=False, help="compatibility option; radio RTS is now always initialized low")
@@ -1308,6 +1323,7 @@ if __name__ == '__main__':
         parser.error('--rx-pcm-port requires valid port, --receive-only, local USB and --cat-tcp')
     config = vars(args)
     audio_tx_rate = config['tx_rate']
+    audio_rx_rate = config['rx_rate']
     if config['rawlog']: RAWLOG[0] = open(config['rawlog'], 'w')
     print(f"{DRIVER_NAME} {DRIVER_VERSION} - TX audio {audio_tx_rate} S/s, {config['stop_bits']} stop bits  (based on trusdx-audio by SQ3SWF / PE1NNZ)")
     if config['tx_gain'] != 1.0: print(f"TX gain {config['tx_gain']:g}x")

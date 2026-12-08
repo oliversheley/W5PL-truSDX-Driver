@@ -43,8 +43,9 @@ def rx_frame(samples):
     return HEADER.pack(0,RATE,3,0,0,len(stereo),1,0,2,0,0,0,0,0,0,0)+struct.pack("<%df"%len(stereo),*stereo)
 
 class AudioInput(asyncio.DatagramProtocol):
-    def __init__(self):
-        self.resampler=Resampler()
+    def __init__(self, source_rate=SOURCE_RATE):
+        self.source_rate=source_rate
+        self.resampler=Resampler(source_rate)
         self.samples=collections.deque(maxlen=RATE//2)
         self.last_packet=None
         self.overflows=0
@@ -54,7 +55,7 @@ class AudioInput(asyncio.DatagramProtocol):
         now=time.monotonic()
         if self.last_packet is not None and now-self.last_packet>0.5:
             self.samples.clear()
-            self.resampler=Resampler()
+            self.resampler=Resampler(self.source_rate)
         self.last_packet=now
         new=self.resampler.push(data)
         self.overflows+=max(0,len(self.samples)+len(new)-self.samples.maxlen)
@@ -110,9 +111,9 @@ class Session:
                 replies.append("tx_enable:0,false;")
         return replies
 
-async def serve(hz,port,pcm_port,ready=None):
+async def serve(hz,port,pcm_port,ready=None,source_rate=SOURCE_RATE):
     from websockets.asyncio.server import serve as ws_serve
-    audio=AudioInput()
+    audio=AudioInput(source_rate)
     loop=asyncio.get_running_loop()
     transport,_=await loop.create_datagram_endpoint(lambda:audio,local_addr=("127.0.0.1",pcm_port))
     active=False
@@ -163,10 +164,11 @@ def main():
     p.add_argument("--dial-hz",type=int,required=True,help="actual manually selected radio dial; metadata only")
     p.add_argument("--port",type=int,default=50001)
     p.add_argument("--pcm-port",type=int,default=50002)
+    p.add_argument("--source-rate",type=int,default=SOURCE_RATE,metavar="HZ",help="match the measured radio RX rate (default 7812)")
     args=p.parse_args()
-    if not 100000<=args.dial_hz<=60000000 or not all(1<=x<=65535 for x in (args.port,args.pcm_port)):
+    if not 7000<=args.source_rate<=9000 or not 100000<=args.dial_hz<=60000000 or not all(1<=x<=65535 for x in (args.port,args.pcm_port)):
         p.error("invalid frequency or port")
     with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(serve(args.dial_hz,args.port,args.pcm_port))
+        asyncio.run(serve(args.dial_hz,args.port,args.pcm_port,source_rate=args.source_rate))
 
 if __name__=="__main__": main()
