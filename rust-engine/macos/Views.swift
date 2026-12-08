@@ -115,202 +115,25 @@ struct Sparkline: View {
 /// Segmented LED-style level meter, -60..0 dBFS.
 struct LevelMeter: View {
     let dbfs: Double?
-    var segments = 34
+    var segments: Int = 34
+    var lit: Int {
+        guard let v = dbfs else { return 0 }
+        let clamped: Double = max(-60.0, min(0.0, v))
+        return Int((clamped + 60.0) / 60.0 * Double(segments))
+    }
+    func color(_ i: Int) -> Color {
+        let frac: Double = Double(i) / Double(segments)
+        let base: Color = frac > 0.88 ? Theme.red : (frac > 0.72 ? Theme.amber : Theme.green)
+        return i < lit ? base : base.opacity(0.13)
+    }
     var body: some View {
-        GeometryReader { g in
-            let lit = dbfs.map { Int(((max(-60, min(0, $0)) + 60) / 60) * Double(segments)) } ?? 0
-            HStack(spacing: 1.5) {
-                ForEach(0..<segments, id: \.self) { i in
-                    let frac = Double(i) / Double(segments)
-                    let base = frac > 0.88 ? Theme.red : (frac > 0.72 ? Theme.amber : Theme.green)
-                    RoundedRectangle(cornerRadius: 1).fill(i < lit ? base : base.opacity(0.13))
-                }
-            }
-            .frame(width: g.size.width, height: g.size.height)
-        }
-    }
-}
-
-
-struct SpectrumCanvas: View {
-    @Bindable var e: Engine
-    var body: some View {
-        let trace = e.trace, peak = e.peak, lv = e.levels
-        let tags = e.signalLabels ? labels() : []
-        let rx = e.wsjtxLive ? e.wsjtx?.rxDf : nil
-        let tx = e.wsjtxLive ? e.wsjtx?.txDf : nil
-        Canvas { ctx, size in
-            let g = Scope.gutter
-            let w = size.width - g, h = size.height
-            let top: CGFloat = 22
-            func x(_ hz: Double) -> CGFloat { g + w * hz / Engine.spanHz }
-            func y(_ db: Double) -> CGFloat { top + (h - top) * (1 - (db - lv.lo) / max(1, lv.hi - lv.lo)) }
-            // grid and dB scale
-            var db = ceil(lv.lo / 20) * 20
-            while db <= lv.hi {
-                let yy = y(db)
-                ctx.stroke(Path { p in p.move(to: CGPoint(x: g, y: yy)); p.addLine(to: CGPoint(x: size.width, y: yy)) }, with: .color(.white.opacity(0.07)), lineWidth: 1)
-                if yy > top + 4 && yy < h - 7 {   // keep labels clear of the frequency axis
-                    ctx.draw(Text(String(format: "%.0f dB", db)).font(.system(size: 10).monospacedDigit()).foregroundColor(.white.opacity(0.6)), at: CGPoint(x: g - 6, y: yy), anchor: .trailing)
-                }
-                db += 20
-            }
-            var f = 500.0
-            while f < Engine.spanHz {
-                ctx.stroke(Path { p in p.move(to: CGPoint(x: x(f), y: top)); p.addLine(to: CGPoint(x: x(f), y: h)) }, with: .color(.white.opacity(0.05)), lineWidth: 1)
-                f += 500
-            }
-            // WSJT-X receive (green) and transmit (red) offsets, one FT8 signal wide
-            if let rx = rx {
-                ctx.fill(Path(CGRect(x: x(Double(rx)), y: top, width: max(2, x(Double(rx) + 50) - x(Double(rx))), height: h - top)), with: .color(Theme.green.opacity(0.22)))
-            }
-            if let tx = tx {
-                ctx.stroke(Path { p in p.move(to: CGPoint(x: x(Double(tx)), y: top)); p.addLine(to: CGPoint(x: x(Double(tx)), y: h)) }, with: .color(Theme.red.opacity(0.8)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-            }
-            guard trace.count > 1 else { return }
-            var line = Path()
-            for (i, v) in trace.enumerated() {
-                let pt = CGPoint(x: g + w * Double(i) / Double(trace.count - 1), y: min(h, max(top, y(v))))
-                if i == 0 { line.move(to: pt) } else { line.addLine(to: pt) }
-            }
-            var fill = line
-            fill.addLine(to: CGPoint(x: size.width, y: h)); fill.addLine(to: CGPoint(x: g, y: h)); fill.closeSubpath()
-            ctx.fill(fill, with: .linearGradient(Gradient(colors: [Theme.blue.opacity(0.55), Theme.blue.opacity(0.05)]), startPoint: CGPoint(x: 0, y: top), endPoint: CGPoint(x: 0, y: h)))
-            ctx.stroke(line, with: .color(Color(red: 0.75, green: 0.9, blue: 1)), lineWidth: 1.1)
-            if peak.count == trace.count {
-                var pk = Path()
-                for (i, v) in peak.enumerated() {
-                    let pt = CGPoint(x: g + w * Double(i) / Double(peak.count - 1), y: min(h, max(top, y(v))))
-                    if i == 0 { pk.move(to: pt) } else { pk.addLine(to: pt) }
-                }
-                ctx.stroke(pk, with: .color(Theme.amber.opacity(0.7)), lineWidth: 0.8)
-            }
-            // decode tags: callsign at the signal's audio offset
-            var used: [ClosedRange<CGFloat>] = []   // one row of labels keeps the trace readable
-            for t in tags {
-                let cx = x(Double(t.df) + 25)
-                guard cx > g, cx < size.width else { continue }
-                let width = CGFloat(t.text.count) * 6.6 + 12
-                let r = (cx - width / 2)...(cx + width / 2)
-                if used.contains(where: { $0.overlaps(r) }) { continue }
-                used.append(r)
-                let ty: CGFloat = 9
-                ctx.stroke(Path { p in p.move(to: CGPoint(x: cx, y: ty + 8)); p.addLine(to: CGPoint(x: cx, y: h)) }, with: .color(t.color.opacity(0.55)), lineWidth: 1)
-                let rect = CGRect(x: cx - width / 2, y: ty - 8, width: width, height: 16)
-                ctx.fill(Path(roundedRect: rect, cornerRadius: 4), with: .color(t.color.opacity(0.9)))
-                ctx.draw(Text(t.text).font(.system(size: 10.5, weight: .bold)).foregroundColor(.white), at: CGPoint(x: cx, y: ty))
-            }
-        }
-    }
-    struct Tag { let df: Int; let text: String; let color: Color }
-    func labels() -> [Tag] {
-        let cutoff = Date().addingTimeInterval(-e.period * 2 - 3)
-        var seen = Set<String>(); var out: [Tag] = []
-        for d in e.decodes.reversed() where d.received > cutoff {
-            guard let s = d.sender, !seen.contains(s.call) else { continue }
-            seen.insert(s.call)
-            let color = d.addressedTo(e.myCall) ? Theme.red : (d.isCQ ? Color(red: 0.1, green: 0.6, blue: 0.25) : Color(red: 0.2, green: 0.35, blue: 0.75))
-            out.append(Tag(df: d.df, text: s.call, color: color))
-        }
-        return out.sorted { $0.text.count > $1.text.count }
-    }
-}
-
-struct FrequencyAxis: View {
-    let dial: UInt64
-    var body: some View {
-        GeometryReader { g in
-            ForEach(Array(stride(from: 0, through: 3500, by: 500)), id: \.self) { f in
-                let x = g.size.width * Double(f) / Engine.spanHz
-                Text(String(format: "%.4f", Double(dial + UInt64(f)) / 1e6))
-                    .font(.system(size: 10.5, weight: f == 0 ? .bold : .regular).monospacedDigit())
-                    .foregroundStyle(f == 0 ? Color.white : Theme.text2)
-                    .padding(.horizontal, f == 0 ? 5 : 0).padding(.vertical, 1)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(f == 0 ? Theme.blue : Color.clear))
-                    .position(x: f == 0 ? 30 : x, y: 9)
-            }
-        }
-        .help("Dial (blue) and the frequencies above it; the radio sends 0–3.9 kHz of upper-sideband audio")
-    }
-}
-
-struct TimeGutter: View {
-    let times: [Date]
-    var body: some View {
-        Canvas { ctx, size in
-            guard !times.isEmpty else { return }
-            let rowH = size.height / Double(Engine.rowsShown)
-            let every = max(1, Int((42 / rowH).rounded(.up)))
-            for i in stride(from: 0, to: times.count, by: every) {
-                let y = (Double(i) + 0.5) * rowH
-                guard y > 6, y < size.height - 6 else { continue }
-                ctx.draw(Text(StatusBar.utcTime.string(from: times[i])).font(.system(size: 10).monospacedDigit()).foregroundColor(.white.opacity(0.6)),
-                         at: CGPoint(x: size.width - 6, y: y), anchor: .trailing)
+        HStack(spacing: 1.5) {
+            ForEach(0..<segments, id: \.self) { (i: Int) in
+                RoundedRectangle(cornerRadius: 1).fill(color(i))
             }
         }
     }
 }
-
-extension StatusBar {
-    static let utcTime: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; f.timeZone = TimeZone(identifier: "UTC"); return f }()
-}
-
-
-struct Histogram: View {
-    let values: [Double]
-    var body: some View {
-        Canvas { ctx, size in
-            let lo = -2.0, hi = 2.0, n = 20
-            var counts = [Int](repeating: 0, count: n)
-            for v in values { counts[max(0, min(n - 1, Int((v - lo) / (hi - lo) * Double(n))))] += 1 }
-            let maxC = max(1, counts.max() ?? 1)
-            let pad: CGFloat = 16
-            let bw = size.width / Double(n), hh = size.height - pad - 6
-            // ±0.5 s band and zero line
-            let x0 = size.width * (0 - lo) / (hi - lo), xb = size.width * 0.5 / (hi - lo)
-            ctx.fill(Path(CGRect(x: x0 - xb, y: 4, width: 2 * xb, height: hh)), with: .color(Theme.green.opacity(0.08)))
-            ctx.stroke(Path { p in p.move(to: CGPoint(x: x0, y: 4)); p.addLine(to: CGPoint(x: x0, y: 4 + hh)) }, with: .color(.white.opacity(0.3)), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
-            for (i, c) in counts.enumerated() where c > 0 {
-                let h = hh * Double(c) / Double(maxC)
-                ctx.fill(Path(roundedRect: CGRect(x: Double(i) * bw + 1.5, y: 4 + hh - h, width: bw - 3, height: h), cornerRadius: 2),
-                         with: .linearGradient(Gradient(colors: [Theme.cyan, Theme.blue]), startPoint: CGPoint(x: 0, y: 4 + hh - h), endPoint: CGPoint(x: 0, y: 4 + hh)))
-            }
-            for t in [-2.0, -1.0, 0.0, 1.0, 2.0] {
-                let x = min(size.width - 10, max(10, size.width * (t - lo) / (hi - lo)))
-                ctx.draw(Text(String(format: "%+.0f s", t)).font(.system(size: 9.5)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: x, y: size.height - 7))
-            }
-            if values.isEmpty {
-                ctx.draw(Text("DT of recent decodes").font(.system(size: 11)).foregroundColor(.white.opacity(0.4)), at: CGPoint(x: size.width / 2, y: size.height / 2 - 6))
-            }
-        }
-    }
-}
-
-
-struct LogPanel: View {
-    @Bindable var e: Engine
-    var body: some View {
-        Panel(title: "Log", icon: "doc.text", iconColor: Theme.cyan, accessory: AnyView(HStack {
-            Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.log.map { "[\(StatusBar.utcTime.string(from: $0.time))] \($0.text)" }.joined(separator: "\n"), forType: .string) }
-            Button("Clear") { e.log.removeAll() }
-        }.controlSize(.small))) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(e.log) { l in
-                            (Text("[\(StatusBar.utcTime.string(from: l.time))]  ").foregroundColor(Theme.text3) + Text(l.text).foregroundColor(color(l.kind)))
-                                .font(.system(size: 11.5, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).id(l.id)
-                        }
-                    }
-                    .textSelection(.enabled)
-                }
-                .onChange(of: e.log.last?.id) { _, id in if let id = id { proxy.scrollTo(id, anchor: .bottom) } }
-            }
-        }
-    }
-    func color(_ k: LogLine.Kind) -> Color { switch k { case .info: return .white; case .warning: return Theme.amber; case .error: return Theme.red; case .app: return Theme.cyan } }
-}
-
 
 // MARK: - Top bar and status bar
 
