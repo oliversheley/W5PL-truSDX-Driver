@@ -28,9 +28,18 @@ def load_driver(**options):
     spec.loader.exec_module(m)
     m.config = vars(m.build_parser().parse_args([]))
     m.config.update(options)
+    m.resolve_profile(m.config)
     m.audio_tx_rate = m.config["tx_rate"]
     m.start_ts[0] = time.monotonic() - 10        # skip the start-up grace period
     return m
+
+
+# TS-480 IF answer, 38 bytes: IF, P1 frequency (11), P2 (5 spaces), P3 RIT/XIT offset (5), P4 RIT, P5 XIT, P6, P7 memory
+# channel (2), P8 TX/RX at index 28, P9 mode at index 29, P10 VFO, P11 scan, P12 split, P13 tone, P14 tone number (2),
+# P15, ';'. The earlier fixture was 37 bytes: hamlib rejects that ("expected = 37, got 36") and the driver's IF
+# synthesis (which requires 38) never ran in any test.
+IF_REPLY = b"IF" + b"00014074000" + b" " * 5 + b"+0000" + b"000" + b"00" + b"0" + b"2" + b"0000" + b"00" + b"0;"
+assert len(IF_REPLY) == 38 and IF_REPLY[28:30] == b"02"
 
 
 class FakeRadio:
@@ -83,8 +92,7 @@ class FakeRadio:
                 self.need_ua_after_tx = False
                 if not self.streaming: self.streaming = True; self.started = False
             elif cmd in (b"FA", b"MD", b"IF") and not arg and self.streaming:
-                reply = {b"FA": b"FA00014074000;", b"MD": b"MD2;",
-                         b"IF": b"IF00014074000     +00000000002000000;"}[cmd]
+                reply = {b"FA": b"FA00014074000;", b"MD": b"MD2;", b"IF": IF_REPLY}[cmd]
                 self.out += b";" + reply
 
     def _stream(self):
@@ -452,18 +460,28 @@ class TxWatchdog(unittest.TestCase):
             self.assertTrue(self.radio.tx)
         self.m.stop_tx(self.radio, None, "test")
 
-    def test_timeout_unkeys_and_requires_explicit_rx(self):
+    def test_timeout_trips_a_breaker_that_app_rx_does_not_reset(self):
+        """A watchdog trip must outlast the app's routine end-of-transmission RX; (WSJT-X sends one after every
+        transmission). Only a driver restart (fresh module state) clears it."""
+        import contextlib, io
         self.m.start_tx(self.radio, None, "test")
         t0 = self.m.tx_started_at[0]
-        self.assertTrue(self.m.check_tx_watchdog(self.radio, None, self.cat, t0 + 151))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertTrue(self.m.check_tx_watchdog(self.radio, None, self.cat, t0 + 151))
+        self.assertIn("restart the driver", err.getvalue())
         self.assertFalse(self.radio.tx)
         self.assertTrue(self.m.tx_lockout[0])
-        self.m.rx_seen_ts[0] = time.monotonic()
-        self.m.start_tx(self.radio, None, "test")
-        self.assertFalse(self.radio.tx)
-        self.cat.send(b"RX;")
-        self.m.handle_cat(None, self.radio, self.cat)
-        self.assertFalse(self.m.tx_lockout[0])
+        for _ in range(3):   # the app un-keys, then tries again
+            self.cat.send(b"RX;"); self.m.handle_cat(None, self.radio, self.cat)
+            self.m.rx_seen_ts[0] = time.monotonic()
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.cat.send(b"TX;"); self.m.handle_cat(None, self.radio, self.cat)
+                self.m.start_tx(self.radio, None, "test")
+            self.assertTrue(self.m.tx_lockout[0])
+            self.assertFalse(self.radio.tx)
+        self.assertEqual(self.radio.written().count(b"TX0;"), 1)
+        fresh = load_driver()                # restart
+        self.assertFalse(fresh.tx_lockout[0])
 
     def test_tcp_disconnect_and_replacement(self):
         for token in (None, 2):
@@ -731,6 +749,32 @@ class CatDuringTx(unittest.TestCase):
         finally: st.stop()
 
 
+class IfSynthesis(unittest.TestCase):
+    """The driver answers IF; from the radio's last IF, FA and MD replies (2.00x crashed sending long IF replies
+    while its controls were used during streaming). The reply must stay a valid 38-byte TS-480 IF answer."""
+    def test_if_built_from_latest_fa_and_md(self):
+        m = load_driver(); radio = FakeRadio(streaming=True); cat = FakeCat(); m.status[3] = True
+        self.addCleanup(radio.close)
+        for reply in (IF_REPLY, b"FA00007074000;", b"MD1;"):
+            m.handle_rx_audio(None, cat, None, reply)
+        before = radio.written()
+        cat.send(b"IF;"); m.handle_cat(None, radio, cat)
+        r = cat.replies().rsplit(b"MD1;", 1)[1]
+        self.assertEqual(len(r), 38)
+        self.assertEqual(r[2:13], b"00007074000")
+        self.assertEqual(r[28:30], b"01")          # P8 receiving, P9 LSB
+        self.assertEqual(radio.written(), before)   # answered locally, not sent to the radio
+
+    def test_forward_if_option_sends_poll_to_radio(self):
+        m = load_driver(forward_if=True); radio = FakeRadio(streaming=True); cat = FakeCat(); m.status[3] = True
+        self.addCleanup(radio.close)
+        for reply in (IF_REPLY, b"FA00007074000;", b"MD1;"):
+            m.handle_rx_audio(None, cat, None, reply)
+        m.rx_seen_ts[0] = time.monotonic()           # radio streaming: otherwise polls are answered from cache
+        cat.send(b"IF;"); m.handle_cat(None, radio, cat)
+        self.assertTrue(radio.written().endswith(b"IF;"))
+
+
 class RxParsing(unittest.TestCase):
     def test_audio_and_cat_reply_separated(self):
         m = load_driver(); cat = FakeCat(); m.status[3] = True
@@ -824,7 +868,7 @@ class RxParsing(unittest.TestCase):
         m.handle_rx_audio(None,cat,None,b"S\x81;")
         self.assertEqual(b"".join(m.buf),b"\x81")
 
-    def test_emergency_unkey_requires_explicit_rx_before_rekey(self):
+    def test_emergency_unkey_locks_out_until_restart(self):
         m=load_driver(); radio=FakeRadio(streaming=True); cat=FakeCat()
         self.addCleanup(radio.close)
         m.rx_seen_ts[0]=time.monotonic()
@@ -832,11 +876,14 @@ class RxParsing(unittest.TestCase):
         self.assertTrue(m.emergency_unkey(radio))
         self.assertTrue(m.tx_lockout[0])
         m.rx_seen_ts[0]=time.monotonic()
-        m.start_tx(radio,None,"test")
+        import contextlib, io
+        with contextlib.redirect_stderr(io.StringIO()):
+            m.start_tx(radio,None,"test")
         self.assertFalse(radio.tx)
         cat.send(b"RX;")
         m.handle_cat(None,radio,cat)
-        self.assertFalse(m.tx_lockout[0])
+        self.assertTrue(m.tx_lockout[0])
+        self.assertIn(b";RX;", radio.written())   # the un-key itself is still always sent
 
     def test_tcp_discards_stale_commands(self):
         m=load_driver()
@@ -864,6 +911,241 @@ class RxParsing(unittest.TestCase):
         m = load_driver(); cat = FakeCat(); m.status[3] = True
         m.handle_rx_audio(None, cat, None, b"UA2;")
         self.assertEqual(cat.replies(), b"")
+
+
+class CommandLine(unittest.TestCase):
+    """The checks __main__ runs before starting. None of the earlier tests went through them, so a check that
+    rejected the default TX rate (10473 > 115200 // 11) stopped every documented command line from starting."""
+    def check(self, *argv):
+        import contextlib, io
+        m = load_driver()
+        parser = m.build_parser()
+        with contextlib.redirect_stderr(io.StringIO()):
+            return m.validate_args(parser, parser.parse_args(list(argv)))
+
+    def test_defaults_and_documented_command_lines_start(self):
+        for argv in ([], ["--receive-only", "-v"],
+                     ["--receive-only", "--cat-tcp", "4542", "--json-status", "-v"],             # native app
+                     ["--receive-only", "--cat-tcp", "4542", "--json-status", "-v", "--rawlog", "x"],
+                     ["--receive-only", "--cat-tcp", "4542", "--rx-pcm-port", "50002", "--json-status"],  # TCI
+                     ["--serial-url", "socket://127.0.0.1:14532", "--receive-only", "--cat-tcp", "4542"],
+                     ["--stop-bits", "1", "--tx-rate", "11520"], ["--tx-gain", "2", "--reset-after-tx"]):
+            with self.subTest(argv=argv):
+                self.assertIsNotNone(self.check(*argv))
+
+    def test_vox_ptt_was_removed(self):
+        """Driver VOX keyed only on exact 64/191 block extremes and un-keyed CAT TX on every other block."""
+        with self.assertRaises(SystemExit):
+            self.check("--vox")
+        self.assertFalse(hasattr(load_driver(), "handle_vox"))
+
+    def test_default_tx_rate_matches_line_capacity(self):
+        m = load_driver()
+        self.assertEqual(self.check().tx_rate, m.max_tx_rate(2))
+        self.assertEqual(m.max_tx_rate(1), 11520)
+
+    def test_rates_beyond_line_capacity_are_rejected(self):
+        for argv in (["--tx-rate", "10474"], ["--stop-bits", "1", "--tx-rate", "11521"], ["--tx-rate", "49"],
+                     ["--rx-pcm-port", "50002"], ["--cat-tcp", "70000"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                self.check(*argv)
+
+    def test_entry_point_gets_past_validation_with_defaults(self):
+        """Run the real script as __main__: with defaults and with the documented receive-only command it must
+        pass validation and print its startup banner. The stub stops it at the banner, before main() opens any
+        serial port, PTY or audio device."""
+        import subprocess
+        for args in ([], ["--receive-only", "--cat-tcp", "4542", "--json-status", "-v"]):
+            stub = ("import builtins, runpy, sys, types\n"
+                    "sys.modules.setdefault('pyaudio', types.SimpleNamespace(paInt16=8, paInt8=16, PyAudio=None))\n"
+                    "real = builtins.print\n"
+                    "def banner(*a, **k):\n"
+                    "    real(*a, **k)\n"
+                    "    if a and 'Software TX duration limit' in str(a[0]): raise SystemExit(0)\n"
+                    "builtins.print = banner\n"
+                    f"sys.argv = [{DRIVER!r}] + {args!r}\n"
+                    f"runpy.run_path({DRIVER!r}, run_name='__main__')\n")
+            with self.subTest(args=args):
+                r = subprocess.run([sys.executable, "-c", stub], capture_output=True, text=True, timeout=60)
+                self.assertNotIn("error:", r.stderr)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("Software TX duration limit", r.stdout)
+
+
+class HamlibCompatibility(unittest.TestCase):
+    """Commands hamlib's Kenwood backend sends while polling (observed with rigctl 4.5.5, TS-480 model, against
+    this driver): receive-only mode must not reject the ones that do not transmit."""
+    def test_receive_only_forwards_vfo_and_filter_queries(self):
+        m = load_driver(receive_only=True); radio = FakeRadio(); cat = FakeCat()
+        self.addCleanup(radio.close)
+        for cmd in (b"FR0;", b"FT0;", b"FW;"):
+            cat.send(cmd); m.handle_cat(None, radio, cat)
+        self.assertEqual(radio.written(), b"FR0;FT0;FW;")
+        self.assertEqual(cat.replies(), b"")
+        for cmd in (b"FR1;", b"FT1;", b"FW0000;", b"TX;", b"TX1;"):
+            cat.send(cmd); m.handle_cat(None, radio, cat)
+        self.assertEqual(radio.written(), b"FR0;FT0;FW;")
+        self.assertEqual(cat.replies(), b"?;" * 5)
+        self.assertFalse(radio.tx)
+
+    def test_refused_ptt_is_answered_not_left_to_time_out(self):
+        for opts in (dict(rx_pcm_port=50002, receive_only=True), {}):
+            with self.subTest(opts=opts):
+                m = load_driver(**opts); radio = FakeRadio(streaming=True); cat = FakeCat()
+                self.addCleanup(radio.close)
+                m.tx_lockout[0] = True
+                for cmd in (b"TX;", b"KY TEST;"):
+                    cat.send(cmd); m.handle_cat(None, radio, cat)
+                self.assertEqual(cat.replies(), b"?;?;")
+                self.assertNotIn(b"TX", radio.written())
+                self.assertFalse(radio.tx)
+
+    def test_tcp_cat_port_cannot_be_bound_twice(self):
+        """On Windows SO_REUSEADDR let a second process bind the same port and take over CAT/PTT connections."""
+        import socket
+        m = load_driver()
+        probe = socket.socket(); probe.bind(("127.0.0.1", 0)); port = probe.getsockname()[1]; probe.close()
+        cat = m.TcpCat(port)
+        self.addCleanup(cat.shutdown)
+        other = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(other.close)
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        with self.assertRaises(OSError):
+            other.bind(("127.0.0.1", port))
+
+
+class BoundedDrain(unittest.TestCase):
+    """ser.flush() (tcdrain) has no timeout on macOS/Linux; a wedged adapter must not hang the only writer."""
+    class Port:
+        def __init__(self, queued, rate):
+            self.queued, self.rate, self.flushed = queued, rate, 0
+        @property
+        def out_waiting(self):
+            self.queued = max(0, self.queued - self.rate); return self.queued
+        def flush(self):
+            if self.queued: raise AssertionError("tcdrain would block: queue not empty")
+            self.flushed += 1
+
+    def test_draining_port_completes_without_tcdrain(self):
+        """tcdrain hangs on macOS (CPython #97001) and stalled for seconds on a CH340 (trusdx-mac-audio-bridge
+        0.3.0): once out_waiting is 0 the driver must not call it."""
+        m = load_driver(); port = self.Port(5000, 50)
+        m.drain(port)
+        self.assertEqual((port.queued, port.flushed), (0, 0))
+
+    def test_stalled_port_raises_instead_of_hanging(self):
+        m = load_driver(); port = self.Port(5000, 0)
+        t0 = time.monotonic()
+        with self.assertRaises(m.serial.SerialTimeoutException):
+            m.drain(port, stall=0.2)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(port.flushed, 0)
+
+    def test_stalled_unkey_leaves_tx_uncertain_for_emergency_recovery(self):
+        m = load_driver(); m.DRAIN_STALL_SECONDS = 0.2
+        port = self.Port(5000, 0); port.write = lambda d: len(d)
+        m.status[0] = True; m.tx_may_be_keyed[0] = True; m.tx_started_at[0] = time.monotonic()
+        with self.assertRaises(m.serial.SerialTimeoutException):
+            m.stop_tx(port, None, "test")
+        self.assertTrue(m.tx_may_be_keyed[0])   # teardown's emergency_unkey will retry and lock out
+
+    def test_ports_without_out_waiting_use_flush(self):
+        m = load_driver(); radio = FakeRadio(); self.addCleanup(radio.close)
+        m.drain(radio)                          # FakeRadio / socket:// have no out_waiting
+
+
+class NgFirmwareProfile(unittest.TestCase):
+    """DL2MAN nG operating guide, section 9: TX audio is consumed at 4807.69 B/s and anything faster is discarded
+    ("pitch too high, waterfall stretched, no decode"); audio starts at the first byte >= 0x80 (no US); start with
+    ~150 ms of 0x80 keeping the wire lead ~40 ms; end with ~60 ms of 0x80, then ';' 'RX;' 'UA2;'; 8N1."""
+    def check(self, *argv):
+        import contextlib, io
+        m = load_driver(); parser = m.build_parser()
+        with contextlib.redirect_stderr(io.StringIO()):
+            return m.validate_args(parser, parser.parse_args(list(argv)))
+
+    def test_profile_defaults_and_overrides(self):
+        a = self.check("--firmware", "ng")
+        self.assertEqual((a.tx_rate, a.stop_bits), (4808, 1))
+        b = self.check()
+        self.assertEqual((b.firmware, b.tx_rate, b.stop_bits), ("2.00x", 10473, 2))
+        c = self.check("--firmware", "ng", "--stop-bits", "2")
+        self.assertEqual((c.tx_rate, c.stop_bits), (4808, 2))
+        with self.assertRaises(SystemExit):
+            self.check("--firmware", "ng", "--tx-rate", "10473")
+        self.assertEqual(self.check("--firmware", "ng", "--receive-only", "--tx-rate", "10473").tx_rate, 10473)
+
+    def test_ng_key_has_no_us_marker_and_paced_lead_in(self):
+        m = load_driver(firmware="ng"); radio = FakeRadio(streaming=True); self.addCleanup(radio.close)
+        m.audio_tx_rate = m.config["tx_rate"]
+        m.rx_seen_ts[0] = time.monotonic()
+        m.start_tx(radio, None, "test")
+        self.assertTrue(radio.tx)
+        w = radio.written()
+        after = w.split(b"TX0;", 1)[1]
+        self.assertNotIn(b"US", after)
+        self.assertEqual(set(after), {0x80})
+        self.assertGreaterEqual(len(after) / 4808, 0.150)           # >= 150 ms of lead-in silence
+        writes = [(t, d) for t, d in radio.log if d and set(d) == {0x80}]
+        first = len(writes[0][1]) / 4808
+        self.assertLessEqual(first, 0.065)                            # wire lead ~40-60 ms, not 150 ms at once
+        self.assertGreaterEqual(writes[-1][0] - writes[0][0], 0.09)   # the rest is paced in real time
+        m.stop_tx(radio, None, "test")
+
+    def test_ng_unkey_tail_then_rx_without_quiet_gap(self):
+        m = load_driver(firmware="ng"); radio = FakeRadio(streaming=True); self.addCleanup(radio.close)
+        m.audio_tx_rate = m.config["tx_rate"]
+        m.rx_seen_ts[0] = time.monotonic()
+        m.start_tx(radio, None, "test")
+        mark = len(radio.log)
+        t0 = time.perf_counter()
+        m.stop_tx(radio, None, "test")
+        self.assertLess(time.perf_counter() - t0, 0.15)               # no 200 ms + 100 ms 2.00x waits
+        tail = b"".join(d for _, d in radio.log[mark:])
+        n = 4808 * 60 // 1000
+        self.assertTrue(tail.startswith(bytes([0x80]) * n + b";RX;"), tail[:20])
+        self.assertIn(b";UA2;", tail)
+        self.assertFalse(radio.tx)
+
+    def test_legacy_profile_unchanged(self):
+        m = load_driver(); radio = FakeRadio(streaming=True); self.addCleanup(radio.close)
+        m.rx_seen_ts[0] = time.monotonic()
+        m.start_tx(radio, None, "test")
+        self.assertIn(b"TX0;US", radio.written())
+
+
+class MacSerialPorts(unittest.TestCase):
+    def test_duplicate_ch340_driver_is_explained(self):
+        from unittest.mock import patch
+        m = load_driver()
+        ports = [types.SimpleNamespace(device="/dev/cu.usbserial-1420", description="USB Serial", vid=0x1A86),
+                 types.SimpleNamespace(device="/dev/cu.wchusbserial1420", description="USB2.0-Serial", vid=0x1A86)]
+        with patch.object(m.serial.tools.list_ports, "comports", return_value=ports), patch.object(m, "platform", "darwin"):
+            with self.assertRaises(ValueError) as e:
+                m.select_radio_port("USB Serial")
+        self.assertIn("WCH", str(e.exception))
+
+
+class IdlePolling(unittest.TestCase):
+    def test_writer_polls_slower_only_when_no_tx_is_possible(self):
+        m = load_driver()
+        radio = FakeRadio(streaming=True); self.addCleanup(radio.close)
+        sleeps = []
+        real_sleep = time.sleep
+        def fake_sleep(s):
+            sleeps.append(s)
+            if len(sleeps) >= 3: m.status[2] = False
+            real_sleep(0)
+        m.status[2] = True; m.RUN_GEN[0] += 1
+        from unittest.mock import patch
+        with patch.object(m.time, "sleep", fake_sleep):
+            m.transmit_audio_via_serial(None, radio, FakeCat(), m.RUN_GEN[0])
+        self.assertEqual(set(sleeps), {m.IDLE_POLL_SECONDS})
+        self.assertLessEqual(m.IDLE_POLL_SECONDS, 0.01)
+        sleeps.clear(); m.status[2] = True; m.tx_may_be_keyed[0] = True; m.RUN_GEN[0] += 1
+        with patch.object(m.time, "sleep", fake_sleep), patch.object(m, "check_tx_watchdog", lambda *a: False):
+            m.transmit_audio_via_serial(None, radio, FakeCat(), m.RUN_GEN[0])
+        self.assertEqual(set(sleeps), {0.001})
 
 
 if __name__ == "__main__":

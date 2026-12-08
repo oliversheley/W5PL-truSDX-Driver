@@ -42,7 +42,7 @@ The recording must be mono 16-bit PCM. Reports duration, RMS level excluding DC,
 The upstream Linux raw-serial bridge now binds 127.0.0.1 by default. Prefer an authenticated SSH tunnel to the radio host (which can itself be reached over WireGuard). Example after verifying the actual radio serial port and disabling transmit:
 
     # radio host
-    python3 linux/trusdx-netbridge.py --rts-low
+    python3 linux/trusdx-netbridge.py
     # Mac, replace the host with your configured SSH host
     ssh -N -L 14532:127.0.0.1:4532 user@radio-host
     # Mac, separate terminal

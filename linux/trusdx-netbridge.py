@@ -11,7 +11,8 @@ laptop asleep, driver killed), the bridge un-keys the radio itself (200 ms quiet
 rest of that transmission until the driver sends its own ;RX;.
 
 The serial port stays open while the bridge runs (opening it can restart the radio), with the same settings as the
-driver: 115200 baud, 2 stop bits (even TX byte pacing), DTR/RTS as pyserial sets them (or --rts-low).
+driver: 115200 baud, 2 stop bits (even TX byte pacing), DTR high and RTS low (DL2MAN CAT spec: RTS low in receive;
+RTS high may key the radio).
 """
 import argparse, datetime, re, socket, threading, time, sys, math
 import serial, serial.tools.list_ports
@@ -23,7 +24,7 @@ p.add_argument("--allow-network", action="store_true", help="explicitly permit n
 p.add_argument("--max-tx-seconds", type=float, default=150.0, help="host-side software TX watchdog limit")
 p.add_argument("--device", default="", help="serial device (default: the first CH340 1a86:7523, i.e. the (tr)uSDX)")
 p.add_argument("--stop-bits", type=int, choices=[1, 2], default=2, help="serial stop bits (match the driver's --stop-bits)")
-p.add_argument("--rts-low", action="store_true", help="hold RTS low (DL2MAN CAT spec); default: pyserial default (both high)")
+p.add_argument("--rts-low", action="store_true", help="compatibility option; RTS is now always held low (DL2MAN CAT spec)")
 p.add_argument("--stall", type=float, default=1.5, help="un-key if TX audio from the laptop stops for this many seconds")
 p.add_argument("-v", "--verbose", action="store_true", help="log every client connect/TX state change")
 a = p.parse_args()
@@ -35,6 +36,9 @@ if not all(math.isfinite(v) and v > 0 for v in (a.stall, a.max_tx_seconds)):
 def log(msg): print(f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M:%S} {msg}", flush=True)
 
 lock = threading.Lock()
+# Serializes every write to the radio. The watchdog, the client thread and the stop handler all write; without this
+# a safety ;RX; could land in the middle of a forwarded command or TX audio block and be ignored by the radio.
+wlock = threading.Lock()
 st = {"ser": None, "client": None, "tx": False, "last_in": 0.0, "mute": False, "tail": b"", "hold": b"", "gap_until": 0.0}
 
 def find_device():
@@ -49,8 +53,9 @@ def unkey(why):
     st["tx"] = False; st["hold"] = b""
     if ser is None: return
     try:
-        time.sleep(0.2); ser.write(b";RX;"); ser.flush()
-        time.sleep(0.1); ser.write(b";UA2;"); ser.flush()
+        with wlock:
+            time.sleep(0.2); ser.write(b";RX;"); ser.flush()
+            time.sleep(0.1); ser.write(b";UA2;"); ser.flush()
         log(f"SAFETY: un-keyed the radio ({why})")
     except Exception as e:
         log(f"SAFETY: un-key failed ({e})")
@@ -80,11 +85,11 @@ def serial_loop():
             ser = serial.Serial(None, 115200, timeout=0.05, write_timeout=2,
                                 stopbits=serial.STOPBITS_TWO if a.stop_bits == 2 else serial.STOPBITS_ONE, exclusive=True)
             ser.port = dev
-            if a.rts_low: ser.dtr = True; ser.rts = False
+            ser.dtr = True; ser.rts = False   # never deliberately assert RTS: it may key the radio
             ser.open()
         except Exception as e:
             log(f"cannot open {dev}: {e}"); time.sleep(3); continue
-        log(f"radio port {dev} open (115200, {a.stop_bits} stop bits{', RTS low' if a.rts_low else ''})")
+        log(f"radio port {dev} open (115200, {a.stop_bits} stop bits, DTR high, RTS low)")
         with lock: st["ser"] = ser
         last_rx = time.monotonic(); quiet = False
         try:
@@ -145,7 +150,8 @@ def client_loop(c, addr):
                         st["freq"] = f; log(f"laptop set frequency {int(f) / 1e6:.3f} MHz")
             ser = st["ser"]
         if ser is None: continue
-        try: forward(ser, d, was_tx)
+        try:
+            with wlock: forward(ser, d, was_tx)
         except Exception as e: log(f"write to radio failed ({e})")
     if st["client"] is c: drop_client("connection closed")
 
@@ -199,7 +205,8 @@ def watchdog():
                     log("radio streaming again after the safety un-key"); st["retry_at"] = 0
                 elif time.monotonic() >= st["retry_at"]:
                     try:
-                        st["ser"].write(b";RX;"); st["ser"].flush(); time.sleep(0.1); st["ser"].write(b";UA2;"); st["ser"].flush()
+                        with wlock:
+                            st["ser"].write(b";RX;"); st["ser"].flush(); time.sleep(0.1); st["ser"].write(b";UA2;"); st["ser"].flush()
                         log(f"radio still silent after the safety un-key: repeated ;RX; ;UA2;")
                     except Exception as e: log(f"repeat un-key failed ({e})")
                     st["retry_gap"] = min(st["retry_gap"] * 2, 8.0); st["retry_at"] = time.monotonic() + st["retry_gap"]

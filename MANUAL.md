@@ -47,7 +47,7 @@ sound card for audio. This driver sits in between:
   cable, which WSJT-X records from.
 - **Transmit audio:** WSJT-X plays into the virtual audio cable. The driver records it and streams it to the radio at
   10473 samples/s while it is keyed, evenly spaced (2 stop bits per byte).
-- **PTT:** WSJT-X keys the radio by CAT (recommended). RTS/DTR (Windows, COM8) and VOX (Linux) also work.
+- **PTT:** WSJT-X keys the radio by CAT (recommended). RTS/DTR (Windows, COM8) also works.
 
 No audio cables or external sound card are needed: a laptop, the (tr)uSDX, a USB cable and an antenna.
 
@@ -97,6 +97,22 @@ You need:
 > width can't be set over CAT on this firmware; frequency and mode can, and WSJT-X does that safely.
 
 The driver turns the radio's speaker off while it runs (use `--unmute` to keep it on).
+
+### 3.1 Firmware nG (experimental, not yet tested on air)
+
+DL2MAN's rewritten **nG** firmware keeps the same receive streaming but changes transmit (nG operating guide,
+section 9, dl2man.de/ng). Start the driver with **`--firmware ng`**, for example `./trusdx.sh --firmware ng`.
+
+- **Transmit audio rate:** nG plays transmit audio at 4807.69 samples/s and discards anything faster; the guide
+  lists "pitch too high, waterfall stretched, no decode" as the symptom. `--firmware ng` sends 4808 S/s (the 2.00x
+  default of 10473 is refused) with 8N1, starts each transmission with about 160 ms of silence, keeps the wire
+  lead near 40–60 ms, and ends with 60 ms of silence followed by `;RX;` and `;UA2;`.
+- **Keep transmit audio below about 2300 Hz.** At 4808 S/s nothing above 2404 Hz can be sent, so set WSJT-X's TX
+  audio offset (the red marker) below about 2300 Hz. Receive is unaffected.
+- **AGC:** the guide recommends AGC = **DIGI** for digital modes; set it in the radio's menu.
+- **BAND menu after a CAT frequency change** can show the band last chosen by hand. The guide calls this a known
+  display error: the relays and transmit settings follow the real frequency.
+- The firmware version is shown under menu **5.1 FW**; note it when reporting results.
 
 ---
 
@@ -163,8 +179,9 @@ Works on Intel and Apple Silicon Macs. Everything except BlackHole and PortAudio
    `./trusdx.sh`. The first time, macOS may block the double-click: right-click → **Open** → **Open**.
 6. When it shows **`(tr)uSDX driver OK!`**, start WSJT-X (section 5: Serial Port **`/tmp/trusdx`**).
 
-Leave the Terminal window open while operating. To stop the driver, close the window. **Ctrl+C restarts it** rather
-than stopping it. Starting it again stops a copy that's already running.
+Leave the Terminal window open while operating. To stop the driver, press **Ctrl+C** and wait for it to exit (it
+un-keys the radio first). If a copy is already running, `./trusdx.sh` refuses to start a second one; stop the first
+with Ctrl+C in its window.
 
 ### 4.4 Linux
 
@@ -203,7 +220,7 @@ than stopping it. Starting it again stops a copy that's already running.
 If the driver's audio doesn't reach WSJT-X, open **pavucontrol** while the driver runs: on the *Playback* tab set the
 driver (python3) to **TRUSDX**, and on the *Recording* tab set it to **Monitor of TRUSDX**.
 
-On Linux, **VOX** PTT is also available (`./trusdx.sh --vox`), but CAT PTT is recommended.
+The driver no longer offers VOX PTT (`--vox` was removed): use CAT PTT.
 
 ---
 
@@ -220,7 +237,7 @@ Start the driver first and wait for `(tr)uSDX driver OK!`, then start WSJT-X.
 | Baud Rate | 115200 | 115200 | 115200 | 115200 |
 | Data Bits / Stop Bits / Handshake | Default | Default | Default | Default |
 | Poll Interval | **2–5 s** (any works) | same | same | same |
-| **PTT Method** | **CAT** (RTS/DTR also works) | **CAT** | **CAT** | **CAT** (or VOX) |
+| **PTT Method** | **CAT** (RTS/DTR also works) | **CAT** | **CAT** | **CAT** |
 | **Mode** | **USB** | USB | USB | USB |
 | Split Operation | None | None | None | None |
 | Force Control Lines (DTR / RTS) | **Low / Low** (see below) | **blank** | **blank** | **blank** |
@@ -348,6 +365,12 @@ radio back to USB (power-cycle it if it's frozen) and it carries on.
 When the driver stops or restarts while transmitting (Ctrl+C, a radio reconnect), it un-keys the radio first. Closing
 the window may end it too abruptly for that, so stop transmitting in WSJT-X before closing the driver.
 
+**Transmit lockout.** If a transmission is cut short for safety (longer than `--max-tx-seconds`, default 150 s; the
+CAT client disconnecting; the radio leaving TX audio mode; an optional duty-cycle or clipping limit; or a reconnect
+while the radio may have been transmitting), the driver un-keys the radio and refuses to transmit again until it is
+restarted. WSJT-X then reports a PTT error. Check the radio is receiving (switch it off if in doubt), find the cause,
+then stop the driver with Ctrl+C and start it again.
+
 ---
 
 ## 8. Setting the receive level
@@ -392,10 +415,10 @@ run the `.exe` from a command prompt).
 | `--tx-audio NAME` | Audio device the driver **records transmit audio from** (the app plays into it). |
 | `--alsa` | (Linux launcher `trusdx.sh` only) Use the ALSA loopback even when PulseAudio/PipeWire runs. |
 | `--no-rtsdtr` | (Windows) Ignore RTS/DTR on COM8 as PTT. **Recommended when every program uses CAT PTT**: otherwise a program that opens COM8 with DTR/RTS high keys the radio. |
-| `--vox` | (Linux) Key the radio when transmit audio arrives (VOX PTT). |
-| `--tx-rate N` | Transmit audio sample rate sent to the radio (default **10473**, what the link carries with 2 stop bits). |
-| `--stop-bits 1\|2` | Serial stop bits to the radio (default **2**: the link spaces the transmit audio evenly). `1` is the factory setting, for comparison only: with 1 stop bit, 11520 S/s fills the link and can leave the radio stuck keyed or rebooting, and lower rates sound garbled. |
-| `--rts-low` | Hold **RTS low** (and DTR high) on the radio's USB port, as DL2MAN's CAT spec describes. Default: both lines high, which has always worked. Tested 2026-11-08: no difference in operation. |
+| `--firmware 2.00x\|ng` | Radio firmware family (default **2.00x**). `ng` selects the nG transmit format (section 3.1) and the 4808 S/s / 8N1 defaults. |
+| `--tx-rate N` | Transmit audio sample rate sent to the radio (default **10473** on 2.00x, what the link carries with 2 stop bits; **4808** on nG). |
+| `--stop-bits 1\|2` | Serial stop bits to the radio (default **2** on 2.00x: the link spaces the transmit audio evenly; **1** on nG). `1` is the factory setting, for comparison only: with 1 stop bit, 11520 S/s fills the link and can leave the radio stuck keyed or rebooting, and lower rates sound garbled. |
+| `--rts-low` | Compatibility option, no longer needed: the driver and the network bridge now always open the radio's USB port with **DTR high and RTS low**, as DL2MAN's CAT spec describes (RTS high may key the radio). |
 | `--serial-url URL` | Use a radio plugged into another computer that runs the network bridge, for example `socket://pi-ticulum.local:4532` (section 11.1). Stop bits and RTS are then set on the bridge. |
 | `--net-buffer MS` | With `--serial-url`: transmit audio queued ahead, so network delays never leave a gap (default **200** ms; it delays your transmit audio by the same amount). |
 | `--tx-gain X` | Scale the transmit audio before it goes to the radio (default **1**; `2` = +6 dB). Only helps when the app's audio arrives too quiet and TX Drive is below 8; louder audio clips at full scale and distorts. With `-v`, the driver logs each transmission's level, e.g. `TX audio peak 95% of full scale, 0 of 144001 samples clipped`: raise the gain only until the peak is just under 100%. Tested 2026-11-10 (TX Drive 7, WSJT-X peak 63%): gain 1.5 gave a 95% peak and +1.5 dB median on 38 PSK Reporter receivers; gain 2 clipped 38% of samples and was 2 dB *worse*. For low power, check TX Drive (menu 3.3) and the app's Pwr slider first. |

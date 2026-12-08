@@ -50,3 +50,20 @@ Test USB reconnect and repeat RX-only reception. Record firmware identity and sa
 ## Verification
 
 The phase 4 parser/recovery commit 7a7824d passed the macOS, Windows and Linux workflow [47973289220](https://github.com/oliversheley/W5PL-truSDX-Driver/actions/runs/47973289220). The subsequent rate-diagnostics commit has additional tests; see current CI for results. The tests are simulated or loopback and do not establish actual nG behavior.
+
+## Update: nG operating guide and further bench reports (2026-12-07)
+
+- [DL2MAN nG guide, section 9](https://dl2man.de/ng): 115200 8N1; RX 7812.5 B/s unsigned 8-bit; **TX consumed at
+  4807.69 B/s, surplus discarded** (resample to 4808 Hz, nothing above 2404 Hz); TX audio starts at the first byte
+  ≥ 0x80 (no `US`); start with ~150 ms of 0x80, keep the wire lead ~40 ms in 10–20 ms blocks, end with ~60 ms of
+  0x80 then `;` `RX;` `UA2;`; `;` in TX audio maps to 0x3A, and in RX the firmware shifts 0x3B to 0x3C; new
+  `AG0nn;`/`GTn;` (no answer). Changelog: nG0.244 sends nothing unrequested after power-on; nG0.246 ends every reply
+  with `;`. The driver's `--firmware ng` profile implements this; it is not yet tested on air.
+- The 7825 Hz on the legacy page disagrees with the nG guide (7812.5), a bench measurement on 2.x (7812.3, sdroxide
+  PR 498) and other drivers (7812.5). The 7812 default stays (64 ppm from 7812.5, absorbed by the buffers).
+- [sdroxide PR 498](https://github.com/dividebysandwich/sdroxide/pull/498) bench on 2.x: opening the port resets the
+  radio and toggling DTR resets it again (DTR is wired to the processor reset). The driver holds DTR high and never
+  toggles it; each reconnect still resets the radio, which the 3 s startup wait covers.
+- macOS: tcdrain is known to hang (CPython issue 97001) and multi-second tcdrain stalls were measured with this
+  radio ([trusdx-mac-audio-bridge 0.3.0](https://github.com/jasiek/trusdx-mac-audio-bridge/releases/tag/v0.3.0)).
+  The driver's drain no longer calls tcdrain once the output queue is empty.
