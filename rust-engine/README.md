@@ -37,6 +37,11 @@ Without `--tx` the engine is receive-only, as before. With it, WSJT-X's TCI clie
   possible signal, dial to dial + 2404 Hz, lies inside an Amateur Extra data segment (47 CFR 97.305(c) with 97.301(b),
   Region 2): 160 m, 3.500-3.600, 7.000-7.125, 30 m, 14.000-14.150, 18.068-18.110, 21.000-21.200, 24.890-24.930,
   28.000-28.300 MHz. 60 m is refused (channelised rules not modelled). Only `extra` is implemented.
+- **Frequency override:** `--tx --allow-any-frequency` (instead of `--license`) switches the frequency check off
+  completely: any dial the radio reports, including phone segments and 60 m. Staying within your privileges is then
+  the control operator's responsibility, as it always is under Part 97, and the override is there for cases such as
+  emergency communications (47 CFR 97.403). The startup banner says so, and every transmission made with it is
+  logged with its dial. Everything else below still applies.
 - **Safety breaker:** keying needs live receive audio. A transmission longer than `--max-tx-seconds` (default 150,
   enough for WSPR), the TCI client disconnecting, or a radio write failure un-keys the radio and locks transmit out
   until the engine is restarted; WSJT-X's routine un-key does not clear it. Ctrl+C while transmitting un-keys first.

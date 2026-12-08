@@ -2,7 +2,7 @@
 use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread, time::{Duration,Instant}};
 use std::collections::VecDeque;
 use trusdx_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
-    safety::{Safety,RadioState},sim::SimRadio,tx::{self,License,TxPacer,Downsampler,NG_TX_HZ}};
+    safety::{Safety,RadioState},sim::SimRadio,tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ}};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
 type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
 const BLOCK:usize=960;
@@ -18,14 +18,14 @@ const RATE_GAIN:f64=2.0;        // ppm per sample of queue error
 const ERROR_SMOOTHING:f64=0.05; // per 20 ms frame
 /// Transmit state shared by the TCI session (requests, audio) and the radio worker (decides, keys, paces).
 struct TxShared {
-    license:Option<License>, safety:Safety, key_req:Option<bool>, keyed:bool, refused:Option<String>,
+    policy:Option<TxPolicy>, safety:Safety, key_req:Option<bool>, keyed:bool, refused:Option<String>,
     queue:VecDeque<u8>, client:Option<u64>, underrun_bytes:u64, dropped_bytes:u64, transmissions:u64,
     /// When the worker asked the radio for its dial before keying; keying waits for an FA reply newer than this.
     dial_asked:Option<Instant>,
 }
 impl TxShared {
-    fn new(license:Option<License>,max_tx:Duration)->Self {
-        Self{license,safety:Safety::new(license.is_none(),max_tx),key_req:None,keyed:false,refused:None,
+    fn new(policy:Option<TxPolicy>,max_tx:Duration)->Self {
+        Self{policy,safety:Safety::new(policy.is_none(),max_tx),key_req:None,keyed:false,refused:None,
             queue:VecDeque::new(),client:None,underrun_bytes:0,dropped_bytes:0,transmissions:0,dial_asked:None}
     }
 }
@@ -35,7 +35,7 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
 impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
-    fn with_tx(license:Option<License>,max_tx:Duration)->Self { Self {tx:TxShared::new(license,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None} }
+    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
     }
@@ -61,10 +61,10 @@ impl Rx {
     }
 }
 struct Options { port:Option<String>, simulate:bool, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64>, capture:Option<String>, stop_bits:u8,
-    tx:bool, license:Option<License>, max_tx:u64 }
+    tx:bool, license:Option<License>, any_frequency:bool, max_tx:u64 }
 fn parse(args:impl Iterator<Item=String>)->Result<Options> {
     let mut o=Options {port:None,simulate:false,hz:0,rate:7812,listen:50001,framing:Framing::Strict,seconds:None,capture:None,stop_bits:1,
-        tx:false,license:None,max_tx:150};
+        tx:false,license:None,any_frequency:false,max_tx:150};
     let mut it=args;
     while let Some(key)=it.next() {
         match key.as_str() {
@@ -80,6 +80,7 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
             "--capture"=>o.capture=Some(it.next().ok_or("missing capture path")?),
             "--tx"=>o.tx=true,
             "--license"=>o.license=Some(License::parse(&it.next().ok_or("missing licence class")?).ok_or("--license: only 'extra' is implemented")?),
+            "--allow-any-frequency"=>o.any_frequency=true,
             "--max-tx-seconds"=>o.max_tx=it.next().ok_or("missing seconds")?.parse()?,
             _=>return Err(format!("unknown argument {key}").into()),
         }
@@ -88,7 +89,10 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
         !(7000..=9000).contains(&o.rate) || o.listen==0 || o.seconds==Some(0) || !matches!(o.stop_bits,1|2) || (o.simulate && o.capture.is_some()) {
         return Err("choose exactly one of --simulate or --port DEVICE, provide --dial-hz, valid RX rate and port".into());
     }
-    if o.tx && o.license.is_none() { return Err("--tx needs --license CLASS: transmit is checked against your licence's data segments".into()); }
+    if o.tx && o.license.is_none() && !o.any_frequency {
+        return Err("--tx needs --license CLASS (checked against its data segments) or --allow-any-frequency".into());
+    }
+    if o.any_frequency && !o.tx { return Err("--allow-any-frequency only applies with --tx".into()); }
     if !o.tx { o.license=None; }
     if !(1..=300).contains(&o.max_tx) { return Err("--max-tx-seconds must be 1-300 (a WSPR transmission is ~111 s)".into()); }
     Ok(o)
@@ -227,7 +231,7 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
         if request!=Some(true) { return (Vec::new(),None); }
         // The licence check must use the dial the radio reports now, not a cached one (the knob may have
         // moved): ask, and key only on an FA reply that arrived after the question.
-        if rx.tx.license.is_some() {
+        if matches!(rx.tx.policy,Some(TxPolicy::Segments(_))) {
             match rx.tx.dial_asked {
                 None=>{ rx.tx.dial_asked=Some(Instant::now()); rx.tx.key_req=Some(true); return (b";FA;".to_vec(),None); },
                 Some(asked) if !rx.dial_at.is_some_and(|t|t>asked)=>{
@@ -239,10 +243,9 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
                 Some(_)=>{ rx.tx.dial_asked=None; },
             }
         }
-        let reason=match (rx.tx.license,rx.radio_hz) {
-            (None,_)=>Some("transmit is disabled (start with --tx --license CLASS)".to_string()),
-            (_,None)=>Some("the radio has not reported its dial frequency".to_string()),
-            (Some(l),Some(hz))=>tx::tx_allowed(l,hz).err(),
+        let reason=match rx.tx.policy {
+            None=>Some("transmit is disabled (start with --tx)".to_string()),
+            Some(p)=>p.check(rx.radio_hz).err(),
         }.or_else(|| match rx.tx.safety.state {
             RadioState::Receiving=>None,
             RadioState::LockedOut|RadioState::TxUncertain=>Some("transmit is locked out after a safety trip: check the radio, then restart the engine".to_string()),
@@ -250,6 +253,10 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
         });
         let client=rx.tx.client;
         if reason.is_none() && rx.tx.safety.request_tx(now,client.unwrap_or(0)) {
+            if rx.tx.policy==Some(TxPolicy::AnyFrequency) {   // every such transmission is on record
+                eprintln!("NOTICE: transmitting at {} with frequency checks disabled (--allow-any-frequency): the control operator is responsible",
+                    rx.radio_hz.map_or("an unreported dial".to_string(),|h|format!("{h} Hz")));
+            }
             let (p,bytes)=TxPacer::key(now);
             *pacer=Some(p);
             rx.tx.safety.key_write_completed();
@@ -338,7 +345,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,sessi
     let mut s=Session::new(hz);
     {
         let mut rx=shared.lock().unwrap(); rx.set_streaming(false); if let Some(r)=rx.radio_hz { s.hz=r; }
-        s.tx_enabled=rx.tx.license.is_some(); rx.tx.client=Some(session_id);
+        s.tx_enabled=rx.tx.policy.is_some(); rx.tx.client=Some(session_id);
     }
     let mut pending_tune:Option<(u64,Instant)>=None;
     let mut pending_ptt:Option<(bool,Instant)>=None;
@@ -438,7 +445,8 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,sessi
 fn run(o:Options)->Result<()> {
     let listener=TcpListener::bind(("127.0.0.1",o.listen))?;
     listener.set_nonblocking(true)?;
-    let shared=Arc::new(Mutex::new(Rx::with_tx(o.license,Duration::from_secs(o.max_tx))));
+    let policy=if !o.tx { None } else if o.any_frequency { Some(TxPolicy::AnyFrequency) } else { o.license.map(TxPolicy::Segments) };
+    let shared=Arc::new(Mutex::new(Rx::with_tx(policy,Duration::from_secs(o.max_tx))));
     let engine_start=Instant::now();
     let stop=Arc::new(AtomicBool::new(false));
     let sig=stop.clone();
@@ -455,7 +463,10 @@ fn run(o:Options)->Result<()> {
         result
     });
     println!("TCI engine: ws://127.0.0.1:{}; starting dial {} Hz; {}; {}",o.listen,o.hz,if o.simulate {"SIMULATED nG RADIO"} else {"PHYSICAL RADIO"},
-        match o.license { Some(l)=>format!("TRANSMIT ENABLED for {l:?} data segments, {} s limit (nG firmware format)",o.max_tx), None=>"receive only".into() });
+        match policy {
+            Some(TxPolicy::Segments(l))=>format!("TRANSMIT ENABLED for {l:?} data segments, {} s limit (nG firmware format)",o.max_tx),
+            Some(TxPolicy::AnyFrequency)=>format!("TRANSMIT ENABLED ON ANY FREQUENCY (--allow-any-frequency): no band or segment check; the control operator is responsible; {} s limit",o.max_tx),
+            None=>"receive only".into() });
     let started=Instant::now();
     let status_shared=shared.clone(); let status_stop=stop.clone();
     let status_worker=thread::spawn(move|| {
@@ -501,7 +512,7 @@ fn main()->Result<()> {
         return Ok(());
     }
     if args.is_empty() || args==["--help"] {
-        println!("Experimental (tr)uSDX nG TCI engine. Receive only unless --tx is given.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--capture NEWFILE]\n       [--tx --license extra [--max-tx-seconds 150]]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nTransmit uses the nG firmware format and only inside your licence's data segments. A safety trip locks TX out\nuntil restart. Software is not a hardware interlock. Ctrl+C stops.");
+        println!("Experimental (tr)uSDX nG TCI engine. Receive only unless --tx is given.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--capture NEWFILE]\n       [--tx (--license extra | --allow-any-frequency) [--max-tx-seconds 150]]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nTransmit uses the nG firmware format and only inside your licence's data segments, unless\n--allow-any-frequency (no frequency check; the control operator is responsible). A safety trip locks TX out\nuntil restart. Software is not a hardware interlock. Ctrl+C stops.");
         return Ok(());
     }
     run(parse(args.into_iter())?)
@@ -571,6 +582,15 @@ mod tests {
         let _=client.close(None);
         assert!(server.join().unwrap().is_ok());
         assert!(heard);
+    }
+    #[test] fn transmit_options() {
+        assert!(parse(args(&["--simulate","--dial-hz","7038600","--tx"])).is_err());                       // needs a policy
+        assert!(parse(args(&["--simulate","--dial-hz","7038600","--allow-any-frequency"])).is_err());      // only with --tx
+        let any=parse(args(&["--simulate","--dial-hz","7038600","--tx","--allow-any-frequency"])).unwrap();
+        assert!(any.tx && any.any_frequency && any.license.is_none());
+        let seg=parse(args(&["--simulate","--dial-hz","7038600","--tx","--license","extra"])).unwrap();
+        assert_eq!(seg.license,Some(License::Extra));
+        assert!(parse(args(&["--simulate","--dial-hz","7038600","--tx","--license","general"])).is_err());
     }
     #[test] fn fa_reply_parsing_and_tune_command() {
         assert_eq!(fa_hz(b"FA00014074000;"),Some(14_074_000));
@@ -731,8 +751,9 @@ mod tx_end_to_end {
     type Ws=tungstenite::WebSocket<TcpStream>;
     struct Station { shared:Arc<Mutex<Rx>>, stop:Arc<AtomicBool>, radio:SimRadio, worker:Option<thread::JoinHandle<Result<()>>>, server:Option<thread::JoinHandle<Result<()>>>, ws:Option<Ws> }
     impl Station {
-        fn start(dial:u64,license:Option<License>,max_tx:Duration)->Self {
-            let shared=Arc::new(Mutex::new(Rx::with_tx(license,max_tx)));
+        fn start(dial:u64,license:Option<License>,max_tx:Duration)->Self { Self::start_with(dial,license.map(TxPolicy::Segments),max_tx) }
+        fn start_with(dial:u64,policy:Option<TxPolicy>,max_tx:Duration)->Self {
+            let shared=Arc::new(Mutex::new(Rx::with_tx(policy,max_tx)));
             let stop=Arc::new(AtomicBool::new(false));
             let radio=SimRadio::new(dial);
             let (ws_,wst,mut port)=(shared.clone(),stop.clone(),radio.clone());
@@ -833,6 +854,19 @@ mod tx_end_to_end {
         assert_eq!(st.text(1.0).as_deref(),Some("trx:0,false;"));
         let (log,_)=st.finish();
         assert!(!log.commands.contains(&"TX0".into()));
+    }
+    #[test] fn allow_any_frequency_keys_outside_data_segments_but_keeps_the_breaker() {
+        for dial in [14_230_000,5_357_000,7_200_000] {        // 20 m phone, 60 m, 40 m phone
+            let mut st=Station::start_with(dial,Some(TxPolicy::AnyFrequency),Duration::from_secs(1));
+            st.ws().send(Message::Text("trx:0,true;".into())).unwrap();
+            assert_eq!(st.text(1.0).as_deref(),Some("trx:0,true;"),"{dial}");
+            let mut phase=0.0;
+            assert_eq!(st.transmit_for(1.6,1000.0,&mut phase),["trx:0,false;"],"time limit still applies at {dial}");
+            st.ws().send(Message::Text("trx:0,true;".into())).unwrap();
+            assert_eq!(st.text(1.0).as_deref(),Some("trx:0,false;"),"breaker still applies at {dial}");
+            let (log,_)=st.finish();
+            assert_eq!(log.transmissions.len(),1);
+        }
     }
     #[test] fn receive_only_engine_never_keys() {
         let mut st=Station::start(14_074_000,None,Duration::from_secs(150));
