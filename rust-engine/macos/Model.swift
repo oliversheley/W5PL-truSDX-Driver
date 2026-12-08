@@ -626,7 +626,7 @@ final class Engine {
 
     private func sampleProcess() {
         guard let pid = process?.processIdentifier else { return }
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let p = Process(); let out = Pipe()
             p.executableURL = URL(fileURLWithPath: "/bin/ps"); p.arguments = ["-o", "%cpu=,rss=", "-p", String(pid)]
             p.standardOutput = out; p.standardError = Pipe()
@@ -988,7 +988,7 @@ final class Engine {
 
     func refreshPorts() {
         let url = engineURL
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let p = Process(); let out = Pipe()
             p.executableURL = url; p.arguments = ["--list"]; p.standardOutput = out; p.standardError = Pipe()
             var found: [String] = []

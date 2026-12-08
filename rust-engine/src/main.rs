@@ -699,11 +699,19 @@ fn run(o:Options)->Result<()> {
     let peer:Arc<Mutex<Option<WsjtxPeer>>>=Arc::new(Mutex::new(None));
     let udp=match o.wsjtx_port {
         Some(port)=>{
-            let sock=UdpSocket::bind(("127.0.0.1",port)).map_err(|e|format!("WSJT-X UDP port {port}: {e} (is GridTracker or JTAlert using it?)"))?;
-            sock.set_read_timeout(Some(Duration::from_millis(200)))?;
-            let (rsock,rpeer,rstop)=(sock.try_clone()?,peer.clone(),stop.clone());
-            thread::spawn(move||wsjtx_loop(&rsock,&rpeer,&rstop,&mut io::stdout()));
-            Some(sock)
+            // A busy port (GridTracker, JTAlert) must not stop the radio: receive and TCI work without the UDP feed.
+            match UdpSocket::bind(("127.0.0.1",port)) {
+                Ok(sock)=>{
+                    sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+                    let (rsock,rpeer,rstop)=(sock.try_clone()?,peer.clone(),stop.clone());
+                    thread::spawn(move||wsjtx_loop(&rsock,&rpeer,&rstop,&mut io::stdout()));
+                    Some(sock)
+                },
+                Err(e)=>{
+                    eprintln!("WARNING: WSJT-X UDP port {port} unavailable ({e}); another program (GridTracker, JTAlert?) may be using it. Continuing without decodes in the app; use WSJT-X's multicast UDP option or a different port.");
+                    None
+                },
+            }
         },
         None=>None,
     };
