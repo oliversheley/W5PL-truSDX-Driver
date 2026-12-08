@@ -7,7 +7,7 @@ APP="build/truSDX.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-macos13.0" \
-    macos/TruSDXApp.swift -o "$APP/Contents/MacOS/truSDX"
+    macos/App.swift macos/Model.swift macos/Views.swift -o "$APP/Contents/MacOS/truSDX"
 cp target/release/trusdx-engine "$APP/Contents/MacOS/trusdx-engine"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -18,8 +18,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>truSDX</string>
 <key>CFBundleDisplayName</key><string>truSDX</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>2</string>
-<key>CFBundleShortVersionString</key><string>0.2.0</string>
+<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>0.3.0</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
