@@ -29,7 +29,7 @@ struct TruSDXApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     let engine = Engine.shared
     var body: some Scene {
-        Window("truSDX Digital Radio", id: "main") {
+        Window("Airwave", id: "main") {
             ContentView(e: engine).frame(minWidth: 1280, minHeight: 800)
         }
         .windowStyle(.hiddenTitleBar)
@@ -49,11 +49,11 @@ struct MenuContent: View {
         Text(engine.exitNote)
         if let hz = engine.status?.radioDialHz { Text("Dial \(hz) Hz") }
         Divider()
-        Button("Show truSDX") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
+        Button("Show Airwave") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
         if engine.running { Button("Stop engine") { engine.stop() } } else { Button("Start engine") { engine.start() } }
         Button("HALT TX") { engine.halt() }.disabled(!engine.running)
         Divider()
-        Button("Quit truSDX") { NSApp.terminate(nil) }
+        Button("Quit Airwave") { NSApp.terminate(nil) }
     }
 }
 

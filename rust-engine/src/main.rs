@@ -2,7 +2,7 @@
 use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread, time::{Duration,Instant}};
 use std::collections::VecDeque;
 use std::net::{SocketAddr,UdpSocket};
-use trusdx_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
+use airwave_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
     safety::{Safety,RadioState,Fault},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,sntp,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ}};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
 type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
@@ -1009,7 +1009,7 @@ mod tx_end_to_end {
     //! The real radio worker and TCI server against the simulated nG radio, with a client that behaves like
     //! WSJT-X's TCI transceiver: trx:0,true; then answer each TX_CHRONO with that many frames of audio.
     use super::*;
-    use trusdx_engine::sim::SimLog;
+    use airwave_engine::sim::SimLog;
     type Ws=tungstenite::WebSocket<TcpStream>;
     struct Station { shared:Arc<Mutex<Rx>>, stop:Arc<AtomicBool>, radio:SimRadio, worker:Option<thread::JoinHandle<Result<()>>>, server:Option<thread::JoinHandle<Result<()>>>, ws:Option<Ws> }
     impl Station {

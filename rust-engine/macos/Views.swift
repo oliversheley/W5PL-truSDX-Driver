@@ -150,7 +150,9 @@ struct SpectrumCanvas: View {
             while db <= lv.hi {
                 let yy = y(db)
                 ctx.stroke(Path { p in p.move(to: CGPoint(x: g, y: yy)); p.addLine(to: CGPoint(x: size.width, y: yy)) }, with: .color(.white.opacity(0.07)), lineWidth: 1)
-                ctx.draw(Text(String(format: "%.0f dB", db)).font(.system(size: 10).monospacedDigit()).foregroundColor(.white.opacity(0.6)), at: CGPoint(x: g - 6, y: yy), anchor: .trailing)
+                if yy > top + 4 && yy < h - 7 {   // keep labels clear of the frequency axis
+                    ctx.draw(Text(String(format: "%.0f dB", db)).font(.system(size: 10).monospacedDigit()).foregroundColor(.white.opacity(0.6)), at: CGPoint(x: g - 6, y: yy), anchor: .trailing)
+                }
                 db += 20
             }
             var f = 500.0
@@ -319,8 +321,8 @@ struct TopBar: View {
             Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: 26, weight: .semibold))
                 .foregroundStyle(LinearGradient(colors: [Theme.cyan, Theme.blue], startPoint: .top, endPoint: .bottom))
             VStack(alignment: .leading, spacing: 2) {
-                Text("truSDX Digital Radio v\(String(Engine.version.prefix(3)))").font(.system(size: 17, weight: .bold))
-                Text("(tr)uSDX / nG  ·  FT8  ·  WSPR  ·  JS8Call  ·  TCI").font(.system(size: 11)).foregroundStyle(Theme.text2)
+                Text("Airwave v\(String(Engine.version.prefix(3)))").font(.system(size: 17, weight: .bold))
+                Text("for (tr)uSDX / nG  ·  FT8  ·  WSPR  ·  JS8Call  ·  TCI").font(.system(size: 11)).foregroundStyle(Theme.text2)
             }
             .fixedSize()
             Spacer(minLength: 10)
@@ -1157,7 +1159,7 @@ struct ToolsTab: View {
                     } else { Text("Engine stopped").foregroundStyle(Theme.text2) }
                     HStack {
                         Button("Copy status JSON") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.rawStatus, forType: .string) }.disabled(e.rawStatus.isEmpty)
-                        Button("Copy engine command") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString((["trusdx-engine"] + e.arguments()).joined(separator: " "), forType: .string) }
+                        Button("Copy engine command") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString((["airwave-engine"] + e.arguments()).joined(separator: " "), forType: .string) }
                     }
                     .controlSize(.small)
                 }

@@ -361,7 +361,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "trusdx-engine"
+name = "airwave-engine"
 version = "0.1.0"
 dependencies = [
  "ctrlc",
