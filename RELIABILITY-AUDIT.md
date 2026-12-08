@@ -69,3 +69,7 @@ No hardware pass, certification or production release is claimed.
 - Apple recommends an Audio Server Driver Plug-in for virtual audio devices rather than AudioDriverKit. This is the selected direction for a future separate CoreAudio endpoint; no HAL plug-in is installed or implemented. See macOS/RECEIVER.md.
 
 Remaining: real M4/BlackHole/WSJT-X reception and shutdown, exact nG firmware qualification, RF-independent confirmation of RX, blocked-call and cable-disconnection failure modes, real WSPR transmit endurance, native virtual audio endpoint, signing and packaging. Do not consider simulated test success to be hardware qualification.
+
+## Phase 3 — station toolkit
+
+Protection guards, JSON telemetry, passive WSPR SQLite logger, offline audio calibration, experimental headless TCI RX-only transport, native status/menu-bar UI and localhost remote bridge defaults are implemented. See [STATION-TOOLKIT.md](STATION-TOOLKIT.md) for usage, design decisions and limitations. CI run [47971367430](https://github.com/oliversheley/W5PL-truSDX-Driver/actions/runs/47971367430) at e821b1c passed 63 tests per platform, 189/189 total; native arm64 build passed. Later commits add live loopback TCI testing and development packaging. Check the latest CI results before use. All radio/telemetry/RF behavior remains hardware-unverified. No production release or signed installer has been made.
