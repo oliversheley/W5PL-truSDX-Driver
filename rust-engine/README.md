@@ -18,15 +18,40 @@ The simulation produces an artificial 1 kHz tone; it is not a WSPR or FT8 signal
     cargo run --locked --release -- --list
     cargo run --locked --release -- --port /dev/cu.YOUR_RADIO --dial-hz 7038600
 
-Use the actual device path (Apple's built-in CH340 driver names it /dev/cu.usbserial-NNNN; if a /dev/cu.wchusbserialNNNN also appears, an old WCH driver is installed beside Apple's and only one of the two works: remove the WCH driver). Opening the port resets the radio (its DTR line is wired to the processor reset), which the 3 s startup wait covers. Set the radio manually to USB and the correct dial, turn off radio VOX/automatic TX, disable TX in your digital application and use a suitable dummy load initially. Never rely on this program as a hardware interlock. The serial library sets RTS low immediately after open but cannot prevent transient line assertions at open; use a physically safe bench setup. This engine has no TX command sender. It sends legacy UA2/UA0 for streaming control, with bounded UA2 retries and best-effort UA0 cleanup even on errors; actual nG support is not established. Ctrl+C stops the service.
+Use the actual device path (Apple's built-in CH340 driver names it /dev/cu.usbserial-NNNN; if a /dev/cu.wchusbserialNNNN also appears, an old WCH driver is installed beside Apple's and only one of the two works: remove the WCH driver). Opening the port resets the radio (its DTR line is wired to the processor reset), which the 3 s startup wait covers. Set the radio manually to USB and the correct dial, turn off radio VOX/automatic TX, disable TX in your digital application and use a suitable dummy load initially. Never rely on this program as a hardware interlock. The serial library sets RTS low immediately after open but cannot prevent transient line assertions at open; use a physically safe bench setup. Without --tx it sends no TX command. It sends UA2/UA0 for streaming control, with bounded UA2 retries and best-effort UA0 cleanup even on errors; actual nG support is not established. Ctrl+C stops the service.
 
-Strict US framing is now the default, following the published legacy protocol; use --legacy explicitly for unmarked audio (ambiguous, can misclassify bytes). The receive-only serial format defaults to 115200 8N1; --stop-bits 2 is an explicit compatibility option. The older two-stop-bit pacing workaround was for TX, not established as required for RX. Neither profile establishes nG compatibility. --rx-rate accepts 7000–9000 Hz, default 7812, pending measurement. The dial now comes from the radio: the engine reads it with FA; at startup, and a TCI client (WSJT-X) can change it. A tuning request is sent as FAn;FA; by the serial worker, the port's only writer, and answered only once the radio reports the new dial, or with the unchanged dial after 1.5 s; --dial-hz is just the starting assumption until the radio answers. Mode stays as set on the radio (USB). No RF measurements or TX audio are implemented.
+Strict US framing is now the default, following the published legacy protocol; use --legacy explicitly for unmarked audio (ambiguous, can misclassify bytes). The receive-only serial format defaults to 115200 8N1; --stop-bits 2 is an explicit compatibility option. The older two-stop-bit pacing workaround was for TX, not established as required for RX. Neither profile establishes nG compatibility. --rx-rate accepts 7000–9000 Hz, default 7812, pending measurement. The dial now comes from the radio: the engine reads it with FA; at startup, and a TCI client (WSJT-X) can change it. A tuning request is sent as FAn;FA; by the serial worker, the port's only writer, and answered only once the radio reports the new dial, or with the unchanged dial after 1.5 s; --dial-hz is just the starting assumption until the radio answers. Mode stays as set on the radio (USB). No RF measurements are implemented; transmit is described below.
+
+## Transmit (nG firmware, experimental)
+
+    cargo run --locked --release -- --port /dev/cu.usbserial-NNNN --dial-hz 14074000 --tx --license extra
+
+Without `--tx` the engine is receive-only, as before. With it, WSJT-X's TCI client can key the radio:
+
+- **Format:** DL2MAN's nG transmit format (operating guide section 9): `TX0;`, about 160 ms of silence, audio
+  converted from 48 kHz to 4807.69 samples/s through a band-limiting filter (flat to ~2.1 kHz, below -70 dB from
+  the 2404 Hz limit), the wire lead held at 40-60 ms, a paced 60 ms silence tail, then `;RX;` and `;UA2;`. This is
+  the nG format only; 2.00x firmware is not supported for transmit here. **Keep WSJT-X's TX audio offset between
+  about 200 and 2000 Hz**: nothing above 2404 Hz can be sent, and the filter rolls off above ~2.1 kHz.
+- **Licence check:** before every key-down the engine asks the radio for its dial (`FA;`) and keys only if the whole
+  possible signal, dial to dial + 2404 Hz, lies inside an Amateur Extra data segment (47 CFR 97.305(c) with 97.301(b),
+  Region 2): 160 m, 3.500-3.600, 7.000-7.125, 30 m, 14.000-14.150, 18.068-18.110, 21.000-21.200, 24.890-24.930,
+  28.000-28.300 MHz. 60 m is refused (channelised rules not modelled). Only `extra` is implemented.
+- **Safety breaker:** keying needs live receive audio. A transmission longer than `--max-tx-seconds` (default 150,
+  enough for WSPR), the TCI client disconnecting, or a radio write failure un-keys the radio and locks transmit out
+  until the engine is restarted; WSJT-X's routine un-key does not clear it. Ctrl+C while transmitting un-keys first.
+- **What is verified:** against the simulated nG radio over the real worker and TCI server: a WSJT-X-style client
+  keys within 1 s, a 1500 Hz tone arrives at the radio at the right level and frequency, the radio's buffer never
+  runs dry or holds more than 60 ms, and every refusal and trip above. **Not yet verified on the radio or on air.**
+  First transmissions: a dummy load, low TX Drive, and an independent RF indicator.
 
 ## Architecture
 
 - protocol: incremental bounded CAT/audio parser and passive-query allowlist.
 - audio: bounded queue, explicit dropped/missing samples, band-limited windowed-sinc nominal-rate interpolation and TCI frame serialization.
-- safety: typed, testable PTT model; simulated only, not connected to hardware TX.
+- safety: typed PTT state machine, now driving the radio worker's keying (breaker on any trip).
+- tx: licence data segments, 48 kHz to 4807.69 Hz conversion, nG wire format and pacing, TCI transmit frames.
+- sim: simulated nG radio behind a byte stream; --simulate and the end-to-end tests run the real worker against it.
 - tci: command negotiation; tuning requests go to the radio worker and are confirmed by the radio's FA reply; rejects TX.
 - main: single owner of serial device; shared bounded RX audio state, localhost WebSocket transport, Ctrl+C, simulated radio.
 
