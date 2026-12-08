@@ -14,6 +14,7 @@ impl Analyzer {
         Self{ring:vec![0.0;N],pos:0,filled:0,since:0,every:every.max(1),window,twiddle}
     }
     pub fn reset(&mut self) { self.filled=0; self.since=0; }
+    pub fn set_every(&mut self,every:usize) { self.every=every.max(1); }
     /// Feed raw receive bytes; returns a fresh quantised spectrum when one is due.
     pub fn push(&mut self,bytes:&[u8])->Option<Vec<u8>> {
         let mut out=None;

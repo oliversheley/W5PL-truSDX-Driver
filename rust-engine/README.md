@@ -63,27 +63,47 @@ Without `--tx` the engine is receive-only, as before. With it, WSJT-X's TCI clie
 Remaining gates: full byte-level nG qualification, actual WSJT-X reception, hardware calibration and clock tracking, reconnect management, authenticated local supervision, safe hardware TX, propagation storage, dependency security audit, sustained performance metrics, signed packages. Rust's memory safety does not guarantee real-time latency or prevent firmware faults. No production release.
 
 
-## macOS app (SwiftUI, macOS 13+)
+## macOS app (SwiftUI, macOS 14+)
 
     bash macos/build.sh
-    open build/truSDX.app
+    open build/Airwave.app
 
-One window with a sidebar (Overview, Receiver, Transmit, TCI, Capture & Replay, Diagnostics, Logs) and a menu-bar item
-(`truSDX · Off / RX / TX / LOCK / ?`). The app runs the bundled Rust engine with `--app`, which prints one
-`TRUSDX_STATUS {json}` line a second and a `TRUSDX_SPECTRUM <hex>` line about five times a second (512 bins of 7.6 Hz
-covering the 0-3.9 kHz USB audio above the dial; each byte is (dBFS + 120) x 2). The waterfall runs whether or not a TCI
-client is connected.
+Tabs: **Operate** (frequency, band and mode presets, transmit with HALT TX, audio meters and monitor; spectrum /
+waterfall / combined scope; Decode, Messages and Band Activity with a detail card to call, log or copy),
+**Logbook** (ADIF export, QRZ and LoTW upload), **Map** (stations heard, PSK Reporter "who hears me", grey line,
+solar conditions), **Tools** (DT timing, clock check, capture and replay, diagnostics, log) and **Settings**.
+A menu-bar item shows `Airwave · Off / RX / TX / LOCK / ?`.
 
-- Receiver: simulated or physical radio, serial device picker (`--list`), dial, RX rate, strict framing, Start/Stop.
-- Transmit: off by default. Amateur Extra data segments, or any frequency after an explicit confirmation; maximum
-  transmission 1-300 s; live state, refusals and safety trips; a restart button clears a lockout.
-- TCI: endpoint with copy button and port; Capture & Replay: `--capture` to a new file, replay a capture to WAV.
-- Settings persist between launches. While the engine runs the app holds a keep-awake assertion. Quitting stops the
-  engine first (it un-keys and returns the radio to receive) and warns if it does not stop within 10 s.
+How it fits together:
+- The app runs the bundled Rust engine with `--app --wsjtx-udp 2237`. The engine owns the radio (serial, keying,
+  limits, lockout) and serves TCI to WSJT-X. It prints one JSON status line a second, a spectrum line about five
+  times a second (512 bins of 7.6 Hz over the 0-3.9 kHz USB audio; byte = (dBFS+120)x2) and WSJT-X UDP traffic as
+  JSON; the app sends commands on stdin (`TUNE`, `HALT`, `MONITOR`, `SPECTRUM`, `CLOCK`, `WSJTX_REPLY`,
+  `WSJTX_HALT`, `WSJTX_FREETEXT`).
+- If the app quits or crashes, the engine sees stdin close, un-keys and exits.
+- If the USB link drops, the engine waits for the radio, reopens it and resumes receiving only. A drop while
+  transmitting is a safety trip: transmit stays locked out until the engine restarts.
+- WSJT-X: Settings > Radio: rig "TCI Client", server 127.0.0.1:50001. Settings > Reporting: UDP Server
+  127.0.0.1 port 2237 and tick Accept UDP requests (needed for Call, free text and HALT TX).
+- The app never starts a transmission itself; WSJT-X does the keying through TCI and the engine's checks apply.
 
-CI builds the app on Apple Silicon and runs it in snapshot mode (`TRUSDX_SNAPSHOT_DIR=dir`), which drives the simulated
-radio, saves every page as a PNG and quits; the screenshots are uploaded as a workflow artifact. The app is unsigned
-(ad-hoc) and not notarized: on first launch use right-click, Open.
+Online services (each can be turned off in Settings): PSK Reporter reception reports of your callsign (every
+5 minutes, their limit), hamqsl.com solar data (every 30 minutes), callook.info lookups (US licences), QRZ logbook
+uploads (your API key is kept in the macOS Keychain) and LoTW uploads through ARRL's TQSL with your own certificate.
+Field mode (automatic on battery) slows the spectrum to every 600 ms.
+
+Performance: the app uses macOS 14 Observation, so panels redraw only for data they show; the waterfall colours
+only each new line. The engine needs well under 1% of one core.
+
+### Signing
+
+CI builds an ad-hoc signed app (first launch: right-click, Open). For a Developer ID signed and notarised build,
+add these repository secrets; the workflow then signs, notarises and staples automatically (`macos/sign.sh`):
+`MACOS_CERT_P12` (base64 of the Developer ID Application certificate exported as .p12), `MACOS_CERT_PASSWORD`,
+`AC_API_KEY_P8` (base64 of an App Store Connect API key), `AC_API_KEY_ID`, `AC_API_ISSUER`.
+
+CI also runs the app in snapshot mode (`TRUSDX_SNAPSHOT_DIR=dir`) against the simulated radio, a TCI client and
+a demo WSJT-X feed labelled `DEMO` with example callsigns (`macos/ci/`), and uploads a PNG of every tab.
 
 ## Capture and replay
 
