@@ -513,6 +513,62 @@ class TxWatchdog(unittest.TestCase):
         self.assertEqual(cat.read_until(), b"RX;")
         self.assertEqual(cat.session_token(), 1)
 
+    def test_tcp_session_changes_before_keying(self):
+        self.m.start_tx(self.radio, None, "test", cat_session=1, session_check=lambda: 2)
+        self.assertFalse(self.radio.tx)
+        self.assertNotIn(b"TX0;", self.radio.written())
+
+    def test_real_tcp_client_disconnect_unkeys(self):
+        import socket
+        cat = self.m.TcpCat(0)
+        self.addCleanup(cat.shutdown)
+        client = socket.create_connection(cat.srv.getsockname(), timeout=2)
+        self.addCleanup(client.close)
+        deadline = time.monotonic() + 2
+        client.sendall(b"TX")
+        client.sendall(b"0;")
+        while not cat.inWaiting() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(cat.inWaiting())
+        self.m.handle_cat(None, self.radio, cat)
+        self.assertTrue(self.radio.tx)
+        client.shutdown(socket.SHUT_RDWR)
+        client.close()
+        deadline = time.monotonic() + 2
+        while cat.session_token() is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNone(cat.session_token())
+        self.assertTrue(self.m.check_tx_watchdog(self.radio, None, cat))
+        self.assertFalse(self.radio.tx)
+
+    def test_accelerated_ws_pr_duration_audio_blocks(self):
+        # Exercise the sample encoder, checked serial writes and watchdog across a
+        # full nominal WSPR transmission in simulated 20 ms increments, not real RF.
+        class Sink:
+            def __init__(self): self.keyed = False; self.audio_bytes = 0
+            def write(self, data):
+                if data == b"TX0;": self.keyed = True
+                elif data == b";RX;": self.keyed = False
+                elif self.keyed and data != b"US":
+                    self.audio_bytes += len(data)
+                    if b";" in data: raise AssertionError("CAT delimiter in audio")
+                return len(data)
+            def flush(self): pass
+        sink = Sink()
+        self.m.start_tx(sink, None, "test")
+        start = self.m.tx_started_at[0]
+        frames = self.m.audio_tx_rate // 50
+        samples = b"\x00\x01" * frames
+        blocks = 5530
+        prefill = sink.audio_bytes
+        for i in range(blocks):
+            self.assertFalse(self.m.check_tx_watchdog(sink, None, self.cat, start + i * 0.02))
+            self.m.write_radio(sink, self.m.encode_tx(samples))
+        self.assertEqual(sink.audio_bytes - prefill, frames * blocks)
+        self.assertTrue(sink.keyed)
+        self.m.stop_tx(sink, None, "test")
+        self.assertFalse(sink.keyed)
+
     def test_timeout_lockout_survives_reconnect(self):
         self.m.tx_lockout[0] = True
         self.m.reset_connection_state()

@@ -354,7 +354,7 @@ def step_stream_reset(ser, now):
     unkey_ts[0] = time.monotonic()   # filters stray ?;/UA replies and answers polls from cache while the trx settles
     if not reset_seq[0]: log("I: streaming reset done: ;UA0; ;UA; ;RX;")
 
-def start_tx(ser, pastream, why, cat_session=None):
+def start_tx(ser, pastream, why, cat_session=None, session_check=None):
     """Key the trx for CAT-streamed TX audio. Shared by CAT, RTS/DTR and VOX PTT."""
     wait = 3.0 if config['serial_url'] else 1.0      # over the network RX audio can pause for a second on Wi-Fi
     if shutdown_requested[0] or not status[2]: return
@@ -374,6 +374,9 @@ def start_tx(ser, pastream, why, cat_session=None):
             print(f"{datetime.datetime.utcnow()} WARNING: not keying the (tr)uSDX: it is not streaming audio (TX refused, {why})")
             return
     if shutdown_requested[0] or not status[2]: return
+    if session_check is not None and cat_session != session_check():
+        log('TX refused: CAT session changed during startup')
+        return
     tx_started_at[0] = time.monotonic()
     tx_cat_session[0] = cat_session
     tx_may_be_keyed[0] = True  # a partial write or failed flush can still key the physical radio
@@ -622,7 +625,8 @@ def handle_cat(pastream, ser, cat):
         if d.startswith(b"TX"):
             # hamlib sends plain "TX;" (or TX1;); start_tx always uses TX0 (TX audio over CAT stream)
             log(f"I: {d}")
-            start_tx(ser, pastream, "CAT" if d == b"TX0;" else f"CAT {d} -> TX0", cat_session=session)
+            start_tx(ser, pastream, "CAT" if d == b"TX0;" else f"CAT {d} -> TX0", cat_session=session,
+                     session_check=cat.session_token if isinstance(cat, TcpCat) else None)
             return
         log(f"I: {d}")
         write_radio(ser, d)                # fwd data on CAT port to trx
@@ -714,13 +718,21 @@ class TcpCat:
         self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", port))
         self.srv.listen(2)
+        self.srv.settimeout(0.25)
+        self.closed = threading.Event()
         self.conn, self.buf, self.cv = None, bytearray(), threading.Condition()
         self.session = 0
         self.cts = self.dsr = False          # no RTS/DTR PTT over TCP: use PTT = CAT
-        threading.Thread(target=self._accept, daemon=True).start()
+        self.accept_thread = threading.Thread(target=self._accept, daemon=True)
+        self.accept_thread.start()
     def _accept(self):
-        while True:
-            c, a = self.srv.accept()
+        while not self.closed.is_set():
+            try: c, a = self.srv.accept()
+            except self.socket.timeout: continue
+            except OSError: break
+            if self.closed.is_set():
+                c.close()
+                break
             c.setsockopt(self.socket.IPPROTO_TCP, self.socket.TCP_NODELAY, 1)
             c.settimeout(0.25)
             with self.cv:
@@ -789,7 +801,19 @@ class TcpCat:
                 except OSError: pass
         return len(data)
     def flush(self): pass
-    def close(self): pass                 # the listening socket lives for the whole driver run
+    def close(self): pass                 # the listening socket survives radio reconnects
+    def shutdown(self):
+        self.closed.set()
+        with self.cv:
+            c, self.conn = self.conn, None
+            self.buf.clear()
+            self.cv.notify_all()
+        if c:
+            try: c.shutdown(self.socket.SHUT_RDWR)
+            except OSError: pass
+            c.close()
+        self.srv.close()
+        self.accept_thread.join(1.0)
 
 TCP_CAT = [None]
 PTY = [None]       # (cat dev, loopback dev, fds): the CAT port pair, created once per driver start
@@ -1044,8 +1068,11 @@ def main():
     signal.signal(signal.SIGTERM, request_shutdown)
     if hasattr(signal, 'SIGUSR1'):
         signal.signal(signal.SIGUSR1, _force_reconnect)
-    while not shutdown_requested[0] and run():
-        pass
+    try:
+        while not shutdown_requested[0] and run():
+            pass
+    finally:
+        if TCP_CAT[0] is not None: TCP_CAT[0].shutdown()
 
 def build_parser():
     """Command-line options (also used by tests/, which call build_parser().parse_args([]) for the defaults)."""
