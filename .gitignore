@@ -26,5 +26,5 @@ macOS/build/
 
 # Xcode per-user state
 xcuserdata/
-*.xcodeproj/project.xcworkspace/
+**/*.xcodeproj/project.xcworkspace/
 .DS_Store
