@@ -338,9 +338,9 @@ struct LogPanel: View {
 
 // MARK: - Top bar and status bar
 
-/// The BeerWave mark ("Foam Peak"): a spectrum trace whose signal peak is a glass of beer with a head of foam.
+/// The BierWave mark ("Foam Peak"): a spectrum trace whose signal peak is a glass of beer with a head of foam.
 /// Drawn as vectors on a 100 x 100 grid, so it is sharp at any size; the app icon is the same drawing.
-struct BeerWaveLogo: View {
+struct BierWaveLogo: View {
     var body: some View {
         Canvas { ctx, size in
             let k = min(size.width, size.height) / 100
@@ -361,7 +361,7 @@ struct BeerWaveLogo: View {
             }
             ctx.fill(Path(roundedRect: CGRect(x: 36 * k, y: 37 * k, width: 28 * k, height: 7 * k), cornerRadius: 3.5 * k), with: .color(foam))
         }
-        .accessibilityLabel("BeerWave")
+        .accessibilityLabel("BierWave")
     }
 }
 
@@ -369,9 +369,9 @@ struct TopBar: View {
     @Bindable var e: Engine
     var body: some View {
         HStack(spacing: 12) {
-            BeerWaveLogo().frame(width: 38, height: 38)
+            BierWaveLogo().frame(width: 38, height: 38)
             VStack(alignment: .leading, spacing: 2) {
-                (Text("Beer").foregroundColor(.white) + Text("Wave").foregroundColor(Theme.amber)
+                (Text("Bier").foregroundColor(.white) + Text("Wave").foregroundColor(Theme.amber)
                  + Text("  v\(String(Engine.version.prefix(3)))").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text2))
                     .font(.system(size: 18, weight: .bold))
                 Text("for (tr)uSDX / nG  ·  FT8  ·  WSPR  ·  JS8Call  ·  TCI").font(.system(size: 11)).foregroundStyle(Theme.text2)
@@ -1438,7 +1438,7 @@ struct ToolsTab: View {
                     } else { Text("Engine stopped").foregroundStyle(Theme.text2) }
                     HStack {
                         Button("Copy status JSON") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.rawStatus, forType: .string) }.disabled(e.rawStatus.isEmpty)
-                        Button("Copy engine command") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString((["beerwave-engine"] + e.arguments()).joined(separator: " "), forType: .string) }
+                        Button("Copy engine command") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString((["bierwave-engine"] + e.arguments()).joined(separator: " "), forType: .string) }
                     }
                     .controlSize(.small)
                 }

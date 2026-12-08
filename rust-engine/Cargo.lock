@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "beerwave-engine"
+name = "bierwave-engine"
 version = "0.1.0"
 dependencies = [
  "ctrlc",

@@ -532,13 +532,13 @@ final class Engine {
     }
     var menuTitle: String {
         switch phase {
-        case .stopped: return "BeerWave · Off"
-        case .starting: return "BeerWave · …"
-        case .stopping: return "BeerWave · Stopping"
+        case .stopped: return "BierWave · Off"
+        case .starting: return "BierWave · …"
+        case .stopping: return "BierWave · Stopping"
         case .running:
-            if transmitting { return "BeerWave · TX" }
-            if lockedOut { return "BeerWave · LOCK" }
-            return receiving ? "BeerWave · RX" : "BeerWave · ?"
+            if transmitting { return "BierWave · TX" }
+            if lockedOut { return "BierWave · LOCK" }
+            return receiving ? "BierWave · RX" : "BierWave · ?"
         }
     }
     var validationError: String? {
@@ -552,7 +552,7 @@ final class Engine {
         if captureEnabled && captureURL == nil { return "Choose where to save the capture" }
         return nil
     }
-    var engineURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/beerwave-engine") }
+    var engineURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bierwave-engine") }
 
     func arguments() -> [String] {
         var a = ["--app", "--listen", String(listenPort), "--dial-hz", String(dialHz), "--rx-rate", String(rxRate)]
@@ -1085,7 +1085,7 @@ final class Engine {
     func chooseCapture() {
         let panel = NSSavePanel()
         panel.title = "Capture raw RX stream"
-        panel.nameFieldStringValue = "beerwave-capture-\(Int(Date().timeIntervalSince1970)).bin"
+        panel.nameFieldStringValue = "bierwave-capture-\(Int(Date().timeIntervalSince1970)).bin"
         panel.allowedContentTypes = [.data]
         if panel.runModal() == .OK, let url = panel.url {
             if FileManager.default.fileExists(atPath: url.path) { flash("That file exists; captures never overwrite"); return }
@@ -1128,21 +1128,25 @@ final class Engine {
 
     // MARK: logbook
 
-    /// The app was called Airwave before; bring its settings and logbook across once, on the first BeerWave launch.
+    /// The app was called Airwave, then BeerWave; bring their settings and logbook across once, on the first BierWave launch.
+    static let previousIDs = [("io.github.oliversheley.beerwave", "BeerWave"), ("io.github.oliversheley.airwave", "Airwave")]
     static func migrateFromAirwave() {
         let d = UserDefaults.standard
-        guard !d.bool(forKey: "migratedFromAirwave") else { return }
-        if let old = UserDefaults(suiteName: "io.github.oliversheley.airwave")?.dictionaryRepresentation() {
-            for (k, v) in old where d.object(forKey: k) == nil && !k.hasPrefix("NS") && !k.hasPrefix("Apple") && !k.hasPrefix("com.apple") { d.set(v, forKey: k) }
-        }
+        guard !d.bool(forKey: "migratedToBierWave") else { return }
         let fm = FileManager.default, support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let oldDir = support.appendingPathComponent("Airwave", isDirectory: true), newDir = support.appendingPathComponent("BeerWave", isDirectory: true)
-        if fm.fileExists(atPath: oldDir.path) && !fm.fileExists(atPath: newDir.path) { try? fm.copyItem(at: oldDir, to: newDir) }
-        d.set(true, forKey: "migratedFromAirwave")
+        let newDir = support.appendingPathComponent("BierWave", isDirectory: true)
+        for (id, folder) in previousIDs {   // newest first: its values win
+            if let old = UserDefaults(suiteName: id)?.dictionaryRepresentation() {
+                for (k, v) in old where d.object(forKey: k) == nil && !k.hasPrefix("NS") && !k.hasPrefix("Apple") && !k.hasPrefix("com.apple") { d.set(v, forKey: k) }
+            }
+            let oldDir = support.appendingPathComponent(folder, isDirectory: true)
+            if fm.fileExists(atPath: oldDir.path) && !fm.fileExists(atPath: newDir.path) { try? fm.copyItem(at: oldDir, to: newDir) }
+        }
+        d.set(true, forKey: "migratedToBierWave")
     }
 
     private var logbookURL: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("BeerWave", isDirectory: true)
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("BierWave", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent(snapshot ? "logbook-snapshot.json" : "logbook.json")
     }
@@ -1171,7 +1175,7 @@ final class Engine {
         func f(_ tag: String, _ v: String) -> String { v.isEmpty ? "" : "<\(tag):\(v.utf8.count)>\(v) " }
         let date = DateFormatter(); date.dateFormat = "yyyyMMdd"; date.timeZone = TimeZone(identifier: "UTC")
         let time = DateFormatter(); time.dateFormat = "HHmmss"; time.timeZone = TimeZone(identifier: "UTC")
-        var out = "BeerWave \(Engine.version) logbook export\n<ADIF_VER:5>3.1.4 <PROGRAMID:8>BeerWave <EOH>\n"
+        var out = "BierWave \(Engine.version) logbook export\n<ADIF_VER:5>3.1.4 <PROGRAMID:8>BierWave <EOH>\n"
         for q in list.reversed() {
             var mode = q.mode, sub = ""
             if ["FT4", "JS8", "FST4", "Q65"].contains(q.mode) { mode = "MFSK"; sub = q.mode }
@@ -1186,7 +1190,7 @@ final class Engine {
     }
     func exportAdif() {
         let panel = NSSavePanel()
-        panel.title = "Export ADIF"; panel.nameFieldStringValue = "beerwave-log.adi"
+        panel.title = "Export ADIF"; panel.nameFieldStringValue = "bierwave-log.adi"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do { try adif().write(to: url, atomically: true, encoding: .utf8); flash("Exported \(qsos.count) QSOs") } catch { flash("Export failed: \(error.localizedDescription)") }
     }

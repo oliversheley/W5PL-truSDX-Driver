@@ -12,7 +12,7 @@ impl Session {
     pub fn with_tx(hz:u64)->Self { Self { tx_enabled:true, ..Self::new(hz) } }
     pub fn initial(&self) -> Vec<String> {
         let hz=self.hz;
-        vec!["protocol:BeerWave,2.0;".into(),"device:(tr)uSDX nG;".into(),
+        vec!["protocol:BierWave,2.0;".into(),"device:(tr)uSDX nG;".into(),
             format!("receive_only:{};",!self.tx_enabled),"trx_count:1;".into(),"channels_count:1;".into(),"channel_count:1;".into(),
             format!("vfo_limits:{MIN_HZ},{MAX_HZ};"),"if_limits:-3000,3000;".into(),
             "modulations_list:usb;".into(),"modulation:0,usb;".into(),
