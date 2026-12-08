@@ -453,13 +453,10 @@ struct StatusBar: View {
 
 struct FrequencyDisplay: View {
     @Bindable var e: Engine
-    @State private var editing = false
-    @State private var entry = ""
-    @State private var step: UInt64 = 100
     var body: some View {
         VStack(spacing: 8) {
             HStack(spacing: 6) {
-                Button { entry = String(format: "%.6f", Double(e.dial) / 1e6); editing = true } label: {
+                Button { e.freqEntry = String(format: "%.6f", Double(e.dial) / 1e6); e.freqEditing = true } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text(mhz).font(.system(size: 34, weight: .semibold, design: .rounded).monospacedDigit())
                         Text(hz).font(.system(size: 26, weight: .regular, design: .rounded).monospacedDigit()).foregroundStyle(Color.white.opacity(0.85))
@@ -470,25 +467,25 @@ struct FrequencyDisplay: View {
                 }
                 .buttonStyle(.plain)
                 .help("Click to type a frequency")
-                .popover(isPresented: $editing) {
+                .popover(isPresented: $e.freqEditing) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Tune to (MHz)").font(.headline)
-                        TextField("14.074000", text: $entry).frame(width: 160).onSubmit(apply)
-                        HStack { Spacer(); Button("Cancel") { editing = false }; Button("Tune", action: apply).keyboardShortcut(.defaultAction) }
+                        TextField("14.074000", text: $e.freqEntry).frame(width: 160).onSubmit(apply)
+                        HStack { Spacer(); Button("Cancel") { e.freqEditing = false }; Button("Tune", action: apply).keyboardShortcut(.defaultAction) }
                     }
                     .padding(14)
                 }
                 Spacer(minLength: 0)
                 VStack(spacing: 2) {
-                    Button { e.tune(e.dial + step) } label: { Image(systemName: "chevron.up").frame(width: 20, height: 14) }
-                    Button { e.tune(e.dial > step ? e.dial - step : e.dial) } label: { Image(systemName: "chevron.down").frame(width: 20, height: 14) }
+                    Button { e.tune(e.dial + e.tuneStep) } label: { Image(systemName: "chevron.up").frame(width: 20, height: 14) }
+                    Button { e.tune(e.dial > e.tuneStep ? e.dial - e.tuneStep : e.dial) } label: { Image(systemName: "chevron.down").frame(width: 20, height: 14) }
                 }
                 .buttonStyle(.bordered).controlSize(.small)
                 .disabled(e.transmitting)
                 .contextMenu {
-                    ForEach([UInt64(10), 100, 1000, 10000], id: \.self) { s in Button("Step \(s >= 1000 ? "\(s / 1000) kHz" : "\(s) Hz")") { step = s } }
+                    ForEach([UInt64(10), 100, 1000, 10000], id: \.self) { s in Button("Step \(s >= 1000 ? "\(s / 1000) kHz" : "\(s) Hz")") { e.tuneStep = s } }
                 }
-                .help("Tune by \(step) Hz (right-click to change the step)")
+                .help("Tune by \(e.tuneStep) Hz (right-click to change the step)")
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
             .background(RoundedRectangle(cornerRadius: 8).fill(Theme.inset))
@@ -508,8 +505,8 @@ struct FrequencyDisplay: View {
     var mhz: String { let d = e.dial; return String(format: "%llu.%03llu", d / 1_000_000, (d / 1000) % 1000) }
     var hz: String { String(format: "%03llu", e.dial % 1000) }
     func apply() {
-        editing = false
-        let t = entry.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        e.freqEditing = false
+        let t = e.freqEntry.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
         guard let v = Double(t) else { e.flash("Not a frequency"); return }
         e.tune(UInt64((v < 100 ? v * 1e6 : (v < 100_000 ? v * 1e3 : v)).rounded()))
     }
@@ -698,7 +695,6 @@ struct BandScope: View {
 
 struct ActivityArea: View {
     @Bindable var e: Engine
-    @State private var tab = 0
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(spacing: 8) {
@@ -706,11 +702,11 @@ struct ActivityArea: View {
                     HStack(spacing: 2) {
                         ForEach(0..<3, id: \.self) { i in
                             let t = ["Decode", "Messages", "Band Activity"][i]
-                            Button { tab = i } label: {
+                            Button { e.activityTab = i } label: {
                                 Text(t + (i == 1 && mine.count > 0 ? " (\(mine.count))" : "")).font(.system(size: 13, weight: .semibold))
                                     .padding(.horizontal, 18).padding(.vertical, 6)
-                                    .foregroundStyle(tab == i ? Color.white : Theme.text2)
-                                    .background(RoundedRectangle(cornerRadius: 7).fill(tab == i ? Theme.blue : Color.clear))
+                                    .foregroundStyle(e.activityTab == i ? Color.white : Theme.text2)
+                                    .background(RoundedRectangle(cornerRadius: 7).fill(e.activityTab == i ? Theme.blue : Color.clear))
                             }
                             .buttonStyle(.plain)
                         }
@@ -719,7 +715,7 @@ struct ActivityArea: View {
                     Spacer()
                     header
                 }
-                switch tab {
+                switch e.activityTab {
                 case 0: DecodeTable(e: e, rows: e.decodes)
                 case 1:
                     VStack(spacing: 8) {
@@ -1207,9 +1203,6 @@ struct TimingPanel: View {
 
 struct SettingsTab: View {
     @Bindable var e: Engine
-    @State private var macroText = ""
-    @State private var qrzKey = ""
-    @State private var confirmAny = false
     var body: some View {
         ScrollView {
             HStack(alignment: .top, spacing: 12) {
@@ -1293,8 +1286,8 @@ struct SettingsTab: View {
                         Divider().overlay(Theme.border)
                         HStack {
                             Text("QRZ logbook API key").foregroundStyle(Theme.text2)
-                            SecureField("from qrz.com → Logbook → Settings", text: $qrzKey).frame(width: 220)
-                            Button("Save") { Keychain.set("qrz-logbook", qrzKey.trimmingCharacters(in: .whitespaces)); e.flash(qrzKey.isEmpty ? "QRZ key removed" : "QRZ key saved in the Keychain") }
+                            SecureField("from qrz.com → Logbook → Settings", text: $e.qrzDraft).frame(width: 220)
+                            Button("Save") { Keychain.set("qrz-logbook", e.qrzDraft.trimmingCharacters(in: .whitespaces)); e.flash(e.qrzDraft.isEmpty ? "QRZ key removed" : "QRZ key saved in the Keychain") }
                         }
                         Toggle("Upload each new QSO to QRZ", isOn: $e.qrzAuto)
                         note("LoTW uploads use ARRL's TQSL with your certificate: " + (LoTW.installed ? "TQSL found." : "TQSL not found in /Applications/TrustedQSL."))
@@ -1310,20 +1303,20 @@ struct SettingsTab: View {
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     Panel(title: "Macros", icon: "text.bubble", iconColor: Theme.cyan) {
-                        TextEditor(text: $macroText).font(.system(size: 12, design: .monospaced)).frame(height: 100).scrollContentBackground(.hidden)
+                        TextEditor(text: $e.macroDraft).font(.system(size: 12, design: .monospaced)).frame(height: 100).scrollContentBackground(.hidden)
                             .background(RoundedRectangle(cornerRadius: 6).fill(Theme.inset))
                         HStack {
                             note("One per line · {MYCALL} {MYGRID} {DXCALL}")
                             Spacer()
-                            Button("Save") { e.macros = macroText.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
+                            Button("Save") { e.macros = e.macroDraft.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
                         }
                     }
                     .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
-        .onAppear { macroText = e.macros.joined(separator: "\n"); qrzKey = Keychain.get("qrz-logbook") ?? ""; if e.ports.isEmpty { e.refreshPorts() } }
-        .alert("Transmit on any frequency?", isPresented: $confirmAny) {
+        .onAppear { e.macroDraft = e.macros.joined(separator: "\n"); e.qrzDraft = Keychain.get("qrz-logbook") ?? ""; if e.ports.isEmpty { e.refreshPorts() } }
+        .alert("Transmit on any frequency?", isPresented: $e.confirmAnyFrequency) {
             Button("Allow any frequency", role: .destructive) { e.txMode = .anyFrequency }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -1332,7 +1325,7 @@ struct SettingsTab: View {
     }
     var portChoices: [String] { var p = e.ports; if !e.port.isEmpty && !p.contains(e.port) { p.insert(e.port, at: 0) }; return p }
     var modeBinding: Binding<TxMode> {
-        Binding(get: { e.txMode }, set: { new in if new == .anyFrequency && e.txMode != .anyFrequency { confirmAny = true } else { e.txMode = new } })
+        Binding(get: { e.txMode }, set: { new in if new == .anyFrequency && e.txMode != .anyFrequency { e.confirmAnyFrequency = true } else { e.txMode = new } })
     }
     func note(_ t: String) -> some View { Text(t).font(.system(size: 11)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true) }
 }

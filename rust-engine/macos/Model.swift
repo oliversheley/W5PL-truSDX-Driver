@@ -356,6 +356,15 @@ final class Engine {
     var toast: String?
     var message = ""
     var selected: UUID?
+    // View-local UI state kept here rather than in SwiftUI @State: the Command Line Tools SDK lacks the SwiftUI
+    // macro plugin that @State needs, and keeping it here lets the app build without the full Xcode.
+    var freqEditing = false
+    var freqEntry = ""
+    var tuneStep: UInt64 = 100
+    var activityTab = 0
+    var macroDraft = ""
+    var qrzDraft = ""
+    var confirmAnyFrequency = false
     var spots: [Spot] = []
     var spotsUpdated: Date?
     var spotsError: String?
