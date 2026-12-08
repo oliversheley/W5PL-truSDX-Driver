@@ -403,9 +403,15 @@ impl Drop for SessionCleanup<'_> {
 }
 const TX_CONFIRM_TIMEOUT:Duration=Duration::from_millis(900);   // WSJT-X waits 1000 ms for trx confirmation
 const TX_CHRONO_FRAMES:u32=960;                                // 20 ms at 48 kHz per request
+/// On macOS (BSD) an accepted socket inherits the listener's non-blocking mode, unlike Linux. The session relies
+/// on blocking reads with short timeouts to pace itself; a non-blocking socket made it spin at 100% CPU.
+fn prepare_stream(stream:&TcpStream)->io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))
+}
 fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,session_id:u64)->Result<()> {
     let _cleanup=SessionCleanup(shared);
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    prepare_stream(&stream)?;
     stream.set_write_timeout(Some(Duration::from_millis(250)))?;
     stream.set_nodelay(true)?;
     let cfg=WebSocketConfig::default().read_buffer_size(8192).write_buffer_size(0).max_write_buffer_size(32768).max_message_size(Some(65536)).max_frame_size(Some(65536));   // TX audio: 64 + 960*8 bytes
@@ -1188,6 +1194,18 @@ mod tx_end_to_end {
         assert!(c.contains(&"RX".into()));
     }
     fn no_peer()->Mutex<Option<WsjtxPeer>> { Mutex::new(None) }
+    #[test] fn accepted_tci_socket_waits_instead_of_spinning() {
+        // Reproduce macOS: the accepted socket comes back non-blocking.
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap(); listener.set_nonblocking(true).unwrap();
+        let _client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let stream=loop { match listener.accept() { Ok((s,_))=>break s, Err(_)=>thread::sleep(Duration::from_millis(5)) } };
+        stream.set_nonblocking(true).unwrap();
+        prepare_stream(&stream).unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(60))).unwrap();
+        let t=Instant::now(); let mut b=[0u8;8];
+        let r=(&stream).read(&mut b);
+        assert!(r.is_err() && t.elapsed()>=Duration::from_millis(45),"read must wait for its timeout, not return at once ({:?})",t.elapsed());
+    }
     /// Runs the supervisor over a sequence of simulated radios (each "reconnection" opens the next one).
     fn supervised(radios:Vec<SimRadio>)->(Arc<Mutex<Rx>>,Arc<AtomicBool>,thread::JoinHandle<Result<()>>) {
         let shared=Arc::new(Mutex::new(Rx::with_tx(Some(TxPolicy::Segments(License::Extra)),Duration::from_secs(150))));
