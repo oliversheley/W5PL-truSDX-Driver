@@ -144,6 +144,36 @@ fn simulated(rate:u32,shared:&Mutex<Rx>,stop:&AtomicBool) {
         thread::sleep(Duration::from_millis(5));
     }
 }
+// A socket timeout is per syscall, not a total handshake/read budget.
+// A trickling peer must not indefinitely delay shutdown or 20 ms audio scheduling.
+struct BudgetSocket { inner:TcpStream, read_until:Instant, write_until:Instant }
+impl BudgetSocket {
+    fn new(inner:TcpStream, budget:Duration)->Self {
+        let end=Instant::now()+budget;
+        Self{inner,read_until:end,write_until:end}
+    }
+    fn arm(&mut self, read:Duration, write:Duration) {
+        let now=Instant::now(); self.read_until=now+read; self.write_until=now+write;
+    }
+    fn remaining(end:Instant)->io::Result<Duration> {
+        let left=end.saturating_duration_since(Instant::now());
+        if left.is_zero() { Err(io::Error::new(io::ErrorKind::TimedOut,"socket operation budget expired")) } else { Ok(left) }
+    }
+}
+impl Read for BudgetSocket {
+    fn read(&mut self,buf:&mut [u8])->io::Result<usize> {
+        self.inner.set_read_timeout(Some(Self::remaining(self.read_until)?))?;
+        self.inner.read(buf)
+    }
+}
+impl Write for BudgetSocket {
+    fn write(&mut self,buf:&[u8])->io::Result<usize> {
+        self.inner.set_write_timeout(Some(Self::remaining(self.write_until)?))?;
+        self.inner.write(buf)
+    }
+    fn flush(&mut self)->io::Result<()> { self.inner.flush() }
+}
+
 struct SessionCleanup<'a>(&'a Mutex<Rx>);
 impl Drop for SessionCleanup<'_> {
     fn drop(&mut self) { if let Ok(mut rx)=self.0.lock() { rx.set_streaming(false); } }
@@ -154,18 +184,19 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool)->Res
     stream.set_write_timeout(Some(Duration::from_millis(250)))?;
     stream.set_nodelay(true)?;
     let cfg=WebSocketConfig::default().read_buffer_size(8192).write_buffer_size(0).max_write_buffer_size(32768).max_message_size(Some(4096)).max_frame_size(Some(4096));
-    let mut ws=accept_hdr_with_config(stream,|req:&Request,response:Response| {
+    let mut ws=accept_hdr_with_config(BudgetSocket::new(stream,Duration::from_secs(2)),|req:&Request,response:Response| {
         if req.headers().contains_key("origin") {
             let err=tungstenite::http::Response::builder().status(403).body(Some("Browser origin refused".into())).unwrap();
             Err(err)
         } else { Ok(response) }
     },Some(cfg)).map_err(|e|format!("handshake: {e}"))?;
-    ws.get_mut().set_read_timeout(Some(Duration::from_millis(5)))?;
+    ws.get_mut().arm(Duration::from_millis(5),Duration::from_millis(250));
     let mut s=Session::new(hz);
     { let mut rx=shared.lock().unwrap(); rx.set_streaming(false); }
     for msg in s.initial() { ws.send(Message::Text(msg.into()))?; }
     let mut deadline=Instant::now();
     while !stopped(stop) {
+        ws.get_mut().arm(Duration::from_millis(5),Duration::from_millis(250));
         match ws.read() {
             Ok(Message::Text(msg))=>{
                 let old_epoch=s.epoch;
@@ -189,6 +220,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool)->Res
             if deadline<now { deadline=now+Duration::from_millis(20); shared.lock().unwrap().primed=false; }
         }
     }
+    ws.get_mut().arm(Duration::from_millis(5),Duration::from_millis(100));
     let _=ws.close(None);
     Ok(())
 }
@@ -324,6 +356,30 @@ mod tests {
         assert_eq!(r.queue.len(),2*BLOCK); assert!(r.primed);
         r.set_streaming(false); r.set_streaming(true);
         assert!(r.queue.is_empty()); assert!(!r.primed);
+    }
+    #[test] fn expired_socket_budget_is_enforced_before_read() {
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer,_)=listener.accept().unwrap();
+        let mut stream=BudgetSocket::new(client,Duration::ZERO);
+        assert_eq!(stream.read(&mut [0;1]).unwrap_err().kind(),io::ErrorKind::TimedOut);
+        assert_eq!(stream.write(b"x").unwrap_err().kind(),io::ErrorKind::TimedOut);
+    }
+    #[test] fn browser_origin_is_rejected() {
+        use tungstenite::client::IntoClientRequest;
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let addr=listener.local_addr().unwrap();
+        let server=thread::spawn(move|| {
+            let (socket,_)=listener.accept().unwrap();
+            serve_client(socket,7038600,&Mutex::new(Rx::new()),&AtomicBool::new(false))
+        });
+        let client=TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut req=format!("ws://{addr}").into_client_request().unwrap();
+        req.headers_mut().insert("origin","https://example.com".parse().unwrap());
+        let response=tungstenite::client(req,client);
+        assert!(matches!(response,Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(ref res))) if res.status().as_u16()==403));
+        assert!(server.join().unwrap().is_err());
     }
     #[test] fn empty_chunk_is_not_fresh_audio() {
         let shared=Mutex::new(Rx::new()); let mut resampler=Resampler::new(7812,48000).unwrap();

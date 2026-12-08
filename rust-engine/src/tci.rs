@@ -24,6 +24,7 @@ impl Session {
                 ("audio_start","0")=>{if !self.streaming {self.epoch=self.epoch.wrapping_add(1);} self.streaming=true;Some("audio_start:0;".into())},
                 ("audio_stop","0")=>{if self.streaming {self.epoch=self.epoch.wrapping_add(1);} self.streaming=false;Some("audio_stop:0;".into())},
                 ("vfo","0,0")=>Some(format!("vfo:0,0,{};",self.hz)),
+                ("vfo",v) if v.starts_with("0,0,")=>Some(format!("vfo:0,0,{};",self.hz)),
                 ("modulation","0"|"0,usb")=>Some("modulation:0,usb;".into()),
                 ("trx",_)=>Some("trx:0,false;".into()),
                 ("tx_enable",_)=>Some("tx_enable:0,false;".into()),
@@ -44,7 +45,7 @@ mod tests {
     use super::*;
     #[test] fn refusal() {
         let mut s=Session::new(7038600);
-        assert_eq!(s.commands("trx:0,true,tci;tx_enable:0,true;vfo:0,0,14074000;"),["trx:0,false;","tx_enable:0,false;"]);
+        assert_eq!(s.commands("trx:0,true,tci;tx_enable:0,true;vfo:0,0,14074000;"),["trx:0,false;","tx_enable:0,false;","vfo:0,0,7038600;"]);
         assert_eq!(s.hz,7038600);
         assert!(!s.streaming);
         assert!(s.commands("audio_start:0").is_empty());

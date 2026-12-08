@@ -132,6 +132,32 @@ mod tests {
         assert_eq!(p.feed(b"\x80\x81;", false), vec![Event::Audio(vec![128,129])]);
         assert_eq!(p.feed(b"\x80\x81;", true), vec![Event::Malformed]);
     }
+    #[test] fn all_legal_audio_byte_values_and_random_chunks() {
+        // Legacy firmware reserves ';' and bumps that sample to the next value.
+        let expected:Vec<u8>=(0..=255).filter(|b|*b!=b';').collect();
+        let mut wire=b"US".to_vec(); wire.extend(&expected); wire.extend(b";FA00007038600;");
+        let mut seed=0x1234_5678u32;
+        for _ in 0..256 {
+            let mut at=0; let mut chunks=Vec::new();
+            while at<wire.len() {
+                seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let end=(at+1+(seed as usize%31)).min(wire.len());
+                chunks.push(&wire[at..end]); at=end;
+            }
+            assert_eq!(collect(&chunks),(expected.clone(),vec![b"FA00007038600;".to_vec()]));
+        }
+    }
+    #[test] fn random_noise_never_grows_cat_state_unbounded() {
+        let mut seed=1u32;
+        let mut parser=Parser::new(Framing::Strict);
+        for _ in 0..10000 {
+            let bytes:Vec<u8>=(0..17).map(|_|{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);(seed>>24) as u8}).collect();
+            parser.feed(&bytes,false);
+            assert!(parser.pending.len()<=Parser::MAX_CAT);
+        }
+        parser.reset();
+        assert_eq!(parser.feed(b"US\x80;",false),vec![Event::Audio(vec![128])]);
+    }
     #[test] fn reject_setters() {
         for d in [b"TX0;".as_slice(), b"KY TEST;", b"FA00007040000;", b"FA;TX;", b"RX;", b"tx;"] {
             assert!(!rx_query(d));
