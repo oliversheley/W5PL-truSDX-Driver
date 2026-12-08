@@ -28,7 +28,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: rust-engine-macos
-          path: rust-engine/target/release/airwave-engine
+          path: rust-engine/target/release/beerwave-engine
           retention-days: 14
       - name: Build bundled SwiftUI and Rust macOS app
         run: bash macos/build.sh
@@ -43,8 +43,8 @@ jobs:
         run: bash macos/sign.sh
       - name: Package app
         run: |
-          ditto -c -k --keepParent build/Airwave.app build/Airwave-macos.zip
-          shasum -a 256 build/Airwave-macos.zip > build/SHA256SUMS.txt
+          ditto -c -k --keepParent build/BeerWave.app build/BeerWave-macos.zip
+          shasum -a 256 build/BeerWave-macos.zip > build/SHA256SUMS.txt
       - name: Screenshot the app running against the simulated radio
         timeout-minutes: 5
         run: |
@@ -52,22 +52,22 @@ jobs:
           python3 -m pip install --quiet --break-system-packages "websockets>=14,<16" || python3 -m pip install --quiet --user "websockets>=14,<16" || true
           python3 macos/ci/demo_wsjtx.py 2237 200 &
           python3 macos/ci/tci_client.py ws://127.0.0.1:50071 200 &
-          TRUSDX_SNAPSHOT_DIR="$PWD/build/screenshots" build/Airwave.app/Contents/MacOS/truSDX || echo "snapshot run exited $?"
+          TRUSDX_SNAPSHOT_DIR="$PWD/build/screenshots" build/BeerWave.app/Contents/MacOS/truSDX || echo "snapshot run exited $?"
           ls -l build/screenshots
           test -n "$(ls build/screenshots/*.png 2>/dev/null)"
           for f in build/screenshots/*.png; do n=$(basename "$f"); base64 -i "$f" -b 76 | sed "s/^/PNG:$n:/"; done
       - name: Upload native macOS app
         uses: actions/upload-artifact@v4
         with:
-          name: airwave-macos-app
+          name: beerwave-macos-app
           path: |
-            rust-engine/build/Airwave-macos.zip
+            rust-engine/build/BeerWave-macos.zip
             rust-engine/build/SHA256SUMS.txt
           retention-days: 14
       - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: airwave-screenshots
+          name: beerwave-screenshots
           path: rust-engine/build/screenshots
           retention-days: 14

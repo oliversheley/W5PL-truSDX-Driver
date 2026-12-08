@@ -20,7 +20,7 @@
 		A0D388D2E590AB130AA9BF2F /* Model.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Model.swift; sourceTree = "<group>"; };
 		8C3C121807E41D17716D6A25 /* Services.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Services.swift; sourceTree = "<group>"; };
 		124CA9BC5B6923FBF456604E /* Views.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views.swift; sourceTree = "<group>"; };
-		D2A57DC1D883FD21FB995169 /* Airwave.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Airwave.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D2A57DC1D883FD21FB995169 /* BeerWave.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = BeerWave.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -57,7 +57,7 @@
 		86024CAD1E83101D97359D73 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				D2A57DC1D883FD21FB995169 /* Airwave.app */,
+				D2A57DC1D883FD21FB995169 /* BeerWave.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -65,9 +65,9 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		42AEFBAE01D2DFD981F7DA7D /* Airwave */ = {
+		42AEFBAE01D2DFD981F7DA7D /* BeerWave */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = B96B5D8575283A646261690A /* Build configuration list for PBXNativeTarget "Airwave" */;
+			buildConfigurationList = B96B5D8575283A646261690A /* Build configuration list for PBXNativeTarget "BeerWave" */;
 			buildPhases = (
 				0F78FE532035D122ED352DBA /* Sources */,
 				DAF6AA633395B1B76148E35B /* Frameworks */,
@@ -78,9 +78,9 @@
 			);
 			dependencies = (
 			);
-			name = Airwave;
-			productName = Airwave;
-			productReference = D2A57DC1D883FD21FB995169 /* Airwave.app */;
+			name = BeerWave;
+			productName = BeerWave;
+			productReference = D2A57DC1D883FD21FB995169 /* BeerWave.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -93,7 +93,7 @@
 				LastSwiftUpdateCheck = 1600;
 				LastUpgradeCheck = 1600;
 			};
-			buildConfigurationList = 9873F885523C5B8D7C91F5AE /* Build configuration list for PBXProject "Airwave" */;
+			buildConfigurationList = 9873F885523C5B8D7C91F5AE /* Build configuration list for PBXProject "BeerWave" */;
 			compatibilityVersion = "Xcode 14.0";
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
@@ -106,7 +106,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				42AEFBAE01D2DFD981F7DA7D /* Airwave */,
+				42AEFBAE01D2DFD981F7DA7D /* BeerWave */,
 			);
 		};
 /* End PBXProject section */
@@ -139,7 +139,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -e\n# Build the Rust engine and put it next to the app executable (Contents/MacOS/airwave-engine).\nif [ -f \"$HOME/.cargo/env\" ]; then . \"$HOME/.cargo/env\"; fi\ncd \"$SRCROOT/..\"\ncargo build --locked --release\nmkdir -p \"$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH\"\ncp target/release/airwave-engine \"$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/airwave-engine\"\n";
+			shellScript = "set -e\n# Build the Rust engine and put it next to the app executable (Contents/MacOS/beerwave-engine).\nif [ -f \"$HOME/.cargo/env\" ]; then . \"$HOME/.cargo/env\"; fi\ncd \"$SRCROOT/..\"\ncargo build --locked --release\nmkdir -p \"$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH\"\ncp target/release/beerwave-engine \"$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/beerwave-engine\"\n";
 			showEnvVarsInLog = 0;
 		};
 /* End PBXShellScriptBuildPhase section */
@@ -197,14 +197,14 @@
 				ENABLE_HARDENED_RUNTIME = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = Airwave;
+				INFOPLIST_KEY_CFBundleDisplayName = BeerWave;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "GPL-3.0-or-later";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MARKETING_VERSION = 0.4.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.oliversheley.airwave;
-				PRODUCT_NAME = Airwave;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.oliversheley.beerwave;
+				PRODUCT_NAME = BeerWave;
 				SDKROOT = macosx;
 				SWIFT_VERSION = 5.0;
 			};
@@ -221,14 +221,14 @@
 				ENABLE_HARDENED_RUNTIME = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = Airwave;
+				INFOPLIST_KEY_CFBundleDisplayName = BeerWave;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "GPL-3.0-or-later";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MARKETING_VERSION = 0.4.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.oliversheley.airwave;
-				PRODUCT_NAME = Airwave;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.oliversheley.beerwave;
+				PRODUCT_NAME = BeerWave;
 				SDKROOT = macosx;
 				SWIFT_VERSION = 5.0;
 			};
@@ -237,7 +237,7 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		9873F885523C5B8D7C91F5AE /* Build configuration list for PBXProject "Airwave" */ = {
+		9873F885523C5B8D7C91F5AE /* Build configuration list for PBXProject "BeerWave" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				6F0B85FC643AF9C218F627EA /* Debug */,
@@ -246,7 +246,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		B96B5D8575283A646261690A /* Build configuration list for PBXNativeTarget "Airwave" */ = {
+		B96B5D8575283A646261690A /* Build configuration list for PBXNativeTarget "BeerWave" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				CB8FE7DDB06B8A28E578DE77 /* Debug */,

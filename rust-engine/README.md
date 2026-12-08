@@ -66,13 +66,13 @@ Remaining gates: full byte-level nG qualification, actual WSJT-X reception, hard
 ## macOS app (SwiftUI, macOS 14+)
 
     bash macos/build.sh
-    open build/Airwave.app
+    open build/BeerWave.app
 
 Tabs: **Operate** (frequency, band and mode presets, transmit with HALT TX, audio meters and monitor; spectrum /
 waterfall / combined scope; Decode, Messages and Band Activity with a detail card to call, log or copy),
 **Logbook** (ADIF export, QRZ and LoTW upload), **Map** (stations heard, PSK Reporter "who hears me", grey line,
 solar conditions), **Tools** (DT timing, clock check, capture and replay, diagnostics, log) and **Settings**.
-A menu-bar item shows `Airwave · Off / RX / TX / LOCK / ?`.
+A menu-bar item shows `BeerWave · Off / RX / TX / LOCK / ?`.
 
 How it fits together:
 - The app runs the bundled Rust engine with `--app --wsjtx-udp 2237`. The engine owns the radio (serial, keying,

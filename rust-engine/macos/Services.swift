@@ -11,8 +11,15 @@ import UserNotifications
 // MARK: - Keychain (QRZ logbook API key)
 
 enum Keychain {
-    static let service = "io.github.oliversheley.airwave"
+    static let service = "io.github.oliversheley.beerwave"
+    /// Items saved before the rename to BeerWave live under the old service name; they are copied across on first read.
+    static let oldService = "io.github.oliversheley.airwave"
     static func get(_ account: String) -> String? {
+        if let v = read(service, account) { return v }
+        guard let v = read(oldService, account) else { return nil }
+        set(account, v); return v
+    }
+    private static func read(_ service: String, _ account: String) -> String? {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                                 kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
         var out: CFTypeRef?
@@ -46,7 +53,7 @@ enum PSKReporter {
         var c = URLComponents(string: "https://retrieve.pskreporter.info/query")!
         c.queryItems = [URLQueryItem(name: "senderCallsign", value: call), URLQueryItem(name: "flowStartSeconds", value: String(-seconds)),
                         URLQueryItem(name: "rronly", value: "1"), URLQueryItem(name: "noactive", value: "1"),
-                        URLQueryItem(name: "appcontact", value: "Airwave-macOS")]
+                        URLQueryItem(name: "appcontact", value: "BeerWave-macOS")]
         var req = URLRequest(url: c.url!); req.timeoutInterval = 20
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
@@ -144,7 +151,7 @@ enum QRZLogbook {
         var req = URLRequest(url: URL(string: "https://logbook.qrz.com/api")!)
         req.httpMethod = "POST"; req.timeoutInterval = 20
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        req.setValue("Airwave-macOS/\(Engine.version)", forHTTPHeaderField: "User-Agent")
+        req.setValue("BeerWave-macOS/\(Engine.version)", forHTTPHeaderField: "User-Agent")
         var allowed = CharacterSet.alphanumerics; allowed.insert(charactersIn: "-._~")
         func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: allowed) ?? "" }
         req.httpBody = Data("KEY=\(enc(key))&ACTION=INSERT&ADIF=\(enc(adif))".utf8)
@@ -164,7 +171,7 @@ enum LoTW {
     static var installed: Bool { FileManager.default.isExecutableFile(atPath: tqsl.path) }
     /// Sign and upload with ARRL's TQSL (which holds your LoTW certificate). Returns TQSL's exit status and output.
     static func upload(adif: String) async -> (Int32, String) {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("airwave-lotw-\(Int(Date().timeIntervalSince1970)).adi")
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("beerwave-lotw-\(Int(Date().timeIntervalSince1970)).adi")
         do { try adif.write(to: file, atomically: true, encoding: .utf8) } catch { return (-1, error.localizedDescription) }
         return await withCheckedContinuation { cont in
             let p = Process(); let out = Pipe()

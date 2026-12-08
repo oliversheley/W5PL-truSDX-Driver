@@ -1,12 +1,12 @@
 #!/bin/bash
-# Developer ID signing and notarisation for build/Airwave.app. Used by CI only when these are set:
+# Developer ID signing and notarisation for build/BeerWave.app. Used by CI only when these are set:
 #   MACOS_CERT_P12        base64 of the "Developer ID Application" certificate + key exported as .p12
 #   MACOS_CERT_PASSWORD   password of that .p12
 #   AC_API_KEY_P8         base64 of an App Store Connect API key (.p8) with Developer access
 #   AC_API_KEY_ID, AC_API_ISSUER   that key's ID and issuer ID
 set -euo pipefail
 cd "$(dirname "$0")/.."
-APP="build/Airwave.app"
+APP="build/BeerWave.app"
 KC="$RUNNER_TEMP/signing.keychain-db"; KCPASS="$(uuidgen)"
 security create-keychain -p "$KCPASS" "$KC"
 security set-keychain-settings -lut 3600 "$KC"
@@ -18,7 +18,7 @@ security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr 
 IDENTITY=$(security find-identity -v -p codesigning "$KC" | awk -F'"' '/Developer ID Application/ {print $2; exit}')
 test -n "$IDENTITY"
 # Inner binary first, then the bundle; hardened runtime and secure timestamps are required for notarisation.
-codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/MacOS/airwave-engine"
+codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/MacOS/beerwave-engine"
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
 codesign --verify --strict --deep --verbose=2 "$APP"
 echo "$AC_API_KEY_P8" | base64 --decode > "$RUNNER_TEMP/key.p8"

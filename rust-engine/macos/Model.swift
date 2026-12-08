@@ -255,6 +255,30 @@ enum Modes {
     }
 }
 
+/// Label blocks for the band map: well-known activity on each band. `dial` is the USB dial that puts the activity
+/// in the passband; `mode` is set when the block is one of the app's modes, so clicking it also selects that mode.
+struct BandMarker: Identifiable {
+    var id: String { label + String(hz) }
+    let label: String
+    let hz: UInt64        // where it is drawn
+    let dial: UInt64      // where clicking tunes
+    let mode: String?
+    let kind: Kind
+    enum Kind { case digital, beacon, image }
+    static func on(_ band: Band) -> [BandMarker] {
+        var out: [BandMarker] = []
+        for m in Modes.plans { if let hz = Modes.dials[m]?[band.name] { out.append(BandMarker(label: m, hz: hz, dial: hz, mode: m, kind: .digital)) } }
+        let psk: [String: UInt64] = ["80m": 3_580_000, "40m": 7_070_000, "30m": 10_142_000, "20m": 14_070_000, "17m": 18_100_000, "15m": 21_070_000, "12m": 24_920_000, "10m": 28_120_000]
+        if let hz = psk[band.name] { out.append(BandMarker(label: "PSK31", hz: hz, dial: hz, mode: nil, kind: .digital)) }
+        // NCDXF/IARU International Beacon Project: 18 stations take turns, 10 s each, on these five frequencies.
+        let ibp: [String: UInt64] = ["20m": 14_100_000, "17m": 18_110_000, "15m": 21_150_000, "12m": 24_930_000, "10m": 28_200_000]
+        if let hz = ibp[band.name] { out.append(BandMarker(label: "IBP beacons", hz: hz, dial: hz - 1_000, mode: nil, kind: .beacon)) }
+        let sstv: [String: UInt64] = ["80m": 3_845_000, "40m": 7_171_000, "20m": 14_230_000, "15m": 21_340_000, "10m": 28_680_000]
+        if let hz = sstv[band.name] { out.append(BandMarker(label: "SSTV", hz: hz, dial: hz, mode: nil, kind: .image)) }
+        return out.sorted { $0.hz < $1.hz }
+    }
+}
+
 enum Phase { case stopped, starting, running, stopping }
 enum TxMode: String { case segments, anyFrequency }
 /// US licence class; the engine enforces its HF data segments (47 CFR 97.301, 97.305(c), ITU Region 2).
@@ -263,6 +287,16 @@ enum LicenseClass: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var name: String { switch self { case .technician: "Technician"; case .general: "General"; case .extra: "Amateur Extra" } }
     var short: String { switch self { case .technician: "Technician"; case .general: "General"; case .extra: "Extra" } }
+    /// HF data segments in Hz; mirrors the engine's tables in tx.rs (the engine is what actually enforces them).
+    var segments: [(UInt64, UInt64)] {
+        switch self {
+        case .extra: [(1_800_000, 2_000_000), (3_500_000, 3_600_000), (7_000_000, 7_125_000), (10_100_000, 10_150_000), (14_000_000, 14_150_000),
+                      (18_068_000, 18_110_000), (21_000_000, 21_200_000), (24_890_000, 24_930_000), (28_000_000, 28_300_000)]
+        case .general: [(1_800_000, 2_000_000), (3_525_000, 3_600_000), (7_025_000, 7_125_000), (10_100_000, 10_150_000), (14_025_000, 14_150_000),
+                        (18_068_000, 18_110_000), (21_025_000, 21_200_000), (24_890_000, 24_930_000), (28_000_000, 28_300_000)]
+        case .technician: [(28_000_000, 28_300_000)]
+        }
+    }
     /// Where FT8/FT4/WSPR/JS8 may be sent, as shown to the operator. Must match the engine's tables in tx.rs.
     var segmentsText: String {
         switch self {
@@ -383,6 +417,8 @@ final class Engine {
     var tuneStep: UInt64 = 100
     var activityTab = 0
     var stationEditing = false
+    var bandMapHoverHz: UInt64?
+    var bandMapRows = 2
     var macroDraft = ""
     var qrzDraft = ""
     var confirmAnyFrequency = false
@@ -420,6 +456,7 @@ final class Engine {
     @ObservationIgnored private let defaults = UserDefaults.standard
 
     private init() {
+        Engine.migrateFromAirwave()
         let d = UserDefaults.standard
         func b(_ k: String, _ v: Bool) -> Bool { d.object(forKey: k) as? Bool ?? v }
         func i(_ k: String, _ v: Int) -> Int { d.object(forKey: k) as? Int ?? v }
@@ -495,13 +532,13 @@ final class Engine {
     }
     var menuTitle: String {
         switch phase {
-        case .stopped: return "Airwave · Off"
-        case .starting: return "Airwave · …"
-        case .stopping: return "Airwave · Stopping"
+        case .stopped: return "BeerWave · Off"
+        case .starting: return "BeerWave · …"
+        case .stopping: return "BeerWave · Stopping"
         case .running:
-            if transmitting { return "Airwave · TX" }
-            if lockedOut { return "Airwave · LOCK" }
-            return receiving ? "Airwave · RX" : "Airwave · ?"
+            if transmitting { return "BeerWave · TX" }
+            if lockedOut { return "BeerWave · LOCK" }
+            return receiving ? "BeerWave · RX" : "BeerWave · ?"
         }
     }
     var validationError: String? {
@@ -515,7 +552,7 @@ final class Engine {
         if captureEnabled && captureURL == nil { return "Choose where to save the capture" }
         return nil
     }
-    var engineURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/airwave-engine") }
+    var engineURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/beerwave-engine") }
 
     func arguments() -> [String] {
         var a = ["--app", "--listen", String(listenPort), "--dial-hz", String(dialHz), "--rx-rate", String(rxRate)]
@@ -597,6 +634,10 @@ final class Engine {
     func tune(_ hz: UInt64) {
         guard (100_000...60_000_000).contains(hz) else { flash("Frequency out of range"); return }
         if running { send("TUNE \(hz)") } else { dialHz = Int(hz) }
+    }
+    func tune(marker m: BandMarker) {
+        if let mode = m.mode { plan = mode }
+        tune(m.dial)
     }
     func tune(band: Band) {
         if let hz = Modes.dials[plan]?[band.name] { tune(hz) } else { flash("No \(plan) frequency on \(band.name)") }
@@ -828,12 +869,14 @@ final class Engine {
 
     // MARK: spectrum and waterfall
 
-    static let paletteNames = ["Classic", "Ocean", "Ember", "Gray"]
+    static let paletteNames = ["Deep Blue", "Ocean", "Ember", "Gray", "Rainbow"]
     private static let paletteStops: [[(Double, Double, Double)]] = [
-        [(0.02, 0.03, 0.14), (0.04, 0.10, 0.42), (0.05, 0.30, 0.85), (0.10, 0.78, 0.95), (0.35, 0.95, 0.40), (1.0, 0.92, 0.20), (1.0, 0.42, 0.10), (1, 1, 1)],
+        // Deep Blue (default): the noise floor sits in a lively blue, signals climb through cyan and green to yellow and red.
+        [(0.0, 0.0, 0.14), (0.02, 0.07, 0.48), (0.04, 0.17, 0.80), (0.05, 0.62, 0.95), (0.20, 0.92, 0.45), (0.98, 0.95, 0.15), (1.0, 0.40, 0.05), (0.92, 0.04, 0.06)],
         [(0.01, 0.02, 0.08), (0.05, 0.10, 0.35), (0.10, 0.30, 0.60), (0.15, 0.60, 0.70), (0.45, 0.85, 0.75), (0.90, 0.98, 0.85), (1, 1, 1)],
         [(0.02, 0.0, 0.02), (0.25, 0.02, 0.20), (0.55, 0.05, 0.15), (0.85, 0.25, 0.05), (1.0, 0.60, 0.10), (1.0, 0.92, 0.50), (1, 1, 1)],
         [(0, 0, 0), (1, 1, 1)],
+        [(0.02, 0.03, 0.14), (0.04, 0.10, 0.42), (0.05, 0.30, 0.85), (0.10, 0.78, 0.95), (0.35, 0.95, 0.40), (1.0, 0.92, 0.20), (1.0, 0.42, 0.10), (1, 1, 1)],
     ]
     private static let palettes: [[(UInt8, UInt8, UInt8)]] = paletteStops.map { stops in
         (0..<256).map { i in
@@ -1042,7 +1085,7 @@ final class Engine {
     func chooseCapture() {
         let panel = NSSavePanel()
         panel.title = "Capture raw RX stream"
-        panel.nameFieldStringValue = "airwave-capture-\(Int(Date().timeIntervalSince1970)).bin"
+        panel.nameFieldStringValue = "beerwave-capture-\(Int(Date().timeIntervalSince1970)).bin"
         panel.allowedContentTypes = [.data]
         if panel.runModal() == .OK, let url = panel.url {
             if FileManager.default.fileExists(atPath: url.path) { flash("That file exists; captures never overwrite"); return }
@@ -1085,8 +1128,21 @@ final class Engine {
 
     // MARK: logbook
 
+    /// The app was called Airwave before; bring its settings and logbook across once, on the first BeerWave launch.
+    static func migrateFromAirwave() {
+        let d = UserDefaults.standard
+        guard !d.bool(forKey: "migratedFromAirwave") else { return }
+        if let old = UserDefaults(suiteName: "io.github.oliversheley.airwave")?.dictionaryRepresentation() {
+            for (k, v) in old where d.object(forKey: k) == nil && !k.hasPrefix("NS") && !k.hasPrefix("Apple") && !k.hasPrefix("com.apple") { d.set(v, forKey: k) }
+        }
+        let fm = FileManager.default, support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let oldDir = support.appendingPathComponent("Airwave", isDirectory: true), newDir = support.appendingPathComponent("BeerWave", isDirectory: true)
+        if fm.fileExists(atPath: oldDir.path) && !fm.fileExists(atPath: newDir.path) { try? fm.copyItem(at: oldDir, to: newDir) }
+        d.set(true, forKey: "migratedFromAirwave")
+    }
+
     private var logbookURL: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Airwave", isDirectory: true)
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("BeerWave", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent(snapshot ? "logbook-snapshot.json" : "logbook.json")
     }
@@ -1115,7 +1171,7 @@ final class Engine {
         func f(_ tag: String, _ v: String) -> String { v.isEmpty ? "" : "<\(tag):\(v.utf8.count)>\(v) " }
         let date = DateFormatter(); date.dateFormat = "yyyyMMdd"; date.timeZone = TimeZone(identifier: "UTC")
         let time = DateFormatter(); time.dateFormat = "HHmmss"; time.timeZone = TimeZone(identifier: "UTC")
-        var out = "Airwave \(Engine.version) logbook export\n<ADIF_VER:5>3.1.4 <PROGRAMID:7>Airwave <EOH>\n"
+        var out = "BeerWave \(Engine.version) logbook export\n<ADIF_VER:5>3.1.4 <PROGRAMID:8>BeerWave <EOH>\n"
         for q in list.reversed() {
             var mode = q.mode, sub = ""
             if ["FT4", "JS8", "FST4", "Q65"].contains(q.mode) { mode = "MFSK"; sub = q.mode }
@@ -1130,7 +1186,7 @@ final class Engine {
     }
     func exportAdif() {
         let panel = NSSavePanel()
-        panel.title = "Export ADIF"; panel.nameFieldStringValue = "airwave-log.adi"
+        panel.title = "Export ADIF"; panel.nameFieldStringValue = "beerwave-log.adi"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do { try adif().write(to: url, atomically: true, encoding: .utf8); flash("Exported \(qsos.count) QSOs") } catch { flash("Export failed: \(error.localizedDescription)") }
     }

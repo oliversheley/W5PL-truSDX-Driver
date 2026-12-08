@@ -143,6 +143,9 @@ struct SpectrumCanvas: View {
         let tags = e.signalLabels ? labels() : []
         let rx = e.wsjtxLive ? e.wsjtx?.rxDf : nil
         let tx = e.wsjtxLive ? e.wsjtx?.txDf : nil
+        GeometryReader { geo in
+        let placed = Self.place(tags, size: geo.size)
+        ZStack(alignment: .topLeading) {
         Canvas { ctx, size in
             let g = Scope.gutter
             let w = size.width - g, h = size.height
@@ -189,24 +192,41 @@ struct SpectrumCanvas: View {
                 }
                 ctx.stroke(pk, with: .color(Theme.amber.opacity(0.7)), lineWidth: 0.8)
             }
-            // decode tags: callsign at the signal's audio offset
-            var used: [ClosedRange<CGFloat>] = []   // one row of labels keeps the trace readable
-            for t in tags {
-                let cx = x(Double(t.df) + 25)
-                guard cx > g, cx < size.width else { continue }
-                let width = CGFloat(t.text.count) * 6.6 + 12
-                let r = (cx - width / 2)...(cx + width / 2)
-                if used.contains(where: { $0.overlaps(r) }) { continue }
-                used.append(r)
-                let ty: CGFloat = 9
-                ctx.stroke(Path { p in p.move(to: CGPoint(x: cx, y: ty + 8)); p.addLine(to: CGPoint(x: cx, y: h)) }, with: .color(t.color.opacity(0.55)), lineWidth: 1)
-                let rect = CGRect(x: cx - width / 2, y: ty - 8, width: width, height: 16)
-                ctx.fill(Path(roundedRect: rect, cornerRadius: 4), with: .color(t.color.opacity(0.9)))
-                ctx.draw(Text(t.text).font(.system(size: 10.5, weight: .bold)).foregroundColor(.white), at: CGPoint(x: cx, y: ty))
+            // decode tags: callsign at the signal's audio offset (the blocks themselves are buttons, drawn below)
+            for t in placed {
+                ctx.stroke(Path { p in p.move(to: CGPoint(x: t.x, y: 17)); p.addLine(to: CGPoint(x: t.x, y: h)) }, with: .color(t.tag.color.opacity(0.55)), lineWidth: 1)
             }
         }
+        ForEach(placed, id: \.tag.id) { t in
+            Button { e.selected = t.tag.id } label: {
+                Text(t.tag.text).font(.system(size: 10.5, weight: .bold)).foregroundStyle(.white)
+                    .frame(width: t.width, height: 16)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(t.tag.color.opacity(e.selected == t.tag.id ? 1 : 0.9)))
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(e.selected == t.tag.id ? 0.9 : 0)))
+            }
+            .buttonStyle(.plain)
+            .help("\(t.tag.text) at \(t.tag.df) Hz — click for details, double-click a decode to answer")
+            .position(x: t.x, y: 9)
+        }
+        }
+        }
     }
-    struct Tag { let df: Int; let text: String; let color: Color }
+    struct Placed { let tag: Tag; let x: CGFloat; let width: CGFloat }
+    /// One row of tags keeps the trace readable: longer calls first, skip any that would overlap.
+    static func place(_ tags: [Tag], size: CGSize) -> [Placed] {
+        let g = Scope.gutter, w = size.width - g
+        var used: [ClosedRange<CGFloat>] = []; var out: [Placed] = []
+        for t in tags {
+            let cx = g + w * (Double(t.df) + 25) / Engine.spanHz
+            guard cx > g, cx < size.width else { continue }
+            let width = CGFloat(t.text.count) * 6.6 + 12
+            let r = (cx - width / 2)...(cx + width / 2)
+            if used.contains(where: { $0.overlaps(r) }) { continue }
+            used.append(r); out.append(Placed(tag: t, x: cx, width: width))
+        }
+        return out
+    }
+    struct Tag { let id: UUID; let df: Int; let text: String; let color: Color }
     func labels() -> [Tag] {
         let cutoff = Date().addingTimeInterval(-e.period * 2 - 3)
         var seen = Set<String>(); var out: [Tag] = []
@@ -214,7 +234,7 @@ struct SpectrumCanvas: View {
             guard let s = d.sender, !seen.contains(s.call) else { continue }
             seen.insert(s.call)
             let color = d.addressedTo(e.myCall) ? Theme.red : (d.isCQ ? Color(red: 0.1, green: 0.6, blue: 0.25) : Color(red: 0.2, green: 0.35, blue: 0.75))
-            out.append(Tag(df: d.df, text: s.call, color: color))
+            out.append(Tag(id: d.id, df: d.df, text: s.call, color: color))
         }
         return out.sorted { $0.text.count > $1.text.count }
     }
@@ -325,7 +345,7 @@ struct TopBar: View {
             Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: 26, weight: .semibold))
                 .foregroundStyle(LinearGradient(colors: [Theme.cyan, Theme.blue], startPoint: .top, endPoint: .bottom))
             VStack(alignment: .leading, spacing: 2) {
-                Text("Airwave v\(String(Engine.version.prefix(3)))").font(.system(size: 17, weight: .bold))
+                Text("BeerWave v\(String(Engine.version.prefix(3)))").font(.system(size: 17, weight: .bold))
                 Text("for (tr)uSDX / nG  ·  FT8  ·  WSPR  ·  JS8Call  ·  TCI").font(.system(size: 11)).foregroundStyle(Theme.text2)
             }
             .fixedSize()
@@ -681,6 +701,111 @@ struct AudioCard: View {
 
 enum Scope { static let gutter: CGFloat = 58 }
 
+/// Whole-band strip above the scope: your licence's data segments, label blocks for known activity, and a yellow
+/// bracket for what the radio is hearing now. Click a block to tune to it (and pick its mode); click the scale to
+/// put that frequency in the middle of the waterfall.
+struct BandMap: View {
+    @Bindable var e: Engine
+    static let rowH: CGFloat = 19, scaleH: CGFloat = 22
+    var body: some View {
+        if let band = Band.of(e.dial) {
+            let markers = BandMarker.on(band)
+            GeometryReader { g in
+                let w = g.size.width
+                let span = Double(band.highHz - band.lowHz)
+                let x: (UInt64) -> CGFloat = { hz in w * CGFloat(Double(Int64(hz) - Int64(band.lowHz)) / span) }
+                let placed = Self.layout(markers, x: x, width: w)
+                let rows = (placed.map(\.row).max() ?? 0) + 1
+                let blocksH = CGFloat(rows) * Self.rowH + 4
+                ZStack(alignment: .topLeading) {
+                    Canvas { ctx, size in
+                        let top = blocksH, h = size.height
+                        // band background and your licence's data segments
+                        ctx.fill(Path(CGRect(x: 0, y: top, width: size.width, height: h - top)), with: .color(Color.white.opacity(0.06)))
+                        for (lo, hi) in e.license.segments where hi > band.lowHz && lo < band.highHz {
+                            let a = max(0, x(max(lo, band.lowHz))), b = min(size.width, x(min(hi, band.highHz)))
+                            ctx.fill(Path(CGRect(x: a, y: top, width: b - a, height: 4)), with: .color(Theme.green.opacity(0.55)))
+                        }
+                        // ticks and labels
+                        let step = Self.tickStep(span)
+                        var t = (band.lowHz / step + 1) * step
+                        while t < band.highHz {
+                            let xx = x(t)
+                            ctx.stroke(Path { p in p.move(to: CGPoint(x: xx, y: top + 4)); p.addLine(to: CGPoint(x: xx, y: top + 10)) }, with: .color(.white.opacity(0.45)), lineWidth: 1)
+                            ctx.draw(Text(String(format: step >= 100_000 ? "%.1f" : "%.2f", Double(t) / 1e6)).font(.system(size: 10).monospacedDigit()).foregroundColor(.white.opacity(0.65)),
+                                     at: CGPoint(x: xx, y: top + 16))
+                            t += step
+                        }
+                        // stalks from each block down to the scale
+                        for p in placed {
+                            let y0 = CGFloat(p.row) * Self.rowH + Self.rowH - 2
+                            ctx.stroke(Path { q in q.move(to: CGPoint(x: p.x, y: y0)); q.addLine(to: CGPoint(x: p.x, y: top + 4)) }, with: .color(p.color.opacity(0.8)), lineWidth: 1)
+                        }
+                        // what the radio hears now: dial to dial + 3.9 kHz (at least a few pixels wide)
+                        let a = x(e.dial), b = max(a + 6, x(e.dial + UInt64(Engine.spanHz)))
+                        ctx.stroke(Path { q in q.move(to: CGPoint(x: a, y: top + 9)); q.addLine(to: CGPoint(x: a, y: top + 1)); q.addLine(to: CGPoint(x: b, y: top + 1)); q.addLine(to: CGPoint(x: b, y: top + 9)) },
+                                   with: .color(Theme.amber), lineWidth: 2.5)
+                        if let hv = e.bandMapHoverHz {
+                            let xx = x(hv)
+                            ctx.stroke(Path { q in q.move(to: CGPoint(x: xx, y: top)); q.addLine(to: CGPoint(x: xx, y: h)) }, with: .color(.white.opacity(0.6)), lineWidth: 1)
+                        }
+                    }
+                    // click the scale to tune
+                    Color.clear.contentShape(Rectangle())
+                        .frame(height: Self.scaleH).offset(y: blocksH)
+                        .onContinuousHover { phase in
+                            if case .active(let pt) = phase { e.bandMapHoverHz = band.lowHz + UInt64(max(0, min(span, Double(pt.x / w) * span))) } else { e.bandMapHoverHz = nil }
+                        }
+                        .onTapGesture { pt in
+                            let f = Double(band.lowHz) + Double(pt.x / w) * span
+                            let dial = UInt64(((f - Engine.spanHz / 2) / 100).rounded()) * 100   // clicked frequency lands mid-waterfall
+                            e.tune(max(band.lowHz, dial))
+                        }
+                        .help(e.bandMapHoverHz.map { String(format: "Click to listen around %.3f MHz", Double($0) / 1e6) } ?? "Click to tune")
+                    Color.clear.preference(key: RowsKey.self, value: rows)
+                    ForEach(placed, id: \.marker.id) { p in
+                        Button { e.tune(marker: p.marker) } label: {
+                            Text(p.marker.label).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Color.black.opacity(0.85))
+                                .padding(.horizontal, 5).frame(height: Self.rowH - 4)
+                                .background(RoundedRectangle(cornerRadius: 3).fill(p.color))
+                                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.black.opacity(0.35)))
+                        }
+                        .buttonStyle(.plain)
+                        .help(String(format: "%@ · %.4f MHz — click to tune", p.marker.label, Double(p.marker.hz) / 1e6))
+                        .position(x: p.x, y: CGFloat(p.row) * Self.rowH + Self.rowH / 2)
+                    }
+                }
+            }
+            .frame(height: CGFloat(e.bandMapRows) * Self.rowH + 4 + Self.scaleH)
+            .onPreferenceChange(RowsKey.self) { e.bandMapRows = max(1, $0) }
+        }
+    }
+    struct RowsKey: PreferenceKey { static let defaultValue = 1; static func reduce(value: inout Int, nextValue: () -> Int) { value = max(value, nextValue()) } }
+    struct Placed { let marker: BandMarker; let x: CGFloat; let row: Int; let color: Color }
+    static func color(_ k: BandMarker.Kind) -> Color {
+        switch k { case .digital: Color(red: 0.45, green: 0.95, blue: 0.80); case .beacon: Color(red: 1.0, green: 0.82, blue: 0.35); case .image: Color(red: 0.78, green: 0.66, blue: 1.0) }
+    }
+    /// Greedy rows so blocks never overlap; the bottom row is filled first, like a band map.
+    static func layout(_ ms: [BandMarker], x: (UInt64) -> CGFloat, width: CGFloat) -> [Placed] {
+        var ends: [CGFloat] = []; var out: [Placed] = []
+        for m in ms {
+            let cx = max(4, min(width - 4, x(m.hz)))
+            let half = (CGFloat(m.label.count) * 6.6 + 12) / 2
+            var row = 0
+            while row < ends.count && ends[row] > cx - half - 4 { row += 1 }
+            if row == ends.count { ends.append(0) }
+            ends[row] = cx + half
+            out.append(Placed(marker: m, x: min(max(cx, half), width - half), row: row, color: color(m.kind)))
+        }
+        let n = max(1, ends.count)
+        return out.map { Placed(marker: $0.marker, x: $0.x, row: n - 1 - $0.row, color: $0.color) }
+    }
+    static func tickStep(_ span: Double) -> UInt64 {
+        for s: UInt64 in [5_000, 10_000, 25_000, 50_000, 100_000, 250_000] where span / Double(s) <= 9 { return s }
+        return 500_000
+    }
+}
+
 struct BandScope: View {
     @Bindable var e: Engine
     var body: some View {
@@ -719,6 +844,7 @@ struct BandScope: View {
                 } label: { chip("Display", Engine.paletteNames[max(0, min(e.palette, Engine.paletteNames.count - 1))]) }
                 .menuStyle(.borderlessButton).fixedSize()
             }
+            BandMap(e: e)
             GeometryReader { g in
                 let axis: CGFloat = 20
                 let h = g.size.height - axis
@@ -1284,7 +1410,7 @@ struct ToolsTab: View {
                     } else { Text("Engine stopped").foregroundStyle(Theme.text2) }
                     HStack {
                         Button("Copy status JSON") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.rawStatus, forType: .string) }.disabled(e.rawStatus.isEmpty)
-                        Button("Copy engine command") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString((["airwave-engine"] + e.arguments()).joined(separator: " "), forType: .string) }
+                        Button("Copy engine command") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString((["beerwave-engine"] + e.arguments()).joined(separator: " "), forType: .string) }
                     }
                     .controlSize(.small)
                 }
