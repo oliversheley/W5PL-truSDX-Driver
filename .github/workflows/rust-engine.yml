@@ -1,0 +1,73 @@
+name: Rust engine
+on:
+  push:
+    branches: [development/rust-engine]
+    paths: ['rust-engine/**', '.github/workflows/rust-engine.yml']
+  pull_request:
+    paths: ['rust-engine/**', '.github/workflows/rust-engine.yml']
+  workflow_dispatch:
+jobs:
+  test:
+    # macOS (Apple Silicon) only: the project targets MacBook Air portable operation.
+    timeout-minutes: 25
+    runs-on: macos-15
+    env:
+      HAS_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.AC_API_KEY_P8 != '' }}
+    defaults:
+      run:
+        working-directory: rust-engine
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup component add clippy
+      - run: cargo clippy --locked --all-targets -- -D clippy::correctness
+      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --release --all-targets
+      - run: cargo build --locked --release
+      - run: cargo run --locked --release -- --simulate --dial-hz 7038600 --seconds 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-engine-macos
+          path: rust-engine/target/release/airwave-engine
+          retention-days: 14
+      - name: Build bundled SwiftUI and Rust macOS app
+        run: bash macos/build.sh
+      - name: Sign and notarise (only when Developer ID secrets are configured)
+        if: env.HAS_SIGNING == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          AC_API_KEY_P8: ${{ secrets.AC_API_KEY_P8 }}
+          AC_API_KEY_ID: ${{ secrets.AC_API_KEY_ID }}
+          AC_API_ISSUER: ${{ secrets.AC_API_ISSUER }}
+        run: bash macos/sign.sh
+      - name: Package app
+        run: |
+          ditto -c -k --keepParent build/Airwave.app build/Airwave-macos.zip
+          shasum -a 256 build/Airwave-macos.zip > build/SHA256SUMS.txt
+      - name: Screenshot the app running against the simulated radio
+        timeout-minutes: 5
+        run: |
+          mkdir -p build/screenshots
+          python3 -m pip install --quiet --break-system-packages "websockets>=14,<16" || python3 -m pip install --quiet --user "websockets>=14,<16" || true
+          python3 macos/ci/demo_wsjtx.py 2237 200 &
+          python3 macos/ci/tci_client.py ws://127.0.0.1:50071 200 &
+          TRUSDX_SNAPSHOT_DIR="$PWD/build/screenshots" build/Airwave.app/Contents/MacOS/truSDX || echo "snapshot run exited $?"
+          ls -l build/screenshots
+          test -n "$(ls build/screenshots/*.png 2>/dev/null)"
+          for f in build/screenshots/*.png; do n=$(basename "$f"); base64 -i "$f" -b 76 | sed "s/^/PNG:$n:/"; done
+      - name: Upload native macOS app
+        uses: actions/upload-artifact@v4
+        with:
+          name: airwave-macos-app
+          path: |
+            rust-engine/build/Airwave-macos.zip
+            rust-engine/build/SHA256SUMS.txt
+          retention-days: 14
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: airwave-screenshots
+          path: rust-engine/build/screenshots
+          retention-days: 14
