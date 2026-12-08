@@ -23,3 +23,8 @@ dist/
 
 # Native macOS development bundle
 macOS/build/
+
+# Xcode per-user state
+xcuserdata/
+*.xcodeproj/project.xcworkspace/
+.DS_Store
