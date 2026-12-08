@@ -279,6 +279,21 @@ class TransmitFailureSafety(unittest.TestCase):
         self.assertTrue(self.m.emergency_unkey(self.radio))
         self.assertFalse(self.radio.tx)
 
+    def test_failed_flush_after_key_keeps_latch_for_recovery(self):
+        original_flush = self.radio.flush
+        def fail_flush():
+            raise OSError("simulated flush failure")
+        self.radio.flush = fail_flush
+        with self.assertRaises(OSError):
+            self.m.start_tx(self.radio, None, "test")
+        self.assertTrue(self.radio.tx)
+        self.assertTrue(self.m.tx_may_be_keyed[0])
+        self.assertFalse(self.m.emergency_unkey(self.radio))
+        self.assertTrue(self.m.tx_may_be_keyed[0])
+        self.radio.flush = original_flush
+        self.assertTrue(self.m.emergency_unkey(self.radio))
+        self.assertFalse(self.radio.tx)
+
     def test_idle_cleanup_does_not_send_rx(self):
         self.assertTrue(self.m.emergency_unkey(self.radio))
         self.assertNotIn(b";RX;", self.radio.written())
