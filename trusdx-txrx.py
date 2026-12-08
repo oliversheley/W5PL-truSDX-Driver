@@ -54,6 +54,7 @@ import datetime
 import array
 import argparse
 import json
+import re
 import math
 from collections import deque
 import sys
@@ -140,7 +141,7 @@ def show_serial_devices():
 
 def find_serial_device(name, occurance = 0):
     ports = serial.tools.list_ports.comports()
-    result = [port.device for port in ports if name in port.description]
+    result = [port.device for port in ports if name and name in (port.description or '')]
     if not result and name in ("USB Serial", "CH340"):
         # fix: some CH340s describe themselves differently (Linux: "USB2.0-Serial"); match WCH's USB vendor ID instead
         result = [port.device for port in ports if port.vid == 0x1A86]
@@ -184,95 +185,134 @@ def queue_rx_audio(data):
         STATS['audio'] += len(data)
 
 
+def handle_cat_reply(cat, d):
+    if d == b'E;' and (status[0] or tx_may_be_keyed[0] or time.monotonic() - unkey_ts[0] < 2.0):
+        if (status[0] or tx_may_be_keyed[0]) and not tx_broken[0]:
+            tx_broken[0] = True
+            print("WARNING: radio left TX audio mode", flush=True)
+        return
+    if d.startswith(b'UA') and len(d) <= 4:
+        return
+    if d == b'?;' and (time.monotonic() - unkey_ts[0] < 2.0 or time.monotonic() - ua_ts[0] < 0.5):
+        return
+    if len(d) > 3 and re.fullmatch(rb'[A-Z]{2}[0-9A-Z +\-]*;', d) and not status[0] and not tx_may_be_keyed[0]:
+        reply_cache[d[:2]] = d
+    if status[3]:
+        cat_write(cat, d)
+        log(f"O: {d}")
+
+
+class RxStreamParser:
+    """Incremental CAT/U8 demultiplexer. USB reads are not protocol frames.
+
+    Legacy 2.00x sometimes resumes without US; allow non-CAT bytes to
+    start audio in compatibility mode. Unmarked ASCII-looking audio is
+    inherently ambiguous; strict mode requires an explicit US marker.
+    """
+    MAX_CAT = 128
+    def __init__(self):
+        self.pending = bytearray()
+        self.audio = False
+        self.discard = False
+
+    def emit(self, data):
+        if data and not status[0] and not tx_may_be_keyed[0]:
+            mark_audio()
+            queue_rx_audio(bytes(data))
+
+    def feed(self, cat, data):
+        self.pending.extend(data)
+        while self.pending:
+            if self.discard:
+                i = self.pending.find(b';')
+                if i < 0:
+                    self.pending.clear()
+                    break
+                del self.pending[:i+1]
+                self.discard = False
+                continue
+            if self.audio:
+                i = self.pending.find(b';')
+                if i < 0:
+                    self.emit(self.pending)
+                    self.pending.clear()
+                    break
+                self.emit(self.pending[:i])
+                del self.pending[:i+1]
+                self.audio = False
+                continue
+            if self.pending[0] == 59:
+                del self.pending[0]
+                continue
+            if self.pending[0] == ord('U') and len(self.pending) == 1:
+                break
+            if self.pending.startswith(b'US'):
+                del self.pending[:2]
+                self.audio = True
+                continue
+            i = self.pending.find(b';')
+            # A CAT candidate can span any number of USB reads. Do not emit
+            # a partial ASCII response as audio or mark a marker as samples.
+            candidate = self.pending if i < 0 else self.pending[:i]
+            plausible = bool(candidate) and (65 <= candidate[0] <= 90 or candidate[0] == 63)
+            plausible = plausible and all(32 <= c <= 126 for c in candidate)
+            if plausible and i >= 0 and i <= self.MAX_CAT:
+                d = bytes(self.pending[:i+1])
+                del self.pending[:i+1]
+                if re.fullmatch(rb'(?:[A-Z]{1,2}[0-9A-Z +\-]*|\?);', d):
+                    handle_cat_reply(cat, d)
+                else:
+                    log("Discarded malformed CAT response")
+                continue
+            if plausible and i < 0 and len(candidate) <= self.MAX_CAT:
+                break
+            if config['strict_rx_framing'] or status[0] or tx_may_be_keyed[0]:
+                if i >= 0:
+                    del self.pending[:i+1]
+                else:
+                    self.pending.clear()
+                    self.discard = True
+                continue
+            # Compatibility with observed old firmware that resumes U8
+            # without US. Never enable this fallback while TX is possible.
+            self.audio = True
+        status[1] = self.audio
+
+
+RX_PARSER = RxStreamParser()
+
+
 def handle_rx_audio(ser, cat, pastream, d):
-    if not d: return
-    if status[1]:
-        mark_audio()
-        #log(f"stream: {d}")
-        if not status[0]: queue_rx_audio(d)   # in CAT streaming mode: fwd to audio buf
-        #if not status[0]: pastream.write(d)  #  in CAT streaming mode: directly fwd to audio
-        if d[-1] == ord(';'):
-            status[1] = False           # go to CAT cmd mode when data ends with ';'
-            #log("***CAT mode")
-    else:
-        if d.startswith(b'US'):
-            #log("***US mode")
-            status[1] = True            # go to CAT stream mode when data starts with US
-            mark_audio()
-            # fix: a short stream segment can arrive whole ("US<audio>;"); its ';' already ends the stream.
-            # Without this the next CAT reply was swallowed as audio, so hamlib timed out and retried.
-            if len(d) > 2:
-                if not status[0]: queue_rx_audio(d[2:])
-                if d[-1] == ord(';'): status[1] = False
-        elif not (len(d) >= 2 and (65 <= d[0] <= 90 or d[0] == ord('?'))):
-            # fix: after TX->RX the trx resumes streaming audio without a "US" header. CAT replies always
-            # start with A-Z or '?'; anything else is audio, so don't forward it to the CAT app (it caused
-            # hamlib "Protocol error") - treat it as stream data instead.
-            status[1] = True
-            mark_audio()
-            if not status[0]: queue_rx_audio(d)
-            if d[-1] == ord(';'): status[1] = False
-        elif d == b'E;' and (status[0] or time.monotonic() - unkey_ts[0] < 2.0):
-            # trx error replies to TX audio bytes; never forward them to hamlib (it reports IO error).
-            # During TX it means the trx left audio mode: stop feeding it audio so the RX; gets through.
-            if status[0] and not tx_broken[0]:
-                tx_broken[0] = True
-                print(f"{datetime.datetime.utcnow()} WARNING: (tr)uSDX left TX audio mode - TX audio paused until RX")
-        elif d.startswith(b'UA') and d[-1:] == b';' and len(d) <= 4:
-            log(f"Dropped {d} (trx echo of the driver's own UA command)")   # not a reply to hamlib
-        elif d == b'?;' and (time.monotonic() - unkey_ts[0] < 2.0 or time.monotonic() - ua_ts[0] < 0.5):
-            log("Dropped '?;' caused by un-key safety repeat")
-        else:
-            if (len(d) > 3 and 65 <= d[0] <= 90 and 65 <= d[1] <= 90 and not status[0]
-                    and all(48 <= c <= 90 or c in b' +-;' for c in d) and d.count(b';') == 1):   # well-formed only
-                reply_cache[d[:2]] = d  # remember last reply per command, used to answer polls during TX
-            if status[3]:               # only send something to cat port, when active
-                cat_write(cat, d)
-                log(f"O: {d}")  # in CAT command mode
-            else:
-                log("Skip CAT response, as CAT is not active.")
+    RX_PARSER.feed(cat, d)
+
 
 def receive_serial_audio(ser, cat, pastream, gen=None):
     try:
         log("receive_serial_audio")
-        bbuf = b''  # rest after ';' that cannot be handled
         while alive(gen):
-            if False and status[0]:  # WORKAROUND: special case for TX; this is a workaround to handle CAT responses properly during TX
-                if(ser.in_waiting < 1): time.sleep(0.001)
-                else:
-                    d = ser.read()
-                    #log(f"Q: {d}")  # in TX CAT command mode
-                    #cat.write(d)
-                    #cat.flush()
-                    handle_rx_audio(ser, cat, pastream, d)
-            # below implements: d = ser.read_until(b';', 32)  #read until CAT end or enough in buf but only up to 32 bytes to keep response
-            #elif(ser.in_waiting < config['tx_block_size']): time.sleep(0.001)   #normal case for RX
-            elif(ser.in_waiting == 0 and b';' not in bbuf): time.sleep(0.001)   #normal case for RX (but first drain complete CAT replies left in bbuf)
-            else:
-                #d = bbuf + ser.read(config['tx_block_size'])
-                raw = b'' if b';' in bbuf else ser.read(min(ser.in_waiting, 512))
-                if raw: rx_any_ts[0] = time.monotonic()
-                STATS['raw'] += len(raw)
-                if config['verbose'] and time.monotonic() - STATS['ts'] >= 5:
-                    dt = time.monotonic() - STATS['ts'] if STATS['ts'] else 0
-                    if dt: log(f"RX stats {dt:.1f}s: from trx {STATS['raw']/dt:.0f} B/s, audio {STATS['audio']/dt:.0f} S/s, played {STATS['played']/dt:.0f} S/s (nominal {audio_rx_rate}), underruns {urs[0]-STATS['urs']}, buffered {len(buf)} chunks, streaming={int(status[1])}")
-                    STATS.update(raw=0, audio=0, played=0, urs=urs[0], ts=time.monotonic())
-                if RAWLOG[0] and RAWLOG[1] < 20000 and (b';' in raw or b';' in bbuf or not status[1]):   # debug: record raw trx reads that may hold CAT replies
-                    RAWLOG[1] += 1
-                    RAWLOG[0].write(f"{datetime.datetime.utcnow().strftime('%H:%M:%S.%f')} st={int(status[1])} bb={bbuf!r} raw={raw!r}\n"); RAWLOG[0].flush()
-                d = bbuf + raw
-                x = d.split(b';', maxsplit=1)
-                cat_delim = (len(x) == 2)
-                bbuf = x[1] if cat_delim else b''
-                if not cat_delim and len(x[0]) < config['tx_block_size']:
-                    bbuf = x[0]
-                    continue
-                d = x[0] + b';' if cat_delim else x[0]
-                handle_rx_audio(ser, cat, pastream, d)
+            waiting = ser.in_waiting
+            if not waiting:
+                time.sleep(0.001)
+                continue
+            raw = ser.read(min(waiting, 512))
+            if not raw:
+                continue
+            rx_any_ts[0] = time.monotonic()
+            STATS['raw'] += len(raw)
+            if config['verbose'] and time.monotonic() - STATS['ts'] >= 5:
+                dt = time.monotonic() - STATS['ts'] if STATS['ts'] else 0
+                if dt: log(f"RX stats {dt:.1f}s: from trx {STATS['raw']/dt:.0f} B/s, audio {STATS['audio']/dt:.0f} S/s, played {STATS['played']/dt:.0f} S/s (nominal {audio_rx_rate}), underruns {urs[0]-STATS['urs']}, buffered {len(buf)} chunks, streaming={int(status[1])}")
+                STATS.update(raw=0, audio=0, played=0, urs=urs[0], ts=time.monotonic())
+            if RAWLOG[0] and RAWLOG[1] < 20000 and (b';' in raw or not status[1]):
+                RAWLOG[1] += 1
+                RAWLOG[0].write(f"{datetime.datetime.utcnow().strftime('%H:%M:%S.%f')} st={int(status[1])} raw={raw!r}\n")
+                RAWLOG[0].flush()
+            handle_rx_audio(ser, cat, pastream, raw)
     except Exception as e:
         log(e)
-        if gen is None or gen == RUN_GEN[0]: status[2] = False   # a stale thread must not stop the next run
+        if gen is None or gen == RUN_GEN[0]: status[2] = False
         if config['verbose'] and (gen is None or gen == RUN_GEN[0]): raise
+
 
 def alive(gen):
     """True while the run() that started this thread is still the current one (see RUN_GEN)."""
@@ -588,13 +628,18 @@ def handle_cat(pastream, ser, cat):
         d = cat.read_until(b";")
         if isinstance(cat, TcpCat) and (session is None or session != cat.session_token()):
             return
-        if not d.endswith(b";"):
-            log("Incomplete CAT command discarded")
+        if not re.fullmatch(rb'[A-Z]{2}[0-9A-Z +\-]{0,125};', d):
+            log('Malformed or incomplete CAT command discarded')
+            cat_write(cat, b'?;')
             return
         if config["rx_pcm_port"] and d not in (b"ID;", b"FA;", b"FB;", b"MD;", b"IF;", b"RX;"):
             print("WARNING: headless RX mode refuses CAT setters and PTT", file=sys.stderr)
             return
-        if (config["receive_only"] or config["rx_pcm_port"] or tx_lockout[0]) and d[:2] in (b"TX", b"KY"):
+        if config["receive_only"] and not (d in (b"ID;", b"FA;", b"FB;", b"MD;", b"IF;", b"RX;", b"PS;", b"AI;", b"AI0;", b"AG0;", b"FL0;", b"VX;", b"FR;", b"FT;") or re.fullmatch(rb'(?:F[AB][0-9]{11}|MD[12]);', d)):
+            print("WARNING: receive-only refuses unapproved CAT command", file=sys.stderr)
+            cat_write(cat, b'?;')
+            return
+        if d.startswith(b"KY") or (config["receive_only"] or config["rx_pcm_port"] or tx_lockout[0]) and d[:2] == b"TX":
             print("WARNING: transmit CAT command refused (receive-only or watchdog lockout)", file=sys.stderr)
             return
         if True and d.startswith(b'ID'):   # this is a workaround for unrealistic fast RTT expectations in hamlib for sequence RX;ID;
@@ -602,7 +647,7 @@ def handle_cat(pastream, ser, cat):
             log(f"I: {d}")
             log(f"O: ID020; (emu)")
             return
-        if d.startswith(b"RX"):
+        if d == b"RX;":
             # SAFETY: an un-key always goes to the trx, whatever the driver believes. A trx stuck in TX sends no RX
             # audio, so it looks exactly like a crashed one; beta 2026-11-08 then held RX; back (stuck keyed).
             log(f"I: {d}")
@@ -668,12 +713,12 @@ def handle_cat(pastream, ser, cat):
                 cat_write(cat, r)
                 log(f"I: {d} answered from cache during TX: {r}")
                 return
-            if d[:2] in (b"FA", b"FB", b"MD") and len(d) > 3:
+            if re.fullmatch(rb"(?:F[AB][0-9]{11}|MD[1-5]);", d):
                 # fix: a band/frequency or mode change during TX (WSJT-X band change while transmitting) was sent
                 # into the TX audio stream; the trx rejects it there (E;), stops TX audio, and stayed on the old band.
                 # Hold it until the trx is back in RX and streaming; polls see the new value meanwhile.
-                after_tx.append(d)
-                if d[:2] != b"FB": reply_cache[d[:2]] = d
+                after_tx[:] = [cmd for cmd in after_tx if cmd[:2] != d[:2]]
+                after_tx.append(d)  # bounded to latest FA, FB, MD; do not report as actual hardware state
                 log(f"I: {d} held until after TX")
                 return
             if len(d) == 3:
@@ -682,20 +727,21 @@ def handle_cat(pastream, ser, cat):
                 cat_write(cat, b"?;")
                 log(f"I: {d} answered ?; during TX (keeps the TX audio stream intact)")
                 return
-            tx_cat_delay(ser)
-            write_radio(ser, b";" + d + b"US")   # interrupt stream, send command, resume TX audio
-            ser.flush()
-            log(f"I: {d} sent during TX (stream interrupted and resumed with US)")
+            cat_write(cat, b"?;")  # never interrupt keyed audio for arbitrary setters
+            log(f"I: {d} refused during TX")
             return
         if d.startswith(b"RX"):
             log(f"I: {d}")
             stop_tx(ser, pastream, "CAT")
             return
-        if d.startswith(b"TX"):
+        if d in (b"TX;", b"TX0;", b"TX1;"):
             # hamlib sends plain "TX;" (or TX1;); start_tx always uses TX0 (TX audio over CAT stream)
             log(f"I: {d}")
             start_tx(ser, pastream, "CAT" if d == b"TX0;" else f"CAT {d} -> TX0", cat_session=session,
                      session_check=cat.session_token if isinstance(cat, TcpCat) else None)
+            return
+        if d.startswith((b"TX", b"RX")):
+            cat_write(cat, b"?;")  # unsupported PTT variants, including CW tune TX2
             return
         log(f"I: {d}")
         write_radio(ser, d)                # fwd data on CAT port to trx
@@ -901,6 +947,8 @@ def pty_echo(fd1, fd2):
 
 # https://stackoverflow.com/questions/7088672/pyaudio-working-but-spits-out-error-messages-each-time
 def reset_connection_state():
+    global RX_PARSER
+    RX_PARSER = RxStreamParser()
     """Never carry stale radio observations or queued commands into a new connection."""
     with buf_lock:
         buf.clear()
@@ -1087,10 +1135,8 @@ def run():
                 ser = serial.Serial(None, 115200, timeout=0.2, write_timeout=2,
                                     stopbits = serial.STOPBITS_TWO if config['stop_bits'] == 2 else serial.STOPBITS_ONE)
                 ser.port = select_radio_port(trusdx_serial_dev, config['serial_port'])
-                if config['rts_low'] or config['receive_only']:
-                    # DL2MAN CAT spec: "DTR should be HIGH, RTS should be LOW on RX, may be HIGH to key CW/PTT".
-                    # pyserial asserts both by default; set the states before open() so they apply right away.
-                    ser.dtr = True; ser.rts = False
+                # DL2MAN CAT spec: DTR high, RTS low in RX. Never deliberately assert radio RTS at open.
+                ser.dtr = True; ser.rts = False
                 ser.open()
         except Exception as e:
             if config['serial_url']:
@@ -1191,6 +1237,7 @@ def build_parser():
     parser.add_argument("--min-rx-seconds", type=nonnegative_float, default=0.0, help="optional minimum cooldown after TX")
     parser.add_argument("--max-clip-percent", type=percent, default=100.0, help="optional TX clipping trip after one second of samples; 100 disables")
     parser.add_argument("--rx-pcm-port", type=int, default=0, help="experimental local PCM8 RX sink; requires --receive-only, local USB and --cat-tcp")
+    parser.add_argument("--strict-rx-framing", action="store_true", help="require explicit US markers; diagnostic option for firmware testing")
     parser.add_argument("--json-status", action="store_true", help="emit local JSON diagnostic snapshots on stdout each second")
     parser.add_argument("--max-tx-seconds", type=positive_float, default=150.0, metavar="SECONDS", help="software TX duration limit (allows normal ~111 s WSPR; not a hardware interlock)")
     parser.add_argument("--receive-only", action="store_true", help="refuse driver-initiated TX and TX/KY CAT commands (not a hardware transmit interlock)")
@@ -1206,7 +1253,7 @@ def build_parser():
     parser.add_argument("-T", "--tx-block-size", type=int, default=48, help="TX Block size")
     parser.add_argument("--tx-rate", type=int, default=10473, help="TX audio sample rate sent to the trx (default 10473 = what 2 stop bits carry; 11520 overflows it)")
     parser.add_argument("--stop-bits", type=int, choices=[1, 2], default=2, help="serial stop bits to the trx (2 = even byte pacing with spare time for the trx; 1 = factory)")
-    parser.add_argument("--rts-low", action="store_true", default=False, help="hold RTS low on the trx port (DL2MAN spec: DTR high, RTS low in RX); default: pyserial default (both high)")
+    parser.add_argument("--rts-low", action="store_true", default=False, help="compatibility option; radio RTS is now always initialized low")
     parser.add_argument("--serial-port", default="", metavar="DEVICE", help="explicit local radio serial device; use when multiple USB serial devices are present")
     parser.add_argument("--serial-url", default="", metavar="URL", help="radio on another computer running linux/trusdx-netbridge.py, e.g. socket://pi.local:4532 (stop bits/RTS are set on the bridge)")
     parser.add_argument("--net-buffer", type=int, default=200, metavar="MS", help="with --serial-url: TX audio cushion against network delays (adds this much TX delay)")
@@ -1237,6 +1284,8 @@ def positive_float(s):
 if __name__ == '__main__':
     parser = build_parser()
     args = parser.parse_args()
+    if not (50 <= args.tx_rate <= 115200 // (9 + args.stop_bits) and 1 <= args.block_size <= 8192 and 1 <= args.tx_block_size <= 512 and 0 <= args.net_buffer <= 1000 and 0 <= args.cat_tcp <= 65535):
+        parser.error('invalid audio block/rate, CAT port or network buffer; TX rate must fit serial line capacity')
     if args.rx_pcm_port and (not 1 <= args.rx_pcm_port <= 65535 or not args.receive_only or args.serial_url or not args.cat_tcp):
         parser.error('--rx-pcm-port requires valid port, --receive-only, local USB and --cat-tcp')
     config = vars(args)

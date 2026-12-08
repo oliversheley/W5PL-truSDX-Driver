@@ -737,8 +737,70 @@ class RxParsing(unittest.TestCase):
         m.handle_rx_audio(None, cat, None, b"US" + b"\x80" * 10)
         m.handle_rx_audio(None, cat, None, b"\x81" * 5 + b";")
         m.handle_rx_audio(None, cat, None, b"FA00014074000;")
-        self.assertEqual(b"".join(m.buf), b"\x80" * 10 + b"\x81" * 5 + b";")
+        self.assertEqual(b"".join(m.buf), b"\x80" * 10 + b"\x81" * 5)
         self.assertEqual(cat.replies(), b"FA00014074000;")
+
+    def test_all_split_boundaries(self):
+        wire = b"US\x80\x81;FA00014074000;US\x82\x83;MD2;"
+        for i in range(len(wire)+1):
+            with self.subTest(split=i):
+                m=load_driver(strict_rx_framing=True); cat=FakeCat(); m.status[3]=True
+                for part in (wire[:i],wire[i:]):
+                    m.handle_rx_audio(None,cat,None,part)
+                self.assertEqual(b"".join(m.buf),b"\x80\x81\x82\x83")
+                self.assertEqual(cat.replies(),b"FA00014074000;MD2;")
+
+    def test_one_byte_at_a_time_and_marker_only(self):
+        m=load_driver(strict_rx_framing=True); cat=FakeCat(); m.status[3]=True
+        for data in (b"U",b"S",b";",b";"):
+            m.handle_rx_audio(None,cat,None,data)
+        self.assertEqual(m.rx_seen_ts[0],0)
+        self.assertFalse(m.buf)
+        for byte in b"FA00014074000;US\x80\x81;":
+            m.handle_rx_audio(None,cat,None,bytes([byte]))
+        self.assertEqual(cat.replies(),b"FA00014074000;")
+        self.assertEqual(b"".join(m.buf),b"\x80\x81")
+
+    def test_partial_cat_not_forwarded_as_audio(self):
+        m=load_driver(); cat=FakeCat(); m.status[3]=True
+        m.handle_rx_audio(None,cat,None,b"FA00014")
+        self.assertFalse(m.buf)
+        self.assertEqual(cat.replies(),b"")
+        m.handle_rx_audio(None,cat,None,b"074000;")
+        self.assertEqual(cat.replies(),b"FA00014074000;")
+
+    def test_legacy_unmarked_stream_and_tx_error(self):
+        m=load_driver(); cat=FakeCat(); m.status[3]=True
+        m.handle_rx_audio(None,cat,None,b"\x80\x81;")
+        self.assertEqual(b"".join(m.buf),b"\x80\x81")
+        m.status[0]=True
+        m.handle_rx_audio(None,cat,None,b"E;")
+        self.assertTrue(m.tx_broken[0])
+
+    def test_overlong_ascii_candidate_is_bounded(self):
+        m=load_driver(strict_rx_framing=True); cat=FakeCat()
+        m.handle_rx_audio(None,cat,None,b"F"*10000)
+        self.assertLessEqual(len(m.RX_PARSER.pending),128)
+        m.handle_rx_audio(None,cat,None,b";US\x80;")
+        self.assertEqual(b"".join(m.buf),b"\x80")
+
+    def test_receive_only_rejects_undocumented_setters(self):
+        m=load_driver(receive_only=True); radio=FakeRadio(); cat=FakeCat()
+        self.addCleanup(radio.close)
+        for cmd in (b"KY TEST;",b"TX2;",b"PS1;",b"MD3;",b"tx0;"):
+            cat.send(cmd); m.handle_cat(None,radio,cat)
+        self.assertFalse(radio.written())
+        self.assertFalse(radio.tx)
+
+    def test_deferred_frequency_does_not_poison_actual_cache(self):
+        m=load_driver(); radio=FakeRadio(); cat=FakeCat()
+        self.addCleanup(radio.close)
+        m.status[0]=True
+        m.reply_cache[b"FA"]=b"FA00014074000;"
+        for i in range(200):
+            cat.send(b"FA00007074000;"); m.handle_cat(None,radio,cat)
+        self.assertEqual(m.reply_cache[b"FA"],b"FA00014074000;")
+        self.assertEqual(m.after_tx,[b"FA00007074000;"])
 
     def test_ua_echo_not_forwarded(self):
         m = load_driver(); cat = FakeCat(); m.status[3] = True
