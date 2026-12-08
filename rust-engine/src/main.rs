@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread, time::{Duration,Instant}};
 use trusdx_engine::{audio::{AudioQueue,Resampler,tci_rx_frame},protocol::{Parser,Framing,Event},tci::Session};
-use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response,ErrorResponse},protocol::WebSocketConfig};
+use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
 type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
 const BLOCK:usize=960;
 struct Rx { queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool }
@@ -102,7 +102,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool)->Res
     let cfg=WebSocketConfig::default().max_message_size(Some(4096)).max_frame_size(Some(4096));
     let mut ws=accept_hdr_with_config(stream,|req:&Request,response:Response| {
         if req.headers().contains_key("origin") {
-            let err=ErrorResponse::builder().status(403).body(Some("Browser origin refused".into())).unwrap();
+            let err=tungstenite::http::Response::builder().status(403).body(Some("Browser origin refused".into())).unwrap();
             Err(err)
         } else { Ok(response) }
     },Some(cfg)).map_err(|e|format!("handshake: {e}"))?;
@@ -148,8 +148,9 @@ fn run(o:Options)->Result<()> {
         let result=if let Some(p)=port {
             serial_rx(&p,rate,framing,&worker_shared,&worker_stop)
         } else { simulated(rate,&worker_shared,&worker_stop); Ok(()) };
-        if let Err(e)=result { eprintln!("Radio transport failed: {e}"); worker_stop.store(true,Ordering::Relaxed); }
+        if let Err(ref e)=result { eprintln!("Radio transport failed: {e}"); worker_stop.store(true,Ordering::Relaxed); }
         let mut rx=worker_shared.lock().unwrap(); rx.connected=false; rx.queue.clear(); rx.last=None;
+        result
     });
     println!("RX-only TCI lab: ws://127.0.0.1:{}; dial metadata {} Hz; {}",o.listen,o.hz,if o.simulate {"SIMULATED TONE"} else {"PHYSICAL RADIO"});
     let started=Instant::now();
@@ -169,9 +170,9 @@ fn run(o:Options)->Result<()> {
         }
     }
     stop.store(true,Ordering::Relaxed);
-    worker.join().map_err(|_|"radio worker panicked")?;
+    let result=worker.join().map_err(|_|"radio worker panicked")?;
     if let Some(t)=timer { let _=t.join(); }
-    Ok(())
+    result
 }
 fn main()->Result<()> {
     let args:Vec<String>=env::args().skip(1).collect();
@@ -188,7 +189,7 @@ fn main()->Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn args(a:&[&str])->impl Iterator<Item=String>+'_ { a.iter().map(|s|s.to_string()) }
+    fn args<'a>(a:&'a [&'a str])->impl Iterator<Item=String>+'a { a.iter().map(|s|s.to_string()) }
     #[test] fn invalid_cli() {
         assert!(parse(args(&["--simulate","--dial-hz","7038600"])).is_ok());
         assert!(parse(args(&["--simulate","--port","foo","--dial-hz","7038600"])).is_err());
