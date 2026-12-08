@@ -33,6 +33,14 @@ def load_driver(**options):
     return m
 
 
+# TS-480 IF answer, 38 bytes: IF, P1 frequency (11), P2 (5 spaces), P3 RIT/XIT offset (5), P4 RIT, P5 XIT, P6, P7 memory
+# channel (2), P8 TX/RX at index 28, P9 mode at index 29, P10 VFO, P11 scan, P12 split, P13 tone, P14 tone number (2),
+# P15, ';'. The earlier fixture was 37 bytes: hamlib rejects that ("expected = 37, got 36") and the driver's IF
+# synthesis (which requires 38) never ran in any test.
+IF_REPLY = b"IF" + b"00014074000" + b" " * 5 + b"+0000" + b"000" + b"00" + b"0" + b"2" + b"0000" + b"00" + b"0;"
+assert len(IF_REPLY) == 38 and IF_REPLY[28:30] == b"02"
+
+
 class FakeRadio:
     """Serial-port stand-in for the radio (pyserial interface used by the driver)."""
     def __init__(self, needs_ua0=False, streaming=False):
@@ -83,8 +91,7 @@ class FakeRadio:
                 self.need_ua_after_tx = False
                 if not self.streaming: self.streaming = True; self.started = False
             elif cmd in (b"FA", b"MD", b"IF") and not arg and self.streaming:
-                reply = {b"FA": b"FA00014074000;", b"MD": b"MD2;",
-                         b"IF": b"IF00014074000     +00000000002000000;"}[cmd]
+                reply = {b"FA": b"FA00014074000;", b"MD": b"MD2;", b"IF": IF_REPLY}[cmd]
                 self.out += b";" + reply
 
     def _stream(self):
@@ -731,6 +738,32 @@ class CatDuringTx(unittest.TestCase):
         finally: st.stop()
 
 
+class IfSynthesis(unittest.TestCase):
+    """The driver answers IF; from the radio's last IF, FA and MD replies (2.00x crashed sending long IF replies
+    while its controls were used during streaming). The reply must stay a valid 38-byte TS-480 IF answer."""
+    def test_if_built_from_latest_fa_and_md(self):
+        m = load_driver(); radio = FakeRadio(streaming=True); cat = FakeCat(); m.status[3] = True
+        self.addCleanup(radio.close)
+        for reply in (IF_REPLY, b"FA00007074000;", b"MD1;"):
+            m.handle_rx_audio(None, cat, None, reply)
+        before = radio.written()
+        cat.send(b"IF;"); m.handle_cat(None, radio, cat)
+        r = cat.replies().rsplit(b"MD1;", 1)[1]
+        self.assertEqual(len(r), 38)
+        self.assertEqual(r[2:13], b"00007074000")
+        self.assertEqual(r[28:30], b"01")          # P8 receiving, P9 LSB
+        self.assertEqual(radio.written(), before)   # answered locally, not sent to the radio
+
+    def test_forward_if_option_sends_poll_to_radio(self):
+        m = load_driver(forward_if=True); radio = FakeRadio(streaming=True); cat = FakeCat(); m.status[3] = True
+        self.addCleanup(radio.close)
+        for reply in (IF_REPLY, b"FA00007074000;", b"MD1;"):
+            m.handle_rx_audio(None, cat, None, reply)
+        m.rx_seen_ts[0] = time.monotonic()           # radio streaming: otherwise polls are answered from cache
+        cat.send(b"IF;"); m.handle_cat(None, radio, cat)
+        self.assertTrue(radio.written().endswith(b"IF;"))
+
+
 class RxParsing(unittest.TestCase):
     def test_audio_and_cat_reply_separated(self):
         m = load_driver(); cat = FakeCat(); m.status[3] = True
@@ -864,6 +897,123 @@ class RxParsing(unittest.TestCase):
         m = load_driver(); cat = FakeCat(); m.status[3] = True
         m.handle_rx_audio(None, cat, None, b"UA2;")
         self.assertEqual(cat.replies(), b"")
+
+
+class CommandLine(unittest.TestCase):
+    """The checks __main__ runs before starting. None of the earlier tests went through them, so a check that
+    rejected the default TX rate (10473 > 115200 // 11) stopped every documented command line from starting."""
+    def check(self, *argv):
+        import contextlib, io
+        m = load_driver()
+        parser = m.build_parser()
+        with contextlib.redirect_stderr(io.StringIO()):
+            return m.validate_args(parser, parser.parse_args(list(argv)))
+
+    def test_defaults_and_documented_command_lines_start(self):
+        for argv in ([], ["--receive-only", "-v"],
+                     ["--receive-only", "--cat-tcp", "4542", "--json-status", "-v"],             # native app
+                     ["--receive-only", "--cat-tcp", "4542", "--json-status", "-v", "--rawlog", "x"],
+                     ["--receive-only", "--cat-tcp", "4542", "--rx-pcm-port", "50002", "--json-status"],  # TCI
+                     ["--serial-url", "socket://127.0.0.1:14532", "--receive-only", "--cat-tcp", "4542"],
+                     ["--stop-bits", "1", "--tx-rate", "11520"], ["--tx-gain", "2", "--reset-after-tx"]):
+            with self.subTest(argv=argv):
+                self.assertIsNotNone(self.check(*argv))
+
+    def test_default_tx_rate_matches_line_capacity(self):
+        m = load_driver()
+        self.assertEqual(m.build_parser().parse_args([]).tx_rate, m.max_tx_rate(2))
+        self.assertEqual(m.max_tx_rate(1), 11520)
+
+    def test_rates_beyond_line_capacity_are_rejected(self):
+        for argv in (["--tx-rate", "10474"], ["--stop-bits", "1", "--tx-rate", "11521"], ["--tx-rate", "49"],
+                     ["--rx-pcm-port", "50002"], ["--cat-tcp", "70000"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                self.check(*argv)
+
+    def test_entry_point_gets_past_validation_with_defaults(self):
+        """Run the real script as __main__: with defaults and with the documented receive-only command it must
+        pass validation and print its startup banner. The stub stops it at the banner, before main() opens any
+        serial port, PTY or audio device."""
+        import subprocess
+        for args in ([], ["--receive-only", "--cat-tcp", "4542", "--json-status", "-v"]):
+            stub = ("import builtins, runpy, sys, types\n"
+                    "sys.modules.setdefault('pyaudio', types.SimpleNamespace(paInt16=8, paInt8=16, PyAudio=None))\n"
+                    "real = builtins.print\n"
+                    "def banner(*a, **k):\n"
+                    "    real(*a, **k)\n"
+                    "    if a and 'Software TX duration limit' in str(a[0]): raise SystemExit(0)\n"
+                    "builtins.print = banner\n"
+                    f"sys.argv = [{DRIVER!r}] + {args!r}\n"
+                    f"runpy.run_path({DRIVER!r}, run_name='__main__')\n")
+            with self.subTest(args=args):
+                r = subprocess.run([sys.executable, "-c", stub], capture_output=True, text=True, timeout=60)
+                self.assertNotIn("error:", r.stderr)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("Software TX duration limit", r.stdout)
+
+
+class HamlibCompatibility(unittest.TestCase):
+    """Commands hamlib's Kenwood backend sends while polling (observed with rigctl 4.5.5, TS-480 model, against
+    this driver): receive-only mode must not reject the ones that do not transmit."""
+    def test_receive_only_forwards_vfo_and_filter_queries(self):
+        m = load_driver(receive_only=True); radio = FakeRadio(); cat = FakeCat()
+        self.addCleanup(radio.close)
+        for cmd in (b"FR0;", b"FT0;", b"FW;"):
+            cat.send(cmd); m.handle_cat(None, radio, cat)
+        self.assertEqual(radio.written(), b"FR0;FT0;FW;")
+        self.assertEqual(cat.replies(), b"")
+        for cmd in (b"FR1;", b"FT1;", b"FW0000;", b"TX;", b"TX1;"):
+            cat.send(cmd); m.handle_cat(None, radio, cat)
+        self.assertEqual(radio.written(), b"FR0;FT0;FW;")
+        self.assertEqual(cat.replies(), b"?;" * 5)
+        self.assertFalse(radio.tx)
+
+    def test_refused_ptt_is_answered_not_left_to_time_out(self):
+        for opts in (dict(rx_pcm_port=50002, receive_only=True), {}):
+            with self.subTest(opts=opts):
+                m = load_driver(**opts); radio = FakeRadio(streaming=True); cat = FakeCat()
+                self.addCleanup(radio.close)
+                m.tx_lockout[0] = True
+                for cmd in (b"TX;", b"KY TEST;"):
+                    cat.send(cmd); m.handle_cat(None, radio, cat)
+                self.assertEqual(cat.replies(), b"?;?;")
+                self.assertNotIn(b"TX", radio.written())
+                self.assertFalse(radio.tx)
+
+    def test_tcp_cat_port_cannot_be_bound_twice(self):
+        """On Windows SO_REUSEADDR let a second process bind the same port and take over CAT/PTT connections."""
+        import socket
+        m = load_driver()
+        probe = socket.socket(); probe.bind(("127.0.0.1", 0)); port = probe.getsockname()[1]; probe.close()
+        cat = m.TcpCat(port)
+        self.addCleanup(cat.shutdown)
+        other = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(other.close)
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        with self.assertRaises(OSError):
+            other.bind(("127.0.0.1", port))
+
+
+class IdlePolling(unittest.TestCase):
+    def test_writer_polls_slower_only_when_no_tx_is_possible(self):
+        m = load_driver()
+        radio = FakeRadio(streaming=True); self.addCleanup(radio.close)
+        sleeps = []
+        real_sleep = time.sleep
+        def fake_sleep(s):
+            sleeps.append(s)
+            if len(sleeps) >= 3: m.status[2] = False
+            real_sleep(0)
+        m.status[2] = True; m.RUN_GEN[0] += 1
+        from unittest.mock import patch
+        with patch.object(m.time, "sleep", fake_sleep):
+            m.transmit_audio_via_serial(None, radio, FakeCat(), m.RUN_GEN[0])
+        self.assertEqual(set(sleeps), {m.IDLE_POLL_SECONDS})
+        self.assertLessEqual(m.IDLE_POLL_SECONDS, 0.01)
+        sleeps.clear(); m.status[2] = True; m.tx_may_be_keyed[0] = True; m.RUN_GEN[0] += 1
+        with patch.object(m.time, "sleep", fake_sleep), patch.object(m, "check_tx_watchdog", lambda *a: False):
+            m.transmit_audio_via_serial(None, radio, FakeCat(), m.RUN_GEN[0])
+        self.assertEqual(set(sleeps), {0.001})
 
 
 if __name__ == "__main__":

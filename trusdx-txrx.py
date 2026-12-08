@@ -109,8 +109,12 @@ rx_seen_ts = [0.0]  # last time RX audio stream data arrived from the trx (it se
 status = [False, False, True, False, False]	# tx_state, cat_streaming_state, running, cat_active, keyed_by_rts_dtr
 RAWLOG = [None, 0]  # debug: --rawlog FILE (or TRUSDX_RAWLOG=FILE) records raw trx reads
 
+def utcnow():
+    """Naive UTC timestamp for log lines (same format as the deprecated datetime.utcnow())."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
 def log(msg):
-    if config['verbose']: print(f"{datetime.datetime.utcnow()} {msg}")
+    if config['verbose']: print(f"{utcnow()} {msg}")
 
 def show_audio_devices(pa):
     for i in range(pa.get_device_count()):
@@ -320,7 +324,7 @@ def receive_serial_audio(ser, cat, pastream, gen=None):
                 STATS.update(raw=0, audio=0, played=0, urs=urs[0], ts=time.monotonic())
             if RAWLOG[0] and RAWLOG[1] < 20000 and (b';' in raw or not status[1]):
                 RAWLOG[1] += 1
-                RAWLOG[0].write(f"{datetime.datetime.utcnow().strftime('%H:%M:%S.%f')} st={int(status[1])} raw={raw!r}\n")
+                RAWLOG[0].write(f"{utcnow().strftime('%H:%M:%S.%f')} st={int(status[1])} raw={raw!r}\n")
                 RAWLOG[0].flush()
             handle_rx_audio(ser, cat, pastream, raw)
     except Exception as e:
@@ -482,7 +486,7 @@ def start_tx(ser, pastream, why, cat_session=None, session_check=None):
         if rx_seen_ts[0] < t0:
             # SAFETY: keying a trx that isn't in CAT streaming mode puts it in TX without audio mode; it then floods
             # E; and can stay keyed (seen 2026-11-08 after a settings reset). Don't key it at all.
-            print(f"{datetime.datetime.utcnow()} WARNING: not keying the (tr)uSDX: it is not streaming audio (TX refused, {why})")
+            print(f"{utcnow()} WARNING: not keying the (tr)uSDX: it is not streaming audio (TX refused, {why})")
             return
     if shutdown_requested[0] or not status[2]: return
     if session_check is not None and cat_session != session_check():
@@ -621,12 +625,12 @@ def handle_rts_dtr(ser, cat, pastream=None):
         status[4] = True    # keyed by RTS/DTR
         # fix: this keyed the radio silently. A program that opens COM8 with DTR/RTS high (WSJT-X with Force Control
         # Lines blank, seen 2026-11-09) transmits without anyone pressing TX. Say so, and how to turn it off.
-        print(f"{datetime.datetime.utcnow()} KEYED by {'RTS' if cat.cts else 'DTR'} on COM8 (RTS/DTR PTT). If you didn't "
+        print(f"{utcnow()} KEYED by {'RTS' if cat.cts else 'DTR'} on COM8 (RTS/DTR PTT). If you didn't "
               "press TX: set DTR and RTS to Low in the program, or start the driver with --no-rtsdtr")
         start_tx(ser, pastream, "RTS/DTR")
     elif status[4] and not (cat.cts or cat.dsr):  #if keyed by RTS/DTR
         status[4] = False
-        print(f"{datetime.datetime.utcnow()} un-keyed: RTS/DTR on COM8 dropped")
+        print(f"{utcnow()} un-keyed: RTS/DTR on COM8 dropped")
         stop_tx(ser, pastream, "RTS/DTR")
 
 def silence_limit():
@@ -641,6 +645,10 @@ def trx_silent(now=None):
     if status[0] or now - unkey_ts[0] <= 2.0 or now - start_ts[0] <= 5.0: return False
     if now - rx_seen_ts[0] > silence_limit(): return True
     return outage[0] and now - audio_streak_ts[0] < 1.0   # boot bursts don't count as 'back'
+
+RECEIVE_ONLY_QUERIES = (b"ID;", b"FA;", b"FB;", b"MD;", b"IF;", b"RX;", b"PS;", b"AI;", b"AI0;", b"AG0;", b"FL0;",
+                        b"VX;", b"FR;", b"FT;", b"FR0;", b"FT0;", b"FW;")
+
 
 def handle_cat(pastream, ser, cat):
     if(cat.inWaiting()):
@@ -657,13 +665,18 @@ def handle_cat(pastream, ser, cat):
             return
         if config["rx_pcm_port"] and d not in (b"ID;", b"FA;", b"FB;", b"MD;", b"IF;", b"RX;"):
             print("WARNING: headless RX mode refuses CAT setters and PTT", file=sys.stderr)
+            cat_write(cat, b'?;')  # answer at once: silence makes hamlib wait out its timeout and retries
             return
-        if config["receive_only"] and not (d in (b"ID;", b"FA;", b"FB;", b"MD;", b"IF;", b"RX;", b"PS;", b"AI;", b"AI0;", b"AG0;", b"FL0;", b"VX;", b"FR;", b"FT;") or re.fullmatch(rb'(?:F[AB][0-9]{11}|MD[12]);', d)):
+        # FR0;/FT0; (receive and transmit on VFO A, i.e. no split) and the FW; filter query are sent by hamlib's
+        # Kenwood backend during ordinary frequency/mode polling (observed with rigctl); refusing them made
+        # get_freq fail in receive-only mode although it works in normal mode. None of them keys the radio.
+        if config["receive_only"] and not (d in RECEIVE_ONLY_QUERIES or re.fullmatch(rb'(?:F[AB][0-9]{11}|MD[12]);', d)):
             print("WARNING: receive-only refuses unapproved CAT command", file=sys.stderr)
             cat_write(cat, b'?;')
             return
         if d.startswith(b"KY") or (config["receive_only"] or config["rx_pcm_port"] or tx_lockout[0]) and d[:2] == b"TX":
             print("WARNING: transmit CAT command refused (receive-only or watchdog lockout)", file=sys.stderr)
+            cat_write(cat, b'?;')  # an explicit rejection instead of a hamlib timeout (3 retries x 500 ms)
             return
         if True and d.startswith(b'ID'):   # this is a workaround for unrealistic fast RTT expectations in hamlib for sequence RX;ID;
             cat_write(cat, b'ID020;')
@@ -697,7 +710,7 @@ def handle_cat(pastream, ser, cat):
             if len(d) == 3 and key in reply_cache:
                 cat_write(cat, reply_cache[key]); log(f"I: {d} answered from cache (trx paused after repeated crashes)")
             elif d.startswith(b"TX"):
-                print(f"{datetime.datetime.utcnow()} WARNING: not keying the (tr)uSDX: it is paused after repeated crashes")
+                print(f"{utcnow()} WARNING: not keying the (tr)uSDX: it is paused after repeated crashes")
             else:
                 log(f"I: {d} not sent (trx paused after repeated crashes)")
             return
@@ -707,7 +720,7 @@ def handle_cat(pastream, ser, cat):
             # WSJT-X gave up). While it is silent, answer polls from the last replies and keep the line quiet.
             if not trx_down_logged[0]:
                 trx_down_logged[0] = True
-                print(f"{datetime.datetime.utcnow()} WARNING: (tr)uSDX not responding (no RX audio) - answering CAT from cache until it is back")
+                print(f"{utcnow()} WARNING: (tr)uSDX not responding (no RX audio) - answering CAT from cache until it is back")
             r = reply_cache[d[:-1]]
             if d[:-1] == b'IF' and len(r) >= 30: r = r[:28] + b'0' + r[29:]   # IF P8: 0 = receiving
             cat_write(cat, r)
@@ -813,7 +826,7 @@ def transmit_audio_via_serial(pastream, ser, cat, gen=None):
                     # fix: 2.00x crashes when CAT commands arrive while it streams and its mode/filter is changed, and
                     # reliably in CW mode; saved in CW it crashed again on every boot. Stop all traffic so it can settle.
                     pause_until[0] = now + 60; outage_times.clear()
-                    print(f"{datetime.datetime.utcnow()} WARNING: the (tr)uSDX crashed 3 times in a minute. Pausing all CAT traffic to it for 60 s.\n"
+                    print(f"{utcnow()} WARNING: the (tr)uSDX crashed 3 times in a minute. Pausing all CAT traffic to it for 60 s.\n"
                           "    Firmware 2.00x can crash when its controls are used while CAT audio streams, and loops if left in CW.\n"
                           "    Switch the radio off and on, check it is in USB and its settings (TX Drive, CQ Interval 0); the driver retries in 60 s.")
             if now < pause_until[0]:
@@ -826,7 +839,7 @@ def transmit_audio_via_serial(pastream, ser, cat, gen=None):
                 log(f"I: UA2; (streaming watchdog: no RX audio for {now - rx_seen_ts[0]:.1f} s, next try in {min(ua_gap[0] * 2, 8.0):.0f} s)")
                 ua_gap[0] = min(ua_gap[0] * 2, 8.0)   # back off: a rebooting trx needs quiet time
             elif outage[0] and not trx_silent(now):
-                if trx_down_logged[0]: print(f"{datetime.datetime.utcnow()} (tr)uSDX responding again")
+                if trx_down_logged[0]: print(f"{utcnow()} (tr)uSDX responding again")
                 ua_gap[0] = 1.0; trx_down_logged[0] = False; ua_tries[0] = 0; outage[0] = False
             if pastream is not None and (status[0] or (config['vox'] and not config['receive_only'])) and pastream.get_read_available() >= audio_tx_rate // 50:    # read only a complete 20 ms block
                 samples = pastream.read(audio_tx_rate // 50, exception_on_overflow = False)   # fix: 20 ms pieces, evenly spaced (was 512-sample bursts)
@@ -834,11 +847,16 @@ def transmit_audio_via_serial(pastream, ser, cat, gen=None):
                 if alive(gen) and not check_tx_watchdog(ser, pastream, cat) and status[0] and not tx_broken[0]: write_radio(ser, samples8)
                 if alive(gen) and config['vox'] and not config['receive_only']: handle_vox(samples8, ser)
             else:
-                time.sleep(0.001)
+                # 1 ms while TX audio is (or may be) flowing; in plain RX a 5 ms poll still answers CAT far inside
+                # hamlib's 500 ms timeout and cuts this thread's wake-ups from ~1000/s to ~200/s.
+                time.sleep(0.001 if status[0] or tx_may_be_keyed[0] or config['vox'] else IDLE_POLL_SECONDS)
     except Exception as e:
         log(e)
         if gen is None or gen == RUN_GEN[0]: status[2] = False   # a stale thread must not stop the next run
         if config['verbose'] and (gen is None or gen == RUN_GEN[0]): raise
+
+IDLE_POLL_SECONDS = 0.005
+
 
 class TcpCat:
     """CAT over a local TCP socket instead of a virtual serial port pair (--cat-tcp PORT).
@@ -849,7 +867,12 @@ class TcpCat:
         import socket
         self.socket = socket
         self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            # Windows: SO_REUSEADDR there lets another local process bind the same port and take over CAT
+            # (including PTT) connections; exclusive use refuses that. Restart after a crash still works.
+            self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", port))
         self.srv.listen(2)
         self.srv.settimeout(0.25)
@@ -879,7 +902,7 @@ class TcpCat:
                 except OSError: pass
                 try: old.close()
                 except OSError: pass
-            print(f"{datetime.datetime.utcnow()} CAT client connected from {a[0]}:{a[1]}")
+            print(f"{utcnow()} CAT client connected from {a[0]}:{a[1]}")
             threading.Thread(target=self._reader, args=(c,), daemon=True).start()
     def _reader(self, c):
         while True:
@@ -963,7 +986,7 @@ def pty_echo(fd1, fd2):
         while True:   # lives as long as the driver: the CAT port pair is kept across reconnects
             c1 = fd1.read(1)
             fd2.write(c1)
-            #print(f'{datetime.datetime.utcnow()} {threading.current_thread().ident} > ', c1)
+            #print(f'{utcnow()} {threading.current_thread().ident} > ', c1)
     except Exception as e:
         log(e)
         status[2] = False
@@ -1240,7 +1263,7 @@ def run():
 
 def _force_reconnect(signum, frame):
     """Test hook (macOS/Linux): kill -USR1 <pid> ends the current run exactly like a USB disconnect does."""
-    print(f"{datetime.datetime.utcnow()} SIGUSR1: forcing a reconnect (test)")
+    print(f"{utcnow()} SIGUSR1: forcing a reconnect (test)")
     status[2] = False
 
 def request_shutdown(signum=None, frame=None):
@@ -1314,13 +1337,25 @@ def positive_float(s):
     if not math.isfinite(v) or not v > 0: raise argparse.ArgumentTypeError(f"must be greater than 0, not {s}")
     return v
 
-if __name__ == '__main__':
-    parser = build_parser()
-    args = parser.parse_args()
-    if not (50 <= args.tx_rate <= 115200 // (9 + args.stop_bits) and 1 <= args.block_size <= 8192 and 1 <= args.tx_block_size <= 512 and 0 <= args.net_buffer <= 1000 and 0 <= args.cat_tcp <= 65535):
+def max_tx_rate(stop_bits):
+    """Bytes per second an 8-bit serial frame (1 start, 8 data, stop bits) carries at 115200 baud, rounded to the
+    nearest integer. 2 stop bits: 115200/11 = 10472.7 -> 10473, the upstream default measured on air; flooring this
+    (10472) rejected the default and stopped the driver from starting at all."""
+    return round(115200 / (9 + stop_bits))
+
+
+def validate_args(parser, args):
+    """Command-line checks that need more than one option. Calls parser.error (SystemExit) on invalid input."""
+    if not (50 <= args.tx_rate <= max_tx_rate(args.stop_bits) and 1 <= args.block_size <= 8192 and 1 <= args.tx_block_size <= 512 and 0 <= args.net_buffer <= 1000 and 0 <= args.cat_tcp <= 65535):
         parser.error('invalid audio block/rate, CAT port or network buffer; TX rate must fit serial line capacity')
     if args.rx_pcm_port and (not 1 <= args.rx_pcm_port <= 65535 or not args.receive_only or args.serial_url or not args.cat_tcp):
         parser.error('--rx-pcm-port requires valid port, --receive-only, local USB and --cat-tcp')
+    return args
+
+
+if __name__ == '__main__':
+    parser = build_parser()
+    args = validate_args(parser, parser.parse_args())
     config = vars(args)
     audio_tx_rate = config['tx_rate']
     audio_rx_rate = config['rx_rate']
