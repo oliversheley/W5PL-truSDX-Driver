@@ -1065,7 +1065,7 @@ enum Snapshot {
             engine.start()
         })]
         for page in Page.allCases {
-            steps.append((page == .overview ? 7 : 1.5, { engine.page = page }))
+            steps.append((page == .overview ? 25 : 1.5, { engine.page = page }))
             steps.append((1.2, { capture(dir, "rx-\(page.rawValue.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "&", with: "-"))") }))
         }
         steps.append((0.5, { engine.stop { engine.txEnabled = true; engine.txMode = .segments; engine.start() } }))
@@ -1083,6 +1083,11 @@ enum Snapshot {
                 .max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }),
               let view = window.contentView?.superview ?? window.contentView,
               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { print("SNAPSHOT no window for \(name)"); return }
+        // The window server's own capture draws translucent materials (the sidebar); the in-app render is the fallback.
+        let shot = Process()
+        shot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        shot.arguments = ["-x", "-o", "-l\(window.windowNumber)", dir.appendingPathComponent(name + "-window.png").path]
+        if (try? shot.run()) != nil { shot.waitUntilExit() }
         view.cacheDisplay(in: view.bounds, to: rep)
         if let png = rep.representation(using: .png, properties: [:]) {
             try? png.write(to: dir.appendingPathComponent(name + ".png"))
