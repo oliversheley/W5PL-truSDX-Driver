@@ -29,7 +29,7 @@ def load_driver(**options):
     m.config = vars(m.build_parser().parse_args([]))
     m.config.update(options)
     m.audio_tx_rate = m.config["tx_rate"]
-    m.start_ts[0] = time.time() - 10        # skip the start-up grace period
+    m.start_ts[0] = time.monotonic() - 10        # skip the start-up grace period
     return m
 
 
@@ -52,7 +52,7 @@ class FakeRadio:
     # pyserial interface
     def write(self, data):
         with self.lock:
-            self.log.append((time.time(), bytes(data)))
+            self.log.append((time.monotonic(), bytes(data)))
             self.pending += bytes(data)
             self._parse()
         return len(data)
@@ -143,8 +143,8 @@ class Station:
         threading.Thread(target=m.receive_serial_audio, args=(radio, self.cat, None, gen), daemon=True).start()
         threading.Thread(target=m.transmit_audio_via_serial, args=(FakeAudioIn(), radio, self.cat, gen), daemon=True).start()
     def wait(self, cond, timeout):
-        t0 = time.time()
-        while time.time() - t0 < timeout:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
             if cond(): return True
             time.sleep(0.02)
         return cond()
@@ -199,10 +199,10 @@ class UnkeyTiming(unittest.TestCase):
     def test_usb_unkey_sequence(self):
         """Measured sequence for 2.00x over USB: audio, 200 ms quiet, ;RX;, 100 ms, ;UA2;"""
         m = load_driver(); radio = FakeRadio(streaming=True)
-        m.rx_seen_ts[0] = time.time()                      # streaming, so TX is allowed
+        m.rx_seen_ts[0] = time.monotonic()                      # streaming, so TX is allowed
         m.start_tx(radio, None, "test")
         self.assertTrue(radio.tx)
-        t_audio = time.time(); radio.write(b"\x80" * 100)
+        t_audio = time.monotonic(); radio.write(b"\x80" * 100)
         m.stop_tx(radio, None, "test")
         t_rx, t_ua = radio.times_of(b";RX;")[0], radio.times_of(b";UA2;")[0]
         self.assertGreaterEqual(t_rx - t_audio, 0.19)
@@ -213,10 +213,10 @@ class UnkeyTiming(unittest.TestCase):
 
     def test_network_unkey_leaves_timing_to_the_bridge(self):
         m = load_driver(serial_url="socket://example:4532"); radio = FakeRadio(streaming=True)
-        m.rx_seen_ts[0] = time.time()
+        m.rx_seen_ts[0] = time.monotonic()
         m.start_tx(radio, None, "test")
-        t0 = time.time(); m.stop_tx(radio, None, "test")
-        self.assertLess(time.time() - t0, 0.1)            # xara/hamlib must not wait (xara: 1 s PTT limit)
+        t0 = time.monotonic(); m.stop_tx(radio, None, "test")
+        self.assertLess(time.monotonic() - t0, 0.1)            # xara/hamlib must not wait (xara: 1 s PTT limit)
         radio.close()
 
     def test_tx_refused_when_radio_not_streaming(self):
@@ -234,7 +234,7 @@ class TransmitFailureSafety(unittest.TestCase):
         self.m = load_driver()
         self.radio = FakeRadio(streaming=True)
         self.addCleanup(self.radio.close)
-        self.m.rx_seen_ts[0] = time.time()
+        self.m.rx_seen_ts[0] = time.monotonic()
 
     def test_failure_after_tx0_still_attempts_emergency_rx(self):
         original = self.radio.write
@@ -289,6 +289,72 @@ class TransmitFailureSafety(unittest.TestCase):
         self.m.stop_tx(self.radio, None, "test")
         self.assertFalse(self.m.tx_may_be_keyed[0])
         self.assertFalse(self.radio.tx)
+
+
+class ReliabilityRegression(unittest.TestCase):
+    def test_receive_only_blocks_cat_and_direct_ptt(self):
+        m = load_driver(receive_only=True)
+        radio = FakeRadio(streaming=True)
+        self.addCleanup(radio.close)
+        m.rx_seen_ts[0] = time.monotonic()
+        cat = FakeCat()
+        for cmd in (b"TX;", b"TX0;", b"KY TEST;"):
+            cat.send(cmd)
+            m.handle_cat(None, radio, cat)
+        m.start_tx(radio, None, "test")
+        self.assertFalse(radio.tx)
+        self.assertNotIn(b"TX0;", radio.written())
+        self.assertNotIn(b"KY", radio.written())
+
+    def test_reset_connection_discards_stale_state_but_preserves_ptt_latch(self):
+        m = load_driver()
+        m.rx_seen_ts[0] = time.monotonic()
+        m.reply_cache[b"FA"] = b"FA00014074000;"
+        m.after_tx.append(b"MD2;")
+        m.buf.append(b"stale")
+        m.tx_may_be_keyed[0] = True
+        m.reset_connection_state()
+        self.assertEqual(m.rx_seen_ts[0], 0)
+        self.assertFalse(m.reply_cache)
+        self.assertFalse(m.after_tx)
+        self.assertFalse(m.buf)
+        self.assertTrue(m.tx_may_be_keyed[0])
+
+    def test_rx_queue_is_bounded(self):
+        m = load_driver()
+        for i in range(1000):
+            m.queue_rx_audio(bytes([i % 256]))
+        self.assertLessEqual(len(m.buf), 80)
+        self.assertEqual(m.buf[-1], bytes([999 % 256]))
+
+    def test_reject_nonfinite_gain(self):
+        import contextlib, io
+        m = load_driver()
+        for value in ("nan", "inf"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                m.build_parser().parse_args(["--tx-gain", value])
+
+    def test_shutdown_refuses_live_worker(self):
+        m = load_driver()
+        event = threading.Event()
+        worker = threading.Thread(target=event.wait, daemon=True)
+        worker.start()
+        try:
+            self.assertFalse(m.join_worker(worker, timeout=0.01))
+        finally:
+            event.set()
+            worker.join(1)
+        self.assertTrue(m.join_worker(worker))
+        self.assertTrue(m.join_worker(threading.Thread(target=lambda: None)))
+
+    def test_incomplete_cat_not_forwarded(self):
+        m = load_driver()
+        radio = FakeRadio(streaming=True)
+        self.addCleanup(radio.close)
+        cat = FakeCat()
+        cat.send(b"TX")
+        m.handle_cat(None, radio, cat)
+        self.assertNotIn(b"TX", radio.written())
 
 
 class StreamingRecovery(unittest.TestCase):
