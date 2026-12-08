@@ -133,16 +133,16 @@ struct Decode: Identifiable {
     /// Sender callsign and grid, from the standard FT8/FT4 message forms.
     var sender: (call: String, grid: String?)? {
         let t = tokens
-        if wspr { return t.isEmpty ? nil : (t[0], t.count > 1 && Grid.valid(t[1]) ? t[1] : nil) }
+        if wspr { return t.isEmpty ? nil : (t[0], t.count > 1 && Maidenhead.valid(t[1]) ? t[1] : nil) }
         if t.first == "CQ" {
             guard t.count >= 2 else { return nil }
             if t.count >= 3 && !Callsign.looksLike(t[1]) && Callsign.looksLike(t[2]) {
-                return (t[2], t.count > 3 && Grid.valid(t[3]) ? t[3] : nil)
+                return (t[2], t.count > 3 && Maidenhead.valid(t[3]) ? t[3] : nil)
             }
-            return Callsign.looksLike(t[1]) ? (t[1], t.count > 2 && Grid.valid(t[2]) ? t[2] : nil) : nil
+            return Callsign.looksLike(t[1]) ? (t[1], t.count > 2 && Maidenhead.valid(t[2]) ? t[2] : nil) : nil
         }
         guard t.count >= 2, Callsign.looksLike(t[1]) else { return nil }
-        return (t[1], t.count > 2 && Grid.valid(t[2]) ? t[2] : nil)
+        return (t[1], t.count > 2 && Maidenhead.valid(t[2]) ? t[2] : nil)
     }
     func addressedTo(_ call: String) -> Bool { !call.isEmpty && tokens.first?.uppercased() == call.uppercased() }
 }
@@ -178,11 +178,11 @@ struct QSO: Codable, Identifiable {
 enum Callsign {
     static func looksLike(_ s: String) -> Bool {
         guard (3...11).contains(s.count), s.rangeOfCharacter(from: .decimalDigits) != nil, s.rangeOfCharacter(from: .letters) != nil else { return false }
-        return s.allSatisfy { $0.isLetter || $0.isNumber || $0 == "/" } && !Grid.valid(s)
+        return s.allSatisfy { $0.isLetter || $0.isNumber || $0 == "/" } && !Maidenhead.valid(s)
     }
 }
 
-enum Grid {
+enum Maidenhead {
     static func valid(_ s: String) -> Bool {
         let u = Array(s.uppercased().unicodeScalars)
         guard u.count == 4 || u.count == 6, s.uppercased() != "RR73" else { return false }

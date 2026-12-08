@@ -778,7 +778,7 @@ struct ActivityMap: View {
     @ObservedObject var e: Engine
     var body: some View {
         let pins = makePins()
-        let home = Grid.coordinate(e.myGrid).map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
+        let home = Maidenhead.coordinate(e.myGrid).map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
         Panel(title: "Activity (\(Band.of(e.dial)?.name ?? "—"))", icon: "dot.radiowaves.left.and.right", iconColor: Theme.green,
               accessory: AnyView(Text("\(pins.count) stations · 30 min").font(.system(size: 11)).foregroundStyle(Theme.text2))) {
             Group {
@@ -807,7 +807,7 @@ struct ActivityMap: View {
     }
     func makePins() -> [Pin] {
         e.stations.values.compactMap { s in
-            guard let g = s.grid, let c = Grid.coordinate(g) else { return nil }
+            guard let g = s.grid, let c = Maidenhead.coordinate(g) else { return nil }
             return Pin(id: s.call, coordinate: CLLocationCoordinate2D(latitude: c.lat, longitude: c.lon), snr: s.snr, isHome: false)
         }
     }
@@ -832,7 +832,7 @@ struct BandActivity: View {
                                 Text("\(s.snr)").frame(width: 34, alignment: .trailing)
                                 Text("\(s.df)").frame(width: 46, alignment: .trailing)
                                 Text(s.mode).frame(width: 46, alignment: .trailing)
-                                Text(s.grid.flatMap { Grid.distanceKm(e.myGrid, $0) }.map { String(format: "%.0f", $0) } ?? "").frame(width: 52, alignment: .trailing)
+                                Text(s.grid.flatMap { Maidenhead.distanceKm(e.myGrid, $0) }.map { String(format: "%.0f", $0) } ?? "").frame(width: 52, alignment: .trailing)
                             }
                             .font(Theme.mono).padding(.vertical, 2.5)
                         }
@@ -1114,7 +1114,7 @@ struct LogbookTab: View {
                                     Text(q.mode).frame(width: 60, alignment: .leading)
                                     Text(q.rstSent).frame(width: 52, alignment: .leading)
                                     Text(q.rstRcvd).frame(width: 52, alignment: .leading)
-                                    Text(Grid.distanceKm(q.myGrid, q.grid).map { String(format: "%.0f", $0) } ?? "").frame(width: 64, alignment: .trailing)
+                                    Text(Maidenhead.distanceKm(q.myGrid, q.grid).map { String(format: "%.0f", $0) } ?? "").frame(width: 64, alignment: .trailing)
                                     Text([q.name, q.comments].filter { !$0.isEmpty }.joined(separator: " · ")).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 14)
                                 }
                                 .font(Theme.mono).padding(.vertical, 3)
@@ -1257,7 +1257,7 @@ struct SettingsTab: View {
                     HStack {
                         Text("Callsign").foregroundStyle(Theme.text2); TextField("", text: $e.myCall).frame(width: 110)
                         Text("Grid").foregroundStyle(Theme.text2); TextField("", text: $e.myGrid).frame(width: 80)
-                        if !e.myGrid.isEmpty && !Grid.valid(e.myGrid) { Text("not a grid").foregroundStyle(Theme.amber).font(.system(size: 11)) }
+                        if !e.myGrid.isEmpty && !Maidenhead.valid(e.myGrid) { Text("not a grid").foregroundStyle(Theme.amber).font(.system(size: 11)) }
                     }
                     Text("Used for macros, highlighting calls to you, distances and the map. Filled from WSJT-X if empty.").font(.system(size: 11)).foregroundStyle(Theme.text3)
                 }
