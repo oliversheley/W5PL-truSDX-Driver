@@ -43,6 +43,9 @@ struct EngineStatus: Decodable {
     var reconnects: Int
     var reconnecting: Bool
     var monitor: Bool
+    var tciLoops: UInt64?
+    var tciText: UInt64?
+    var tciBinary: UInt64?
 }
 
 struct ClockMsg: Decodable { var server: String; var ok: Bool; var offsetMs: Double?; var rttMs: Double?; var error: String? }

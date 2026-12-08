@@ -42,11 +42,13 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
     /// Receive audio level: smoothed mean square of the radio's samples (full-scale sine = 0.5).
     level:f64,
     /// Raw receive bytes for the app's monitor (speaker) output, when enabled; and radio reconnections so far.
-    monitor:Option<Vec<u8>>, reconnects:u32, reconnecting:bool }
+    monitor:Option<Vec<u8>>, reconnects:u32, reconnecting:bool,
+    /// TCI session activity, for diagnostics: loop passes, text and binary messages received.
+    tci_loops:u64, tci_text:u64, tci_binary:u64 }
 impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
-    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,reconnects:0,reconnecting:false} }
+    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
     }
@@ -426,9 +428,14 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,sessi
     let mut chrono:u32=0;
     for msg in s.initial() { ws.send(Message::Text(msg.into()))?; }
     let mut deadline=Instant::now();
+    let mut logged=0u32;
     while !stopped(stop) {
         ws.get_mut().arm(Duration::from_millis(5),Duration::from_millis(250));
-        match ws.read() {
+        let read=ws.read();
+        { let mut rx=shared.lock().unwrap(); rx.tci_loops+=1;
+          match &read { Ok(Message::Text(_))=>rx.tci_text+=1, Ok(Message::Binary(_))=>rx.tci_binary+=1, _=>{} } }
+        if let Ok(Message::Text(m))=&read { if logged<40 { logged+=1; eprintln!("TCI <- {}",m.as_str().chars().take(120).collect::<String>()); } }
+        match read {
             Ok(Message::Text(msg))=>{
                 let old_epoch=s.epoch;
                 let replies=s.commands(msg.as_str());
@@ -540,7 +547,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         "\"prefill_silence\":{},\"resample_clips\":{},\"rate_trim_ppm\":{},\"tx_policy\":{},\"max_tx_s\":{},\"tx_state\":{},\"tx_keyed\":{},",
         "\"tx_fault\":{},\"tx_refused\":{},\"tx_count\":{},\"tx_underrun_bytes\":{},\"tx_dropped_bytes\":{},\"client\":{},",
         "\"rx_level_dbfs\":{},\"tx_level_dbfs\":{},\"tx_sent_bytes\":{},\"wsjtx_port\":{},\"wsjtx\":{},\"tune_pending\":{},",
-        "\"reconnects\":{},\"reconnecting\":{},\"monitor\":{}}}"),
+        "\"reconnects\":{},\"reconnecting\":{},\"monitor\":{},\"tci_loops\":{},\"tci_text\":{},\"tci_binary\":{}}}"),
         uptime.as_secs_f64(),m.simulate,m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
         rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,
         json_str(&policy),m.max_tx,json_str(&format!("{:?}",rx.tx.safety.state)),rx.tx.keyed,json_opt(rx.tx.safety.last_fault.map(|f|json_str(&format!("{f:?}")))),
@@ -548,7 +555,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         if fresh && rx.level>0.0 { format!("{:.1}",(10.0*(2.0*rx.level).log10()).max(-120.0)) } else { "null".into() },
         rx.tx.level.filter(|(_,t)|t.elapsed()<Duration::from_secs(1)).map_or("null".into(),|(p,_)|format!("{:.1}",(20.0*f64::from(p).max(1e-6).log10()).max(-120.0))),
         rx.tx.sent_bytes,json_opt(m.wsjtx_port),m.wsjtx_seen.lock().map(|p|p.as_ref().map_or("null".to_string(),|(_,id,_)|json_str(id))).unwrap_or_else(|_|"null".into()),rx.tune.is_some(),
-        rx.reconnects,rx.reconnecting,rx.monitor.is_some())
+        rx.reconnects,rx.reconnecting,rx.monitor.is_some(),rx.tci_loops,rx.tci_text,rx.tci_binary)
 }
 /// The WSJT-X instance last heard on UDP: where to send replies, its id, and when it was heard.
 type WsjtxPeer=(SocketAddr,String,Instant);
