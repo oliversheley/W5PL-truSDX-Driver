@@ -63,12 +63,27 @@ Without `--tx` the engine is receive-only, as before. With it, WSJT-X's TCI clie
 Remaining gates: full byte-level nG qualification, actual WSJT-X reception, hardware calibration and clock tracking, reconnect management, authenticated local supervision, safe hardware TX, propagation storage, dependency security audit, sustained performance metrics, signed packages. Rust's memory safety does not guarantee real-time latency or prevent firmware faults. No production release.
 
 
-## Native Apple Silicon development app
+## macOS app (SwiftUI, macOS 13+)
 
     bash macos/build.sh
-    open "build/truSDX Rust Receiver.app"
+    open build/truSDX.app
 
-The Swift controller launches the bundled standalone Rust executable directly. It defaults to a simulated tone, supports explicit serial device selection, manual frequency metadata and RX sample-rate setting, and displays live RX diagnostics and a menu-bar indicator. It has no transmit controls. No Python, PortAudio or BlackHole installation is required on this experimental path. CI produces platform executables and an unsigned macOS app archive. The app is not notarized, and GUI interactions and radio behavior require physical Mac testing.
+One window with a sidebar (Overview, Receiver, Transmit, TCI, Capture & Replay, Diagnostics, Logs) and a menu-bar item
+(`truSDX · Off / RX / TX / LOCK / ?`). The app runs the bundled Rust engine with `--app`, which prints one
+`TRUSDX_STATUS {json}` line a second and a `TRUSDX_SPECTRUM <hex>` line about five times a second (512 bins of 7.6 Hz
+covering the 0-3.9 kHz USB audio above the dial; each byte is (dBFS + 120) x 2). The waterfall runs whether or not a TCI
+client is connected.
+
+- Receiver: simulated or physical radio, serial device picker (`--list`), dial, RX rate, strict framing, Start/Stop.
+- Transmit: off by default. Amateur Extra data segments, or any frequency after an explicit confirmation; maximum
+  transmission 1-300 s; live state, refusals and safety trips; a restart button clears a lockout.
+- TCI: endpoint with copy button and port; Capture & Replay: `--capture` to a new file, replay a capture to WAV.
+- Settings persist between launches. While the engine runs the app holds a keep-awake assertion. Quitting stops the
+  engine first (it un-keys and returns the radio to receive) and warns if it does not stop within 10 s.
+
+CI builds the app on Apple Silicon and runs it in snapshot mode (`TRUSDX_SNAPSHOT_DIR=dir`), which drives the simulated
+radio, saves every page as a PNG and quits; the screenshots are uploaded as a workflow artifact. The app is unsigned
+(ad-hoc) and not notarized: on first launch use right-click, Open.
 
 ## Capture and replay
 

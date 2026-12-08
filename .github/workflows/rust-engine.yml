@@ -9,7 +9,7 @@ on:
 jobs:
   test:
     # macOS (Apple Silicon) only: the project targets MacBook Air portable operation.
-    timeout-minutes: 15
+    timeout-minutes: 25
     runs-on: macos-latest
     defaults:
       run:
@@ -28,16 +28,30 @@ jobs:
           name: rust-engine-macos
           path: rust-engine/target/release/trusdx-engine
           retention-days: 14
-      - name: Build bundled Swift and Rust macOS app
+      - name: Build bundled SwiftUI and Rust macOS app
         run: |
           bash macos/build.sh
-          ditto -c -k --keepParent "build/truSDX Rust Receiver.app" build/trusdx-rust-receiver.zip
-          shasum -a 256 build/trusdx-rust-receiver.zip > build/SHA256SUMS.txt
+          ditto -c -k --keepParent build/truSDX.app build/truSDX-macos.zip
+          shasum -a 256 build/truSDX-macos.zip > build/SHA256SUMS.txt
+      - name: Screenshot the app running against the simulated radio
+        timeout-minutes: 3
+        run: |
+          mkdir -p build/screenshots
+          TRUSDX_SNAPSHOT_DIR="$PWD/build/screenshots" build/truSDX.app/Contents/MacOS/truSDX || echo "snapshot run exited $?"
+          ls -l build/screenshots
+          test -n "$(ls build/screenshots/*.png 2>/dev/null)"
       - name: Upload native macOS app
         uses: actions/upload-artifact@v4
         with:
-          name: trusdx-rust-macos-app
+          name: trusdx-macos-app
           path: |
-            rust-engine/build/trusdx-rust-receiver.zip
+            rust-engine/build/truSDX-macos.zip
             rust-engine/build/SHA256SUMS.txt
+          retention-days: 14
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trusdx-app-screenshots
+          path: rust-engine/build/screenshots
           retention-days: 14
