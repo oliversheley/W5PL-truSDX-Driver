@@ -21,7 +21,7 @@ On the development driver at commit 5dff9fd0a43110e50e066ca8bb9883fbfbd7a001:
 - 7 isolated Python checks passed: audio device direction/ambiguity, serial ambiguity/override, bounded queue, connection reset, worker join, shutdown flag, nonfinite gain rejection.
 - 9 isolated Python checks passed: normal key/unkey, TX startup write failure, RX write failure, flush failure, unavailable serial port, receive-only refusal, shutdown refusal, stale RX stream refusal, idle cleanup.
 - The functions were extracted from the pushed source and fingerprint-matched before execution (FNV-1a 32-bit: 10a44a82 and d74a029a). The harness used mock ports, audio metadata and a virtual clock for PTT checks. These are isolated function checks, not a complete execution of the repository tests.
-- 31 test methods are present in tests/test_driver.py after the additional flush-failure regression was added. Full suite results are pending. GitHub Actions returned no runs for this branch during development, and the local execution environment could neither clone GitHub nor import pyserial.
+- **Full suite verified:** GitHub Actions manual run [47968337656](https://github.com/oliversheley/W5PL-truSDX-Driver/actions/runs/47968337656) completed successfully at commit 89fb3c7cea749214704e0c9265a840b27f14c602. All three job logs were inspected: macOS 31/31 (16.323 s), Windows 31/31 (14.147 s), Ubuntu 31/31 (14.025 s), 93/93 total, zero failures/errors. The push and pull_request workflows for the same commit also reported success. Hardware remains simulated; PortAudio/BlackHole integration and actual RF behavior are not established by these tests.
 - Real radio, macOS CoreAudio/BlackHole, nG firmware, sleep/wake, audio quality, duty-cycle and RF-state tests are not yet performed.
 
 Run the full test suite on a clone:
@@ -49,7 +49,7 @@ If auto-detection finds multiple adapters, use --serial-port with the confirmed 
 
 ## Release gates and known limitations
 
-1. Full software suite and compile checks on Linux, macOS and Windows.
+1. Full software suite on Linux, macOS and Windows: passed at 89fb3c7. Explicit compile checks were not run as a separate CI step; the tested driver was imported successfully on all three platforms.
 2. On M4/macOS: receive-only FT8/WSPR decoding, 24–168 hour run, memory/CPU metrics, USB removal/reconnect and sleep/wake. Verify clean shutdown and stable CAT path.
 3. On a suitable dummy load and at minimum/zero RF output where supported: qualified operator checks actual RF state with independent instrumentation; repeated FT8 and full ~111-second WSPR transmissions, software errors, serial interruptions and CAT disconnects. Do not test transmission until authorized, and avoid overheating the radio/dummy load.
 4. Validate exact nG firmware protocol, audio timing and front-panel crash behavior. Existing timing constants target firmware 2.00x and have not been validated for nG.
