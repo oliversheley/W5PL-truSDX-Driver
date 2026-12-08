@@ -327,6 +327,34 @@ class ReliabilityRegression(unittest.TestCase):
         self.assertLessEqual(len(m.buf), 80)
         self.assertEqual(m.buf[-1], bytes([999 % 256]))
 
+    def test_audio_device_selection_requires_direction_and_unique_match(self):
+        m = load_driver()
+        devices = [
+            dict(name="BlackHole 2ch", maxInputChannels=0, maxOutputChannels=2),
+            dict(name="BlackHole 2ch", maxInputChannels=2, maxOutputChannels=0),
+            dict(name="BlackHole 16ch", maxInputChannels=16, maxOutputChannels=16),
+        ]
+        pa = types.SimpleNamespace(get_device_count=lambda: len(devices),
+                                   get_device_info_by_index=lambda i: devices[i])
+        self.assertEqual(m.find_audio_device(pa, "BlackHole 2ch", "input"), 1)
+        self.assertEqual(m.find_audio_device(pa, "BlackHole 2ch", "output"), 0)
+        self.assertIsNone(m.find_audio_device(pa, "", "input"))
+        for name in ("missing", "BlackHole"):
+            with self.assertRaises(ValueError):
+                m.find_audio_device(pa, name, "input")
+
+    def test_radio_selection_refuses_ambiguous_usb_adapters(self):
+        from unittest.mock import patch
+        m = load_driver()
+        ports = [types.SimpleNamespace(device="/dev/radio1", description="USB Serial", vid=0x1A86),
+                 types.SimpleNamespace(device="/dev/radio2", description="Other", vid=0x1A86)]
+        with patch.object(m.serial.tools.list_ports, "comports", return_value=ports):
+            with self.assertRaises(ValueError):
+                m.select_radio_port("USB Serial")
+            self.assertEqual(m.select_radio_port("USB Serial", "/dev/radio2"), "/dev/radio2")
+        with patch.object(m.serial.tools.list_ports, "comports", return_value=ports[:1]):
+            self.assertEqual(m.select_radio_port("USB Serial"), "/dev/radio1")
+
     def test_reject_nonfinite_gain(self):
         import contextlib, io
         m = load_driver()

@@ -100,18 +100,29 @@ RAWLOG = [None, 0]  # debug: --rawlog FILE (or TRUSDX_RAWLOG=FILE) records raw t
 def log(msg):
     if config['verbose']: print(f"{datetime.datetime.utcnow()} {msg}")
 
-def show_audio_devices():
-    for i in range(pyaudio.PyAudio().get_device_count()):
-        print(pyaudio.PyAudio().get_device_info_by_index(i))
-    for i in range(pyaudio.PyAudio().get_host_api_count()):
-        print(pyaudio.PyAudio().get_host_api_info_by_index(i))
-        
-def find_audio_device(name, occurance = 0):
-    # Linux: the default device unless a name is given (--rx-audio/--tx-audio, e.g. the ALSA loopback set up by
-    # linux/install.sh); macOS/Windows: BlackHole / VB-CABLE by name as before.
-    if (platform == "linux" or platform == "linux2") and not name: return -1
-    result = [i for i in range(pyaudio.PyAudio().get_device_count()) if name in (pyaudio.PyAudio().get_device_info_by_index(i)['name']) ]
-    return result[occurance] if len(result) else -1 # return n-th matching device to name, -1 for no match
+def show_audio_devices(pa):
+    for i in range(pa.get_device_count()):
+        print(pa.get_device_info_by_index(i))
+    for i in range(pa.get_host_api_count()):
+        print(pa.get_host_api_info_by_index(i))
+
+
+def find_audio_device(pa, name, direction):
+    """Resolve a named device with the required channel direction; never silently fall back."""
+    if not name:
+        return None  # PortAudio default, explicitly selected by --direct or Linux defaults
+    channel_key = 'maxInputChannels' if direction == 'input' else 'maxOutputChannels'
+    matches = []
+    for i in range(pa.get_device_count()):
+        info = pa.get_device_info_by_index(i)
+        if name.casefold() in info['name'].casefold() and info[channel_key] > 0:
+            matches.append((i, info['name']))
+    exact = [i for i, label in matches if label.casefold() == name.casefold()]
+    candidates = exact or [i for i, _ in matches]
+    if len(candidates) != 1:
+        raise ValueError(f"Audio {direction} device {name!r}: expected one match, found {len(candidates)}")
+    return candidates[0]
+
 
 def show_serial_devices():
     for port in serial.tools.list_ports.comports():
@@ -123,7 +134,19 @@ def find_serial_device(name, occurance = 0):
     if not result and name in ("USB Serial", "CH340"):
         # fix: some CH340s describe themselves differently (Linux: "USB2.0-Serial"); match WCH's USB vendor ID instead
         result = [port.device for port in ports if port.vid == 0x1A86]
-    return result[occurance] if len(result) else "" # return n-th matching device to name, "" for no match
+    return result[occurance] if 0 <= occurance < len(result) else ""
+
+def select_radio_port(name, explicit_port=""):
+    if explicit_port:
+        return explicit_port
+    ports = serial.tools.list_ports.comports()
+    matches = sorted({p.device for p in ports
+                      if name in (p.description or "") or p.vid == 0x1A86})
+    if len(matches) != 1:
+        raise ValueError(f"Expected one radio serial port, found {len(matches)}: {matches}. "
+                         "Use --serial-port to select the correct device.")
+    return matches[0]
+
 
 def cat_write(cat, data):
     """Write to the CAT app's virtual port. If the app has closed its end (Windows VSPE: COM8 closed), a blocking
@@ -569,7 +592,7 @@ def transmit_audio_via_serial(pastream, ser, cat, gen=None):
         while alive(gen):
             handle_cat(pastream, ser, cat)
             if not alive(gen): break
-            if(platform == "win32" and not config['no_rtsdtr'] and not config['cat_tcp']): handle_rts_dtr(ser, cat, pastream)
+            if(platform == "win32" and not config['receive_only'] and not config['no_rtsdtr'] and not config['cat_tcp']): handle_rts_dtr(ser, cat, pastream)
             # fix: streaming watchdog. The trx falls out of CAT streaming (after TX, or when a UA command is
             # ignored while it is busy). Without streaming it misses CAT commands and a TX0 does not enter TX
             # audio mode (E; flood, stuck keyed). In RX, if no RX audio arrived for 1.5 s, re-send UA.
@@ -623,11 +646,11 @@ def transmit_audio_via_serial(pastream, ser, cat, gen=None):
             elif outage[0] and not trx_silent(now):
                 if trx_down_logged[0]: print(f"{datetime.datetime.utcnow()} (tr)uSDX responding again")
                 ua_gap[0] = 1.0; trx_down_logged[0] = False; ua_tries[0] = 0; outage[0] = False
-            if (status[0] or config['vox']) and pastream.get_read_available() > 0:    # in TX mode, and audio available
+            if (status[0] or (config['vox'] and not config['receive_only'])) and pastream.get_read_available() > 0:    # in TX mode, and audio available
                 samples = pastream.read(audio_tx_rate // 50, exception_on_overflow = False)   # fix: 20 ms pieces, evenly spaced (was 512-sample bursts)
                 samples8 = encode_tx(samples, config['tx_gain'])   # 16 -> 8 bits, --tx-gain, no ';' in the stream
                 if alive(gen) and status[0] and not tx_broken[0]: ser.write(samples8)
-                if alive(gen) and config['vox']: handle_vox(samples8, ser)
+                if alive(gen) and config['vox'] and not config['receive_only']: handle_vox(samples8, ser)
             else:
                 time.sleep(0.001)
     except Exception as e:
@@ -785,13 +808,7 @@ def run():
         # records it); --tx-audio: where the driver RECORDS transmit audio (the app plays into it).
         if config['rx_audio']: virtual_audio_dev_in = config['rx_audio']
         if config['tx_audio']: virtual_audio_dev_out = config['tx_audio']
-        for label, name in (("--rx-audio", config['rx_audio']), ("--tx-audio", config['tx_audio'])):
-            if name and find_audio_device(name) < 0:
-                print(f"WARNING: audio device '{name}' ({label}) not found - using the default device. Run with -v to list devices.")
-
         if config['verbose']:
-            show_audio_devices()
-            print("Audio device = ", find_audio_device(virtual_audio_dev_in), find_audio_device(virtual_audio_dev_out) )
             show_serial_devices()
             print("Serial device = ", find_serial_device(trusdx_serial_dev) )
             print("Serial loopback = ", find_serial_device(loopback_serial_dev) )
@@ -837,10 +854,12 @@ def run():
             raise
         
         try:
-           #in_stream = pyaudio.PyAudio().open(frames_per_buffer=0, format = pyaudio.paInt16, channels = 1, rate = audio_tx_rate, input = True, input_device_index = find_audio_device(virtual_audio_dev_out) if virtual_audio_dev_out else -1)
-           pa = pyaudio.PyAudio()   # one instance for both streams, so they can be closed on reconnect
-           in_stream = pa.open(frames_per_buffer=config['block_size'], format = pyaudio.paInt16, channels = 1, rate = audio_tx_rate, input = True, input_device_index = find_audio_device(virtual_audio_dev_out) if virtual_audio_dev_out else -1)
-           out_stream = pa.open(frames_per_buffer=0, format = pyaudio.paInt8, channels = 1, rate = audio_rx_rate, output = True, output_device_index = find_audio_device(virtual_audio_dev_in) if virtual_audio_dev_in else -1)
+           pa = pyaudio.PyAudio()
+           if config['verbose']: show_audio_devices(pa)
+           tx_index = find_audio_device(pa, virtual_audio_dev_out, 'input')
+           rx_index = find_audio_device(pa, virtual_audio_dev_in, 'output')
+           in_stream = pa.open(frames_per_buffer=config['block_size'], format=pyaudio.paInt16, channels=1, rate=audio_tx_rate, input=True, input_device_index=tx_index)
+           out_stream = pa.open(frames_per_buffer=0, format=pyaudio.paInt8, channels=1, rate=audio_rx_rate, output=True, output_device_index=rx_index)
         except Exception as e:
             print(f"Audio device could not be opened ({e})")
             if platform == "win32": print("  VB-Audio CABLE not found: reinstall or enable it")
@@ -863,8 +882,8 @@ def run():
             else:
                 ser = serial.Serial(None, 115200, timeout=0.2, write_timeout=2,
                                     stopbits = serial.STOPBITS_TWO if config['stop_bits'] == 2 else serial.STOPBITS_ONE)
-                ser.port = find_serial_device(trusdx_serial_dev)
-                if config['rts_low']:
+                ser.port = select_radio_port(trusdx_serial_dev, config['serial_port'])
+                if config['rts_low'] or config['receive_only']:
                     # DL2MAN CAT spec: "DTR should be HIGH, RTS should be LOW on RX, may be HIGH to key CW/PTT".
                     # pyserial asserts both by default; set the states before open() so they apply right away.
                     ser.dtr = True; ser.rts = False
@@ -964,6 +983,7 @@ def build_parser():
     parser.add_argument("--tx-rate", type=int, default=10473, help="TX audio sample rate sent to the trx (default 10473 = what 2 stop bits carry; 11520 overflows it)")
     parser.add_argument("--stop-bits", type=int, choices=[1, 2], default=2, help="serial stop bits to the trx (2 = even byte pacing with spare time for the trx; 1 = factory)")
     parser.add_argument("--rts-low", action="store_true", default=False, help="hold RTS low on the trx port (DL2MAN spec: DTR high, RTS low in RX); default: pyserial default (both high)")
+    parser.add_argument("--serial-port", default="", metavar="DEVICE", help="explicit local radio serial device; use when multiple USB serial devices are present")
     parser.add_argument("--serial-url", default="", metavar="URL", help="radio on another computer running linux/trusdx-netbridge.py, e.g. socket://pi.local:4532 (stop bits/RTS are set on the bridge)")
     parser.add_argument("--net-buffer", type=int, default=200, metavar="MS", help="with --serial-url: TX audio cushion against network delays (adds this much TX delay)")
     parser.add_argument("--forward-if", action="store_true", default=False, help="send IF; polls to the trx instead of answering them from its FA/MD replies")
@@ -990,6 +1010,8 @@ if __name__ == '__main__':
         except Exception: pass
     elif sys.stdout.isatty():
         print(f"\033]0;{DRIVER_NAME}\007", end="", flush=True)   # terminal window/tab title
+    if config['receive_only']:
+        print('Receive-only mode: driver PTT disabled; this is not a hardware interlock.')
     if config['verbose']: print(config)
 
     #try:
