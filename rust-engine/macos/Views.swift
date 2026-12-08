@@ -778,7 +778,7 @@ struct BandMap: View {
                 let blocksH = CGFloat(rows) * Self.rowH + 4
                 ZStack(alignment: .topLeading) {
                     Canvas { ctx, size in
-                        let top = blocksH, h = size.height
+                        let top = blocksH
                         // band background and your licence's data segments
                         ctx.fill(Path(CGRect(x: 0, y: top, width: size.width, height: Self.scaleH)), with: .color(Color.white.opacity(0.06)))
                         for (lo, hi) in e.license.segments where hi > band.lowHz && lo < band.highHz {
