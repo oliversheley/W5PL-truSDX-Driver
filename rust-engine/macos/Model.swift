@@ -48,7 +48,7 @@ struct EngineStatus: Decodable {
     var tciBinary: UInt64?
 }
 
-struct ClockMsg: Decodable { var server: String; var ok: Bool; var offsetMs: Double?; var rttMs: Double?; var error: String? }
+struct ClockMsg: Decodable { var server: String; var ok: Bool; var offsetMs: Double?; var rttMs: Double?; var error: String?; var answered: Int?; var asked: Int? }
 
 struct WsjtxStatus: Decodable {
     var id: String
@@ -437,7 +437,8 @@ final class Engine {
         viewMode = i("viewMode", 2); monitorOn = b("monitorOn", false); monitorVolume = f("monitorVolume", 0.6)
         notifyCalls = b("notifyCalls", true); pskEnabled = b("pskEnabled", true); solarEnabled = b("solarEnabled", true)
         lookupEnabled = b("lookupEnabled", true); qrzAuto = b("qrzAuto", false); fieldMode = i("fieldMode", 0)
-        timeServer = d.string(forKey: "timeServer") ?? "time.apple.com"
+        // Open NTP Pool by default; earlier builds defaulted to Apple's server, so move those over too.
+        timeServer = { let t = d.string(forKey: "timeServer") ?? ""; return t.isEmpty || t == "time.apple.com" ? "pool.ntp.org" : t }()
         loading = false
         onBattery = Power.onBattery
         loadQsos()
@@ -712,7 +713,8 @@ final class Engine {
                 clockChecked = Date()
                 if c.ok, let o = c.offsetMs {
                     clockOffsetMs = o; clockError = nil
-                    note(String(format: "Clock vs %@: %+.0f ms (round trip %.0f ms)", c.server, o, c.rttMs ?? 0), abs(o) > 500 ? .warning : .app)
+                    let from = (c.asked ?? 1) > 1 ? "\(c.server) (median of \(c.answered ?? 0)/\(c.asked ?? 0) servers)" : c.server
+                    note(String(format: "Clock vs %@: %+.0f ms (round trip %.0f ms)", from, o, c.rttMs ?? 0), abs(o) > 500 ? .warning : .app)
                     if abs(o) > 1000 { flash(String(format: "This Mac's clock is %.1f s off; FT8 needs under 1 s. Sync it in System Settings → Date & Time.", abs(o) / 1000)) }
                 } else { clockError = c.error; note("Clock check failed: \(c.error ?? "?")", .warning) }
             }

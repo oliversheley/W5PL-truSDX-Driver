@@ -1390,9 +1390,9 @@ struct SettingsTab: View {
                                 }
                                 .disabled(e.running)
                             }
-                            GridRow { Text("Time server").foregroundStyle(Theme.text2); TextField("", text: $e.timeServer).frame(width: 200) }
+                            GridRow { Text("Time server").foregroundStyle(Theme.text2); HStack { TextField("pool.ntp.org", text: $e.timeServer).frame(width: 200); Button("Default") { e.timeServer = "pool.ntp.org" }.disabled(e.timeServer == "pool.ntp.org") } }
                         }
-                        note("WSJT-X: Settings → Radio: Rig “TCI Client”, Network Server 127.0.0.1:\(e.status?.tciPort ?? e.listenPort). Settings → Reporting: UDP Server 127.0.0.1, port \(e.wsjtxPort), tick Accept UDP requests. Only one program can use the UDP port at a time.")
+                        note("WSJT-X: Settings → Radio: Rig “TCI Client”, Network Server 127.0.0.1:\(e.status?.tciPort ?? e.listenPort). Settings → Reporting: UDP Server 127.0.0.1, port \(e.wsjtxPort), tick Accept UDP requests. Only one program can use the UDP port at a time. Time: the open NTP Pool (four servers per check, median offset); a regional zone like us.pool.ntp.org or a list of servers also works.")
                     }
                 }
                 .frame(width: 600)

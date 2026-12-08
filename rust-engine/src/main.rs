@@ -664,11 +664,12 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
             ack(cmd,true,&format!("spectrum every {ms} ms"))
         },
         "CLOCK"=>{
-            let server=if rest.trim().is_empty() {"time.apple.com".to_string()} else {rest.trim().to_string()};
-            if server.len()>253 || !server.chars().all(|c|c.is_ascii_alphanumeric()||c=='.'||c=='-'||c==':') { return ack(cmd,false,"bad server name"); }
+            let server=if rest.trim().is_empty() {sntp::DEFAULT_SERVER.to_string()} else {rest.trim().to_string()};
+            if server.len()>253 || !server.chars().all(|c|c.is_ascii_alphanumeric()||".-:, ".contains(c)) { return ack(cmd,false,"bad server name"); }
             thread::spawn(move|| {
-                let line=match sntp::query(&server,Duration::from_secs(3)) {
-                    Ok(o)=>format!("TRUSDX_CLOCK {{\"server\":{},\"ok\":true,\"offset_ms\":{:.1},\"rtt_ms\":{:.1},\"stratum\":{}}}",json_str(&server),o.offset_s*1000.0,o.rtt_s*1000.0,o.stratum),
+                let servers=sntp::expand(&server);
+                let line=match sntp::query_many(&servers,Duration::from_secs(3)) {
+                    Ok((o,ok,asked))=>format!("TRUSDX_CLOCK {{\"server\":{},\"ok\":true,\"offset_ms\":{:.1},\"rtt_ms\":{:.1},\"stratum\":{},\"answered\":{ok},\"asked\":{asked}}}",json_str(&server),o.offset_s*1000.0,o.rtt_s*1000.0,o.stratum),
                     Err(e)=>format!("TRUSDX_CLOCK {{\"server\":{},\"ok\":false,\"error\":{}}}",json_str(&server),json_str(&e)),
                 };
                 let _=emit(&[line]);
