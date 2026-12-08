@@ -352,6 +352,7 @@ final class Engine {
     var qsos: [QSO] = []
     var cpu: Double?
     var memMB: Double?
+    var appMemMB: Double?
     var rxBps: Double = 0
     var txBps: Double = 0
     var queueHistory: [Double] = []
@@ -429,6 +430,7 @@ final class Engine {
         timers.append(Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in self?.refreshSolar() })
         timers.append(Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in self?.checkClock() })
         timers.append(Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.powerTick() })
+        timers.append(Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in self?.healthNote() })
         if notifyCalls { Notify.authorize() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refreshSolar(); self?.refreshSpots() }
     }
@@ -624,6 +626,22 @@ final class Engine {
         stale = lastStatus.map { ProcessInfo.processInfo.systemUptime - $0 > 4 } ?? false
     }
 
+    /// This app's own memory footprint (what Activity Monitor shows), for spotting growth in long runs.
+    static func appFootprintMB() -> Double? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) } }
+        return kr == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : nil
+    }
+
+    /// Every 10 minutes while running, one log line with the numbers that reveal a slow leak or drift on long runs.
+    private func healthNote() {
+        guard running, let s = status else { return }
+        let head = String(format: "Health: engine %.1f%% CPU, %.1f MB; app %.0f MB", cpu ?? 0, memMB ?? 0, appMemMB ?? 0)
+        let line = head + "; buffer \(s.queue / 48) ms; drops \(s.dropped), gaps \(s.missing); drift \(s.rateTrimPpm) ppm; reconnects \(s.reconnects); TCI text \(s.tciText ?? 0), binary \(s.tciBinary ?? 0)"
+        note(line, .app)
+    }
+
     private func sampleProcess() {
         guard let pid = process?.processIdentifier else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -635,7 +653,7 @@ final class Engine {
             let f = text.split(separator: " ").compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, f.count == 2, self.process?.processIdentifier == pid else { return }
-                self.cpu = f[0]; self.memMB = f[1] / 1024
+                self.cpu = f[0]; self.memMB = f[1] / 1024; self.appMemMB = Engine.appFootprintMB()
             }
         }
     }

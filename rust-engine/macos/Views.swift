@@ -1215,6 +1215,7 @@ struct ToolsTab: View {
                             GridRow { kv("Reconnects", "\(s.reconnects)"); kv("TX state", s.txState) }
                             GridRow { kv("TX sent", "\(s.txSentBytes) B"); kv("Underrun / dropped", "\(s.txUnderrunBytes) / \(s.txDroppedBytes)") }
                             GridRow { kv("TCI loop passes", "\(s.tciLoops ?? 0)"); kv("TCI msgs text / binary", "\(s.tciText ?? 0) / \(s.tciBinary ?? 0)") }
+                            GridRow { kv("Engine CPU / memory", String(format: "%.1f%% / %.1f MB", e.cpu ?? 0, e.memMB ?? 0)); kv("App memory", String(format: "%.0f MB", e.appMemMB ?? 0)) }
                         }
                         .font(.system(size: 12).monospacedDigit())
                     } else { Text("Engine stopped").foregroundStyle(Theme.text2) }

@@ -774,7 +774,7 @@ fn serve_tci(listener:&TcpListener,hz:u64,shared:&Arc<Mutex<Rx>>,stop:&Arc<Atomi
             Ok((stream,_))=>{
                 // Newest client wins: the previous session notices within one read slice and cleans up first.
                 session_id+=1; owner.store(session_id,Ordering::Relaxed);
-                if let Some(old)=session.take() { let _=old.join(); }
+                if let Some(old)=session.take() { if !old.is_finished() { eprintln!("TCI: new client connected; closing the previous session"); } let _=old.join(); }
                 let (shared,stop,owner,hz,id)=(shared.clone(),stop.clone(),owner.clone(),hz,session_id);
                 session=Some(thread::spawn(move|| { if let Err(e)=serve_client(stream,hz,&shared,&stop,&owner,id) { eprintln!("TCI client: {e}"); } }));
             },
