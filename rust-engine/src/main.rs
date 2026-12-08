@@ -2,13 +2,15 @@
 use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread, time::{Duration,Instant}};
 use std::collections::VecDeque;
 use trusdx_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
-    safety::{Safety,RadioState},sim::SimRadio,tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ}};
+    safety::{Safety,RadioState},sim::SimRadio,spectrum::{self,Analyzer},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ}};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
 type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
 const BLOCK:usize=960;
 const TUNE_TIMEOUT:Duration=Duration::from_millis(1500);
 const PREFILL:usize=3*BLOCK;
 const MAX_QUEUE:usize=12*BLOCK;
+/// Receive samples between waterfall lines: ~200 ms at the radio's 7812.5 Hz.
+const SPECTRUM_EVERY:usize=1562;
 // The radio's sample clock never matches the nominal --rx-rate exactly (7812 vs the documented 7825 Hz is
 // 0.17%). After priming, a proportional controller trims the resampler ratio (Resampler::set_rate_ppm) to hold the
 // queue near TARGET (80 ms). The queue error is smoothed (EMA, ~0.4 s) so USB/frame jitter does not modulate the
@@ -31,11 +33,13 @@ impl TxShared {
 }
 struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64, primed:bool, epoch:u64, source_epoch:u64, rate_start:Option<Instant>, rate_samples:u64, resample_clips:u64, rate_ppm:i32, queue_error:f64, frames:u32,
     /// Dial last reported by the radio (FA reply), and a tuning request waiting for the radio worker.
-    radio_hz:Option<u64>, tune:Option<u64>, dial_at:Option<Instant> }
+    radio_hz:Option<u64>, tune:Option<u64>, dial_at:Option<Instant>,
+    /// Waterfall feed: analyser of every received byte (streaming or not) and the latest quantised spectrum.
+    analyzer:Analyzer, spectrum:Option<(u64,Vec<u8>)> }
 impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
-    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None} }
+    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
     }
@@ -61,10 +65,10 @@ impl Rx {
     }
 }
 struct Options { port:Option<String>, simulate:bool, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64>, capture:Option<String>, stop_bits:u8,
-    tx:bool, license:Option<License>, any_frequency:bool, max_tx:u64 }
+    tx:bool, license:Option<License>, any_frequency:bool, max_tx:u64, app:bool }
 fn parse(args:impl Iterator<Item=String>)->Result<Options> {
     let mut o=Options {port:None,simulate:false,hz:0,rate:7812,listen:50001,framing:Framing::Strict,seconds:None,capture:None,stop_bits:1,
-        tx:false,license:None,any_frequency:false,max_tx:150};
+        tx:false,license:None,any_frequency:false,max_tx:150,app:false};
     let mut it=args;
     while let Some(key)=it.next() {
         match key.as_str() {
@@ -79,6 +83,7 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
             "--seconds"=>o.seconds=Some(it.next().ok_or("missing seconds")?.parse()?),
             "--capture"=>o.capture=Some(it.next().ok_or("missing capture path")?),
             "--tx"=>o.tx=true,
+            "--app"=>o.app=true,
             "--license"=>o.license=Some(License::parse(&it.next().ok_or("missing licence class")?).ok_or("--license: only 'extra' is implemented")?),
             "--allow-any-frequency"=>o.any_frequency=true,
             "--max-tx-seconds"=>o.max_tx=it.next().ok_or("missing seconds")?.parse()?,
@@ -111,7 +116,7 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     if bytes.is_empty() { return; }
     let now=Instant::now();
     if rx.last.is_none_or(|t|now.saturating_duration_since(t)>Duration::from_millis(500)) {
-        rx.queue.clear(); rx.primed=false; resample.reset(); rx.rate_start=Some(now); rx.rate_samples=0;
+        rx.queue.clear(); rx.primed=false; resample.reset(); rx.rate_start=Some(now); rx.rate_samples=0; rx.analyzer.reset();
     } else { rx.rate_samples+=bytes.len() as u64; }
     if rx.epoch!=rx.source_epoch { resample.reset(); rx.source_epoch=rx.epoch; }
     resample.set_rate_ppm(rx.rate_ppm);
@@ -122,6 +127,7 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
         rx.idle_samples+=bytes.len() as u64;
         resample.reset();
     }
+    if let Some(bins)=rx.analyzer.push(bytes) { let seq=rx.spectrum.as_ref().map_or(1,|(n,_)|n+1); rx.spectrum=Some((seq,bins)); }
     rx.samples+=bytes.len() as u64;
     rx.last=Some(now);
     rx.tx.safety.received_audio();   // receive audio is the evidence the radio is up and not transmitting
@@ -189,7 +195,7 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
         // Tuning requests from the TCI client come through Rx.
         let tune=shared.lock().unwrap().tune.take();
         if let Some(hz)=tune { port.write_all(&tune_command(hz))?; }
-        let stale=shared.lock().unwrap().last.map_or(true,|t|t.elapsed()>Duration::from_secs(2));
+        let stale=shared.lock().unwrap().last.is_none_or(|t|t.elapsed()>Duration::from_secs(2));
         if !stale { retries=0; }
         if stale && last_retry.elapsed()>Duration::from_secs(3u64 << retries.min(3)) {
             if retries>=5 { return Err("No usable RX audio after bounded retries; check firmware, USB and settings".into()); }
@@ -442,6 +448,31 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,sessi
     let _=ws.close(None);
     Ok(())
 }
+fn status_text(rx:&Rx)->String {
+    let fresh=rx.last.is_some_and(|t|t.elapsed()<Duration::from_millis(500));
+    format!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={} prefill_silence={} resample_clips={} rate_trim_ppm={} radio_dial_hz={} observed_hz={} tx_state={:?} tx_keyed={} tx_count={} tx_underrun_bytes={} tx_dropped_bytes={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,rx.radio_hz.map_or("unknown".to_string(),|h|h.to_string()),rx.observed_rate().map_or("unknown".to_string(),|v|format!("{v:.2}")),rx.tx.safety.state,rx.tx.keyed,rx.tx.transmissions,rx.tx.underrun_bytes,rx.tx.dropped_bytes)
+}
+/// Fixed engine settings echoed in every app status line.
+struct StatusMeta { listen:u16, simulate:bool, policy:Option<TxPolicy>, max_tx:u64, dial:u64 }
+fn json_str(s:&str)->String {
+    let mut out=String::from("\"");
+    for c in s.chars() { match c { '"'=>out.push_str("\\\""), '\\'=>out.push_str("\\\\"), c if (c as u32)<0x20=>out.push_str(&format!("\\u{:04x}",c as u32)), c=>out.push(c) } }
+    out.push('"'); out
+}
+fn json_opt<T:std::fmt::Display>(v:Option<T>)->String { v.map_or("null".into(),|v|v.to_string()) }
+/// One-line machine-readable status for the macOS app (`TRUSDX_STATUS {...}`, once a second with --app).
+fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
+    let fresh=rx.last.is_some_and(|t|t.elapsed()<Duration::from_millis(500));
+    let policy=match m.policy { None=>"receive_only".to_string(), Some(TxPolicy::AnyFrequency)=>"any_frequency".into(), Some(TxPolicy::Segments(l))=>format!("{l:?}").to_lowercase() };
+    format!(concat!("{{\"uptime_s\":{:.1},\"simulated\":{},\"tci_port\":{},\"start_dial_hz\":{},\"connected\":{},\"fresh\":{},\"streaming\":{},",
+        "\"radio_dial_hz\":{},\"observed_hz\":{},\"input_samples\":{},\"idle_samples\":{},\"malformed\":{},\"queue\":{},\"dropped\":{},\"missing\":{},",
+        "\"prefill_silence\":{},\"resample_clips\":{},\"rate_trim_ppm\":{},\"tx_policy\":{},\"max_tx_s\":{},\"tx_state\":{},\"tx_keyed\":{},",
+        "\"tx_fault\":{},\"tx_refused\":{},\"tx_count\":{},\"tx_underrun_bytes\":{},\"tx_dropped_bytes\":{},\"client\":{}}}"),
+        uptime.as_secs_f64(),m.simulate,m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
+        rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,
+        json_str(&policy),m.max_tx,json_str(&format!("{:?}",rx.tx.safety.state)),rx.tx.keyed,json_opt(rx.tx.safety.last_fault.map(|f|json_str(&format!("{f:?}")))),
+        json_opt(rx.tx.refused.as_deref().map(json_str)),rx.tx.transmissions,rx.tx.underrun_bytes,rx.tx.dropped_bytes,rx.tx.client.is_some())
+}
 fn run(o:Options)->Result<()> {
     let listener=TcpListener::bind(("127.0.0.1",o.listen))?;
     listener.set_nonblocking(true)?;
@@ -469,15 +500,18 @@ fn run(o:Options)->Result<()> {
             None=>"receive only".into() });
     let started=Instant::now();
     let status_shared=shared.clone(); let status_stop=stop.clone();
-    let status_worker=thread::spawn(move|| {
+    let status_worker={ let meta=StatusMeta{listen:o.listen,simulate:o.simulate,policy,max_tx:o.max_tx,dial:o.hz}; let app=o.app;
+      thread::spawn(move|| {
+        let mut tick=0u32; let mut sent=0u64;
         while !stopped(&status_stop) {
-            let line={ let rx=status_shared.lock().unwrap();
-              let fresh=rx.last.map_or(false,|t|t.elapsed()<Duration::from_millis(500));
-              format!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={} prefill_silence={} resample_clips={} rate_trim_ppm={} radio_dial_hz={} observed_hz={} tx_state={:?} tx_keyed={} tx_count={} tx_underrun_bytes={} tx_dropped_bytes={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,rx.radio_hz.map_or("unknown".to_string(),|h|h.to_string()),rx.observed_rate().map_or("unknown".to_string(),|v|format!("{v:.2}")),rx.tx.safety.state,rx.tx.keyed,rx.tx.transmissions,rx.tx.underrun_bytes,rx.tx.dropped_bytes) };
-            println!("{line}");
-            for _ in 0..10 { if stopped(&status_stop) {break;} thread::sleep(Duration::from_millis(100)); }
+            { let rx=status_shared.lock().unwrap();
+              if app { if let Some((seq,bins))=rx.spectrum.as_ref().filter(|(n,_)|*n!=sent) { sent = *seq; println!("TRUSDX_SPECTRUM {}",spectrum::hex(bins)); } }
+              if tick.is_multiple_of(10) { println!("{}",if app { format!("TRUSDX_STATUS {}",status_json(&rx,&meta,started.elapsed())) } else { status_text(&rx) }); }
+            }
+            tick=tick.wrapping_add(1);
+            thread::sleep(Duration::from_millis(100));
         }
-    });
+    }) };
     // Time limit is managed independently so a connected client cannot defeat it.
     let timer=o.seconds.map(|secs| { let stop=stop.clone(); thread::spawn(move|| { while !stopped(&stop) && started.elapsed()<Duration::from_secs(secs) { thread::sleep(Duration::from_millis(50)); } stop.store(true,Ordering::Relaxed); }) });
     let mut session_id=0u64;
@@ -512,7 +546,7 @@ fn main()->Result<()> {
         return Ok(());
     }
     if args.is_empty() || args==["--help"] {
-        println!("Experimental (tr)uSDX nG TCI engine. Receive only unless --tx is given.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--capture NEWFILE]\n       [--tx (--license extra | --allow-any-frequency) [--max-tx-seconds 150]]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nTransmit uses the nG firmware format and only inside your licence's data segments, unless\n--allow-any-frequency (no frequency check; the control operator is responsible). A safety trip locks TX out\nuntil restart. Software is not a hardware interlock. Ctrl+C stops.");
+        println!("Experimental (tr)uSDX nG TCI engine. Receive only unless --tx is given.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--capture NEWFILE]\n       [--tx (--license extra | --allow-any-frequency) [--max-tx-seconds 150]] [--app]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nTransmit uses the nG firmware format and only inside your licence's data segments, unless\n--allow-any-frequency (no frequency check; the control operator is responsible). A safety trip locks TX out\nuntil restart. Software is not a hardware interlock. Ctrl+C stops.");
         return Ok(());
     }
     run(parse(args.into_iter())?)
@@ -591,6 +625,27 @@ mod tests {
         let seg=parse(args(&["--simulate","--dial-hz","7038600","--tx","--license","extra"])).unwrap();
         assert_eq!(seg.license,Some(License::Extra));
         assert!(parse(args(&["--simulate","--dial-hz","7038600","--tx","--license","general"])).is_err());
+    }
+    #[test] fn app_status_is_one_line_of_valid_json() {
+        let mut rx=Rx::with_tx(Some(TxPolicy::Segments(License::Extra)),Duration::from_secs(150));
+        rx.tx.refused=Some("dial 7300000 Hz is \"outside\" data\nsegments \\ x".into());
+        rx.radio_hz=Some(7_074_000);
+        let m=StatusMeta{listen:50001,simulate:true,policy:Some(TxPolicy::Segments(License::Extra)),max_tx:150,dial:7_074_000};
+        let line=status_json(&rx,&m,Duration::from_millis(1500));
+        assert!(!line.contains('\n'));
+        for part in ["\"tx_policy\":\"extra\"","\"radio_dial_hz\":7074000","\"observed_hz\":null","\"tx_fault\":null","\"tci_port\":50001",
+            "\"tx_refused\":\"dial 7300000 Hz is \\\"outside\\\" data\\u000asegments \\\\ x\""] {
+            assert!(line.contains(part),"{part} missing from {line}");
+        }
+        assert_eq!(line.matches('{').count(),1); assert!(line.starts_with('{') && line.ends_with('}'));
+    }
+    #[test] fn waterfall_feed_follows_receive_audio() {
+        let shared=Mutex::new(Rx::new()); let mut r=Resampler::new(7812,48000).unwrap();
+        let tone:Vec<u8>=(0..4000).map(|i|(128.0+100.0*(std::f64::consts::TAU*1000.0*f64::from(i)/7812.5).sin()) as u8).collect();
+        push_audio(&shared,&mut r,&tone);
+        let (seq,bins)=shared.lock().unwrap().spectrum.clone().expect("spectrum while idle (no TCI client)");
+        assert!(seq>=1 && bins.len()==spectrum::BINS);
+        assert_eq!(bins.iter().enumerate().max_by_key(|(_,v)|**v).unwrap().0,131);   // 1000 Hz / 7.63 Hz
     }
     #[test] fn fa_reply_parsing_and_tune_command() {
         assert_eq!(fa_hz(b"FA00014074000;"),Some(14_074_000));

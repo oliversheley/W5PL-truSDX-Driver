@@ -184,7 +184,7 @@ pub fn tx_chrono_frame(frames:u32,count:u32)->Vec<u8> {
 /// Left channel of a TCI TX_AUDIO_STREAM (type 2) packet: 64-byte header, float32 stereo at 48 kHz. The frame
 /// count comes from the payload size, so it does not matter whether the sender put frames or floats in `length`.
 pub fn parse_tx_audio(msg:&[u8])->Result<Vec<f32>,&'static str> {
-    if msg.len()<64 || (msg.len()-64)%8!=0 { return Err("bad length"); }
+    if msg.len()<64 || !(msg.len()-64).is_multiple_of(8) { return Err("bad length"); }
     let word=|i:usize|u32::from_le_bytes(msg[4*i..4*i+4].try_into().unwrap());
     if word(6)!=2 { return Err("not a TX audio stream"); }
     if word(1)!=48000 || word(2)!=3 { return Err("not 48 kHz float32"); }
