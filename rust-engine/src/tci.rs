@@ -1,12 +1,15 @@
-//! Experimental fixed-dial, receive-only TCI subset. No radio write path.
-pub struct Session { pub hz: u64, pub streaming: bool, pub epoch:u64 }
+//! Experimental receive-only TCI subset. Tuning requests are handed to the radio worker; nothing here transmits.
+/// Dial range accepted for tuning (the (tr)uSDX covers 160-10 m; the CLI accepts the same range).
+pub const MIN_HZ:u64=100_000;
+pub const MAX_HZ:u64=60_000_000;
+pub struct Session { pub hz: u64, pub streaming: bool, pub epoch:u64, pub tune_request:Option<u64> }
 impl Session {
-    pub fn new(hz: u64) -> Self { Self { hz, streaming: false, epoch:0 } }
+    pub fn new(hz: u64) -> Self { Self { hz, streaming: false, epoch:0, tune_request:None } }
     pub fn initial(&self) -> Vec<String> {
         let hz=self.hz;
         vec!["protocol:truSDX-RX-Lab,2.0;".into(),"device:truSDX fixed RX;".into(),
             "receive_only:true;".into(),"trx_count:1;".into(),"channels_count:1;".into(),"channel_count:1;".into(),
-            format!("vfo_limits:{hz},{hz};"),"if_limits:-3000,3000;".into(),
+            format!("vfo_limits:{MIN_HZ},{MAX_HZ};"),"if_limits:-3000,3000;".into(),
             "modulations_list:usb;".into(),"modulation:0,usb;".into(),
             format!("dds:0,{hz};"),format!("vfo:0,0,{hz};"),"if:0,0,0;".into(),
             "split_enable:0,false;".into(),"trx:0,false;".into(),"rx_enable:0,true;".into(),
@@ -26,7 +29,16 @@ impl Session {
                 // TCI 2.1: an unsupported set is answered with the current value. Every recognised read or set
                 // for receiver 0 gets the unchanged fixed state; staying silent left clients waiting for their
                 // timeout. Nothing here tunes, changes mode or enables TX.
-                ("vfo",v) if v=="0,0" || v.starts_with("0,0,")=>Some(format!("vfo:0,0,{};",self.hz)),
+                // A tuning request is answered once the radio reports its new dial (see main::serve_client), or
+                // with the unchanged dial if it does not; the client must never be told a frequency the radio
+                // has not confirmed.
+                ("vfo",v) if v.starts_with("0,0,")=>{
+                    match v[4..].parse::<u64>() {
+                        Ok(hz) if (MIN_HZ..=MAX_HZ).contains(&hz) && hz!=self.hz=>{ self.tune_request=Some(hz); None },
+                        _=>Some(format!("vfo:0,0,{};",self.hz)),
+                    }
+                },
+                ("vfo","0,0")=>Some(format!("vfo:0,0,{};",self.hz)),
                 ("dds",v) if v=="0" || v.starts_with("0,")=>Some(format!("dds:0,{};",self.hz)),
                 ("modulation",v) if v=="0" || v.starts_with("0,")=>Some("modulation:0,usb;".into()),
                 ("trx",_)=>Some("trx:0,false;".into()),
@@ -48,8 +60,13 @@ mod tests {
     use super::*;
     #[test] fn refusal() {
         let mut s=Session::new(7038600);
-        assert_eq!(s.commands("trx:0,true,tci;tx_enable:0,true;vfo:0,0,14074000;"),["trx:0,false;","tx_enable:0,false;","vfo:0,0,7038600;"]);
-        assert_eq!(s.hz,7038600);
+        assert_eq!(s.commands("trx:0,true,tci;tx_enable:0,true;vfo:0,0,14074000;"),["trx:0,false;","tx_enable:0,false;"]);
+        assert_eq!(s.hz,7038600);                         // unchanged until the radio confirms
+        assert_eq!(s.tune_request,Some(14074000));
+        s.tune_request=None;
+        assert_eq!(s.commands("vfo:0,0,7038600;vfo:0,0,99;vfo:0,0,99999999999;vfo:0,0,abc;"),
+            ["vfo:0,0,7038600;","vfo:0,0,7038600;","vfo:0,0,7038600;","vfo:0,0,7038600;"]);
+        assert_eq!(s.tune_request,None);
         assert!(!s.streaming);
         assert!(s.commands("audio_start:0").is_empty());
         assert_eq!(s.commands("audio_start:0;"),["audio_start:0;"]);
