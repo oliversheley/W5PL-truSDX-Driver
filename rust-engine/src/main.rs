@@ -1,0 +1,202 @@
+#![forbid(unsafe_code)]
+use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread, time::{Duration,Instant}};
+use trusdx_engine::{audio::{AudioQueue,Resampler,tci_rx_frame},protocol::{Parser,Framing,Event},tci::Session};
+use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response,ErrorResponse},protocol::WebSocketConfig};
+type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
+const BLOCK:usize=960;
+struct Rx { queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool }
+impl Rx {
+    fn new()->Self { Self {queue:AudioQueue::new(24000),last:None,samples:0,malformed:0,connected:false} }
+    fn frame(&mut self)->Vec<u8> {
+        if self.last.map_or(true,|t|t.elapsed()>Duration::from_millis(500)) { self.queue.clear(); }
+        let mut samples=[0.0;BLOCK]; self.queue.fill(&mut samples); tci_rx_frame(&samples).expect("finite bounded samples")
+    }
+}
+struct Options { port:Option<String>, simulate:bool, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64> }
+fn parse(args:impl Iterator<Item=String>)->Result<Options> {
+    let mut o=Options {port:None,simulate:false,hz:0,rate:7812,listen:50001,framing:Framing::Legacy,seconds:None};
+    let mut it=args;
+    while let Some(key)=it.next() {
+        match key.as_str() {
+            "--simulate"=>o.simulate=true,
+            "--strict"=>o.framing=Framing::Strict,
+            "--port"=>o.port=Some(it.next().ok_or("missing port")?),
+            "--dial-hz"=>o.hz=it.next().ok_or("missing dial")?.parse()?,
+            "--rx-rate"=>o.rate=it.next().ok_or("missing rate")?.parse()?,
+            "--listen"=>o.listen=it.next().ok_or("missing listen port")?.parse()?,
+            "--seconds"=>o.seconds=Some(it.next().ok_or("missing seconds")?.parse()?),
+            _=>return Err(format!("unknown argument {key}").into()),
+        }
+    }
+    if o.simulate==o.port.is_some() || !(100_000..=60_000_000).contains(&o.hz) ||
+        !(7000..=9000).contains(&o.rate) || o.listen==0 || o.seconds==Some(0) {
+        return Err("choose exactly one of --simulate or --port DEVICE, provide --dial-hz, valid RX rate and port".into());
+    }
+    Ok(o)
+}
+fn stopped(stop:&AtomicBool)->bool { stop.load(Ordering::Relaxed) }
+fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
+    let mut rx=shared.lock().expect("RX mutex");
+    if rx.last.map_or(true,|t|t.elapsed()>Duration::from_millis(500)) { rx.queue.clear(); resample.reset(); }
+    resample.push(bytes,|s|rx.queue.push(std::iter::once(s)));
+    rx.samples+=bytes.len() as u64;
+    rx.last=Some(Instant::now());
+}
+fn serial_rx(port:&str,rate:u32,framing:Framing,shared:&Mutex<Rx>,stop:&AtomicBool)->Result<()> {
+    // The serialport API cannot guarantee glitch-free RTS during open. The radio
+    // must be physically safe before connecting; this engine has no PTT command.
+    let mut serial=serialport::new(port,115200).stop_bits(serialport::StopBits::Two)
+        .flow_control(serialport::FlowControl::None).dtr_on_open(true)
+        .timeout(Duration::from_millis(100)).open()?;
+    serial.write_request_to_send(false)?;
+    for _ in 0..30 { if stopped(stop) { return Ok(()); } thread::sleep(Duration::from_millis(100)); }
+    // Manually configure USB and dial on radio. Do not change frequency/mode or EEPROM.
+    serial.write_all(b";UA2;")?;
+    shared.lock().unwrap().connected=true;
+    let mut parser=Parser::new(framing);
+    let mut resample=Resampler::new(rate,48000).ok_or("invalid RX rate")?;
+    let mut buf=[0u8;512];
+    let mut last_retry=Instant::now();
+    while !stopped(stop) {
+        match serial.read(&mut buf) {
+            Ok(n)=>for event in parser.feed(&buf[..n],false) {
+                match event {
+                    Event::Audio(a)=>push_audio(shared,&mut resample,&a),
+                    Event::Cat(_)=>{},
+                    Event::Malformed=>shared.lock().unwrap().malformed+=1,
+                }
+            },
+            Err(e) if e.kind()==io::ErrorKind::TimedOut || e.kind()==io::ErrorKind::Interrupted=>{},
+            Err(e)=>return Err(e.into()),
+        }
+        let stale=shared.lock().unwrap().last.map_or(true,|t|t.elapsed()>Duration::from_secs(2));
+        if stale && last_retry.elapsed()>Duration::from_secs(3) {
+            parser.reset();
+            serial.write_all(b";UA2;")?;
+            last_retry=Instant::now();
+        }
+    }
+    // Stop RX stream, not a TX/RF confirmation.
+    serial.write_all(b";UA0;")?;
+    Ok(())
+}
+fn simulated(rate:u32,shared:&Mutex<Rx>,stop:&AtomicBool) {
+    let mut r=Resampler::new(rate,48000).unwrap();
+    let mut cursor=0u64;
+    let start=Instant::now();
+    shared.lock().unwrap().connected=true;
+    while !stopped(stop) {
+        let expected=(start.elapsed().as_secs_f64()*rate as f64) as u64;
+        let n=expected.saturating_sub(cursor).min(512);
+        if n>0 {
+            let samples:Vec<u8>=(cursor..cursor+n).map(|i|(128.0+48.0*(std::f64::consts::TAU*1000.0*i as f64/rate as f64).sin()) as u8).collect();
+            push_audio(shared,&mut r,&samples); cursor+=n;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool)->Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+    stream.set_nodelay(true)?;
+    let cfg=WebSocketConfig::default().max_message_size(Some(4096)).max_frame_size(Some(4096));
+    let mut ws=accept_hdr_with_config(stream,|req:&Request,response:Response| {
+        if req.headers().contains_key("origin") {
+            let err=ErrorResponse::builder().status(403).body(Some("Browser origin refused".into())).unwrap();
+            Err(err)
+        } else { Ok(response) }
+    },Some(cfg)).map_err(|e|format!("handshake: {e}"))?;
+    ws.get_mut().set_read_timeout(Some(Duration::from_millis(5)))?;
+    let mut s=Session::new(hz);
+    shared.lock().unwrap().queue.clear();
+    for msg in s.initial() { ws.send(Message::Text(msg.into()))?; }
+    let mut deadline=Instant::now();
+    while !stopped(stop) {
+        match ws.read() {
+            Ok(Message::Text(msg))=>{
+                let was_streaming=s.streaming;
+                for reply in s.commands(msg.as_str()) { ws.send(Message::Text(reply.into()))?; }
+                if !was_streaming && s.streaming { shared.lock().unwrap().queue.clear(); deadline=Instant::now(); }
+            },
+            Ok(Message::Close(_))=>break,
+            Ok(_)=>{},
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(),io::ErrorKind::TimedOut|io::ErrorKind::WouldBlock)=>{},
+            Err(tungstenite::Error::ConnectionClosed)=>break,
+            Err(e)=>return Err(e.into()),
+        }
+        let now=Instant::now();
+        if now>=deadline {
+            if s.streaming { let frame=shared.lock().unwrap().frame(); ws.send(Message::Binary(frame.into()))?; }
+            else { shared.lock().unwrap().queue.clear(); }
+            deadline+=Duration::from_millis(20);
+            if deadline<now { deadline=now+Duration::from_millis(20); }
+        }
+    }
+    let _=ws.close(None);
+    Ok(())
+}
+fn run(o:Options)->Result<()> {
+    let listener=TcpListener::bind(("127.0.0.1",o.listen))?;
+    listener.set_nonblocking(true)?;
+    let shared=Arc::new(Mutex::new(Rx::new()));
+    let stop=Arc::new(AtomicBool::new(false));
+    let sig=stop.clone();
+    ctrlc::set_handler(move||sig.store(true,Ordering::Relaxed))?;
+    let (worker_shared,worker_stop)=(shared.clone(),stop.clone());
+    let port=o.port.clone(); let rate=o.rate; let framing=o.framing;
+    let worker=thread::spawn(move|| {
+        let result=if let Some(p)=port {
+            serial_rx(&p,rate,framing,&worker_shared,&worker_stop)
+        } else { simulated(rate,&worker_shared,&worker_stop); Ok(()) };
+        if let Err(e)=result { eprintln!("Radio transport failed: {e}"); worker_stop.store(true,Ordering::Relaxed); }
+        let mut rx=worker_shared.lock().unwrap(); rx.connected=false; rx.queue.clear(); rx.last=None;
+    });
+    println!("RX-only TCI lab: ws://127.0.0.1:{}; dial metadata {} Hz; {}",o.listen,o.hz,if o.simulate {"SIMULATED TONE"} else {"PHYSICAL RADIO"});
+    let started=Instant::now();
+    let mut last_status=Instant::now();
+    // Time limit is managed independently so a connected client cannot defeat it.
+    let timer=o.seconds.map(|secs| { let stop=stop.clone(); thread::spawn(move|| { while !stopped(&stop) && started.elapsed()<Duration::from_secs(secs) { thread::sleep(Duration::from_millis(50)); } stop.store(true,Ordering::Relaxed); }) });
+    while !stopped(&stop) {
+        match listener.accept() {
+            Ok((stream,_))=>if let Err(e)=serve_client(stream,o.hz,&shared,&stop) { eprintln!("TCI client: {e}"); },
+            Err(e) if e.kind()==io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(20)),
+            Err(e)=>{ eprintln!("Listener failed: {e}"); stop.store(true,Ordering::Relaxed); }
+        }
+        if last_status.elapsed()>Duration::from_secs(1) {
+            let rx=shared.lock().unwrap();
+            println!("RX connected={} input_samples={} malformed={} queue={} dropped={} missing={}",rx.connected,rx.samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing);
+            last_status=Instant::now();
+        }
+    }
+    stop.store(true,Ordering::Relaxed);
+    worker.join().map_err(|_|"radio worker panicked")?;
+    if let Some(t)=timer { let _=t.join(); }
+    Ok(())
+}
+fn main()->Result<()> {
+    let args:Vec<String>=env::args().skip(1).collect();
+    if args==["--list"] {
+        for p in serialport::available_ports()? { println!("{} {:?}",p.port_name,p.port_type); }
+        return Ok(());
+    }
+    if args.is_empty() || args==["--help"] {
+        println!("Experimental RECEIVE-ONLY engine. Never transmits.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE --dial-hz HZ [--strict] [--rx-rate HZ] [--listen PORT]\nSet actual radio manually. No hardware interlock. Ctrl+C stops.");
+        return Ok(());
+    }
+    run(parse(args.into_iter())?)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn args(a:&[&str])->impl Iterator<Item=String>+'_ { a.iter().map(|s|s.to_string()) }
+    #[test] fn invalid_cli() {
+        assert!(parse(args(&["--simulate","--dial-hz","7038600"])).is_ok());
+        assert!(parse(args(&["--simulate","--port","foo","--dial-hz","7038600"])).is_err());
+        assert!(parse(args(&["--port","foo","--dial-hz","7038600","--rx-rate","0"])).is_err());
+        assert!(parse(args(&["--port","foo","--dial-hz","7038600","--tx"])).is_err());
+    }
+    #[test] fn stale_frame_is_silence() {
+        let mut r=Rx::new(); r.queue.push([0.5;960]); r.last=Some(Instant::now()-Duration::from_secs(1));
+        let f=r.frame(); assert!(f[64..].iter().all(|x|*x==0)); assert_eq!(r.queue.missing,960);
+    }
+}

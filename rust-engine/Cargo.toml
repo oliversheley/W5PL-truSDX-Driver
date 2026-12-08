@@ -5,3 +5,6 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Experimental independent (tr)uSDX radio engine"
 [dependencies]
+serialport = { version = "=4.10.1", default-features = false }
+tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+ctrlc = "3.4"

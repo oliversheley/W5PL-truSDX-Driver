@@ -18,3 +18,11 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: cargo test --all-targets
       - run: cargo build --release
+      - run: cargo run --release -- --simulate --dial-hz 7038600 --seconds 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-engine-${{ matrix.os }}
+          path: |
+            rust-engine/target/release/trusdx-engine
+            rust-engine/target/release/trusdx-engine.exe
+          retention-days: 14
