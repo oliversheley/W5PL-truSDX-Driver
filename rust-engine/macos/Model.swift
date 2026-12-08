@@ -636,8 +636,29 @@ final class Engine {
         if running { send("TUNE \(hz)") } else { dialHz = Int(hz) }
     }
     func tune(marker m: BandMarker) {
-        if let mode = m.mode { plan = mode }
+        if let mode = m.mode { selectMode(mode, tuning: false) }
         tune(m.dial)
+    }
+    /// Pick a mode: remember it, tune to its usual frequency on this band, and switch WSJT-X to it (JS8 runs in JS8Call).
+    func selectMode(_ m: String, tuning: Bool = true) {
+        plan = m
+        if tuning, let b = Band.of(dial), Modes.dials[m]?[b.name] != nil { tune(band: b) }
+        if wsjtxLive, m != "JS8" { send("WSJTX_MODE \(m)") }
+    }
+    /// The mode really in use. With WSJT-X connected that is WSJT-X's mode; otherwise the mode whose usual frequency
+    /// the radio is on. Nil when neither says (for example after tuning somewhere else).
+    var activePlan: String? {
+        if wsjtxLive, let m = wsjtx?.mode, Modes.plans.contains(m) { return m }
+        guard let b = Band.of(dial) else { return nil }
+        return Modes.plans.first { Modes.dials[$0]?[b.name] == dial }
+    }
+    /// Shown under the mode buttons when the radio is not on the usual frequency for the mode in use.
+    var modeNote: String {
+        guard let m = activePlan else { return "Not on a usual FT8, FT4, WSPR or JS8 frequency. Pick a mode to tune to it." }
+        if let b = Band.of(dial), let hz = Modes.dials[m]?[b.name], hz != dial {
+            return String(format: "%@ is usually on %.4f MHz on %@; the radio is on %.4f.", m, Double(hz) / 1e6, b.name, Double(dial) / 1e6)
+        }
+        return wsjtxLive ? "Mode follows WSJT-X. Picking one here switches WSJT-X too." : "Tunes to the \(m) frequency on this band."
     }
     func tune(band: Band) {
         if let hz = Modes.dials[plan]?[band.name] { tune(hz) } else { flash("No \(plan) frequency on \(band.name)") }

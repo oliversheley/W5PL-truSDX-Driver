@@ -106,6 +106,13 @@ pub fn reply(id:&str,d:&ReplyTo)->Vec<u8> {
 pub fn halt_tx(id:&str,auto_only:bool)->Vec<u8> { let mut w=Writer::new(8,id); w.bool(auto_only); w.0 }
 /// Free Text (type 9): sets WSJT-X's free-text message; `send` also queues it for the next transmit period.
 pub fn free_text(id:&str,text:&str,send:bool)->Vec<u8> { let mut w=Writer::new(9,id); w.utf8(text); w.bool(send); w.0 }
+/// Configure (type 15) with only the mode set: switches WSJT-X to FT8, FT4, WSPR, JT65 and so on. Every other field
+/// says "no change" (empty text, maximum quint32). WSJT-X may also move to its own default frequency for that mode.
+pub fn configure_mode(id:&str,mode:&str)->Vec<u8> {
+    let mut w=Writer::new(15,id);
+    w.utf8(mode); w.u32(u32::MAX); w.utf8(""); w.bool(false); w.u32(u32::MAX); w.u32(u32::MAX); w.utf8(""); w.utf8(""); w.bool(false);
+    w.0
+}
 
 #[cfg(test)]
 mod tests {
@@ -148,6 +155,20 @@ mod tests {
         let mut huge=head(2,"x"); huge.u32(1); huge.u32(u32::MAX-1);
         assert!(parse(&huge.0).is_none());
         assert_eq!(parse(&head(99,"x").0).unwrap().line,None);   // unknown types are ignored
+    }
+    #[test] fn configure_changes_only_the_mode() {
+        let m=configure_mode("WSJT-X","WSPR");
+        let head:Vec<u8>=[MAGIC,SCHEMA,15,6].iter().flat_map(|v|v.to_be_bytes()).collect();
+        assert_eq!(&m[..16],&head[..]); assert_eq!(&m[16..22],b"WSJT-X");
+        let mut r=&m[22..];
+        let mut take=|n:usize|{ let (a,b)=r.split_at(n); r=b; a.to_vec() };
+        assert_eq!(take(4),4u32.to_be_bytes()); assert_eq!(take(4),b"WSPR");
+        assert_eq!(take(4),u32::MAX.to_be_bytes());                 // tolerance: no change
+        assert_eq!(take(4),0u32.to_be_bytes());                     // submode: empty
+        assert_eq!(take(1),[0]);                                     // fast mode off
+        assert_eq!(take(4),u32::MAX.to_be_bytes()); assert_eq!(take(4),u32::MAX.to_be_bytes());   // T/R period, Rx DF
+        assert_eq!(take(4),0u32.to_be_bytes()); assert_eq!(take(4),0u32.to_be_bytes());           // DX call, grid
+        assert_eq!(take(1),[0]); assert!(r.is_empty());
     }
     #[test] fn outgoing_messages_have_the_wsjtx_layout() {
         let r=reply("WSJT-X",&ReplyTo{time_ms:1000,snr:-5,dt:0.1,df:1706,mode:"~",message:"CQ WA9ABC EN50",low_confidence:false});

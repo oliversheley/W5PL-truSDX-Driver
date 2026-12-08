@@ -651,6 +651,11 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
             ack(cmd,true,if keyed {"un-keying"} else {"not transmitting"})
         },
         "WSJTX_HALT"=>to_wsjtx(wsjtx::halt_tx(&id(),false)),
+        "WSJTX_MODE"=>{
+            let mode=rest.trim();
+            if !["FT8","FT4","WSPR","JT65","JT9","FST4","Q65","MSK144"].contains(&mode) { return ack(cmd,false,"unknown mode"); }
+            to_wsjtx(wsjtx::configure_mode(&id(),mode))
+        },
         "MONITOR"=>{
             let on=rest.trim()=="1";
             let mut rx=shared.lock().unwrap();
@@ -1378,6 +1383,7 @@ mod tx_end_to_end {
         let peer=Arc::new(Mutex::new(None)); let stop=Arc::new(AtomicBool::new(false));
         let shared=Mutex::new(Rx::new());
         assert!(app_command("WSJTX_HALT",&shared,Some(&engine),&peer).contains("not been heard"));
+        assert!(app_command("WSJTX_MODE RTTY",&shared,Some(&engine),&peer).contains("unknown mode"));
         // A decode from "WSJT-X"
         let mut d=Vec::new();
         for v in [wsjtx::MAGIC,2,2,6] { d.extend(v.to_be_bytes()); } d.extend(b"WSJT-X"); d.push(1);
@@ -1393,6 +1399,8 @@ mod tx_end_to_end {
         assert_eq!(&buf[8..12],&4u32.to_be_bytes()); assert!(buf[..n].windows(14).any(|w|w==b"CQ WA9ABC EN50"));
         assert!(app_command("WSJTX_FREETEXT 0\tCQ W5PL EM13",&shared,Some(&engine),&peer).contains("\"ok\":true"));
         let (n,_)=fake.recv_from(&mut buf).unwrap(); assert_eq!(&buf[8..12],&9u32.to_be_bytes()); assert_eq!(buf[n-1],0);
+        assert!(app_command("WSJTX_MODE WSPR",&shared,Some(&engine),&peer).contains("\"ok\":true"));
+        let (_,_)=fake.recv_from(&mut buf).unwrap(); assert_eq!(&buf[8..12],&15u32.to_be_bytes());
         assert!(app_command("WSJTX_FREETEXT 1\tTHIS MESSAGE IS FAR TOO LONG FOR ANY FT8 FREE TEXT",&shared,Some(&engine),&peer).contains("too long"));
         stop.store(true,Ordering::Relaxed);
         let out=String::from_utf8(reader.join().unwrap()).unwrap();

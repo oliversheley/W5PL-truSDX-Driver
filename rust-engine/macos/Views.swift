@@ -143,6 +143,7 @@ struct SpectrumCanvas: View {
         let tags = e.signalLabels ? labels() : []
         let rx = e.wsjtxLive ? e.wsjtx?.rxDf : nil
         let tx = e.wsjtxLive ? e.wsjtx?.txDf : nil
+        let activity = inView()
         GeometryReader { geo in
         let placed = Self.place(tags, size: geo.size)
         ZStack(alignment: .topLeading) {
@@ -166,6 +167,15 @@ struct SpectrumCanvas: View {
             while f < Engine.spanHz {
                 ctx.stroke(Path { p in p.move(to: CGPoint(x: x(f), y: top)); p.addLine(to: CGPoint(x: x(f), y: h)) }, with: .color(.white.opacity(0.05)), lineWidth: 1)
                 f += 500
+            }
+            // known activity inside this 3.9 kHz view, at its real offset (WSPR's 200 Hz window, beacons, PSK31)
+            for a in activity {
+                let x0 = x(a.lo), x1 = max(x0 + 2, x(a.hi))
+                guard x1 > g, x0 < g + w else { continue }
+                ctx.fill(Path(CGRect(x: x0, y: top, width: x1 - x0, height: h - top)), with: .color(a.color.opacity(0.10)))
+                ctx.stroke(Path { p in p.move(to: CGPoint(x: x0, y: top + 6)); p.addLine(to: CGPoint(x: x0, y: top)); p.addLine(to: CGPoint(x: x1, y: top)); p.addLine(to: CGPoint(x: x1, y: top + 6)) },
+                           with: .color(a.color), lineWidth: 1.5)
+                ctx.draw(Text(a.label).font(.system(size: 10, weight: .semibold)).foregroundColor(a.color), at: CGPoint(x: x1 + 4, y: top + 4), anchor: .leading)
             }
             // WSJT-X receive (green) and transmit (red) offsets, one FT8 signal wide
             if let rx = rx {
@@ -223,6 +233,24 @@ struct SpectrumCanvas: View {
             let r = (cx - width / 2)...(cx + width / 2)
             if used.contains(where: { $0.overlaps(r) }) { continue }
             used.append(r); out.append(Placed(tag: t, x: cx, width: width))
+        }
+        return out
+    }
+    struct Activity { let lo: Double; let hi: Double; let label: String; let color: Color }
+    /// Band-plan activity that falls inside the radio's passband, as audio offsets from the dial.
+    func inView() -> [Activity] {
+        guard let band = Band.of(e.dial) else { return [] }
+        let dial = Double(e.dial)
+        var out: [Activity] = []
+        for m in BandMarker.on(band) {
+            let off = Double(m.hz) - dial
+            if m.label == "WSPR" {
+                // WSPR signals sit 1400-1600 Hz above the WSPR dial frequency.
+                let lo = off + 1400, hi = off + 1600
+                if hi > 0 && lo < Engine.spanHz { out.append(Activity(lo: lo, hi: hi, label: "WSPR", color: BandMap.color(m.kind))) }
+            } else if m.mode == nil, off > 50, off < Engine.spanHz - 50 {
+                out.append(Activity(lo: off - 10, hi: off + 10, label: m.label, color: BandMap.color(m.kind)))
+            }
         }
         return out
     }
@@ -635,20 +663,18 @@ struct ModeCard: View {
         Panel(title: "Mode", icon: "waveform.path", iconColor: Theme.cyan) {
             HStack(spacing: 6) {
                 ForEach(Modes.plans, id: \.self) { m in
-                    Button {
-                        e.plan = m
-                        if let b = Band.of(e.dial), Modes.dials[m]?[b.name] != nil { e.tune(band: b) }
-                    } label: {
+                    let on = e.activePlan == m
+                    Button { e.selectMode(m) } label: {
                         Text(m).font(.system(size: 13, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                            .foregroundStyle(e.plan == m ? Color.white : Theme.text2)
-                            .background(RoundedRectangle(cornerRadius: 7).fill(e.plan == m ? Theme.blue : Theme.inset))
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(e.plan == m ? Theme.blue : Theme.border))
+                            .foregroundStyle(on ? Color.white : Theme.text2)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(on ? Theme.blue : Theme.inset))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(on ? Theme.blue : Theme.border))
                     }
                     .buttonStyle(.plain)
                     .disabled(e.transmitting)
                 }
             }
-            Text("Tunes to the \(e.plan) frequency on this band. Set the same mode in WSJT-X.").font(.system(size: 10.5)).foregroundStyle(Theme.text3)
+            Text(e.modeNote).font(.system(size: 10.5)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true)
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -739,7 +765,7 @@ enum Scope {
 /// put that frequency in the middle of the waterfall.
 struct BandMap: View {
     @Bindable var e: Engine
-    static let rowH: CGFloat = 19, scaleH: CGFloat = 22, funnelH: CGFloat = 14
+    static let rowH: CGFloat = 19, scaleH: CGFloat = 22
     var body: some View {
         if let band = Band.of(e.dial) {
             let markers = BandMarker.on(band)
@@ -778,16 +804,6 @@ struct BandMap: View {
                         let a = x(e.dial), b = max(a + 6, x(e.dial + UInt64(Engine.spanHz)))
                         ctx.stroke(Path { q in q.move(to: CGPoint(x: a, y: top + 9)); q.addLine(to: CGPoint(x: a, y: top + 1)); q.addLine(to: CGPoint(x: b, y: top + 1)); q.addLine(to: CGPoint(x: b, y: top + 9)) },
                                    with: .color(Theme.amber), lineWidth: 2.5)
-                        // zoom funnel: the bracket's few kHz open out to the full width of the spectrum and waterfall below
-                        let fy = top + Self.scaleH, fb = h
-                        var funnel = Path()
-                        funnel.move(to: CGPoint(x: a, y: fy)); funnel.addLine(to: CGPoint(x: b, y: fy))
-                        funnel.addLine(to: CGPoint(x: size.width, y: fb)); funnel.addLine(to: CGPoint(x: 0, y: fb)); funnel.closeSubpath()
-                        ctx.fill(funnel, with: .color(Theme.amber.opacity(0.10)))
-                        ctx.stroke(Path { q in q.move(to: CGPoint(x: a, y: fy)); q.addLine(to: CGPoint(x: 0, y: fb)); q.move(to: CGPoint(x: b, y: fy)); q.addLine(to: CGPoint(x: size.width, y: fb)) },
-                                   with: .color(Theme.amber.opacity(0.55)), lineWidth: 1)
-                        ctx.stroke(Path { q in q.move(to: CGPoint(x: a, y: top + 9)); q.addLine(to: CGPoint(x: a, y: fy)); q.move(to: CGPoint(x: b, y: top + 9)); q.addLine(to: CGPoint(x: b, y: fy)) },
-                                   with: .color(Theme.amber.opacity(0.55)), lineWidth: 1)
                         if let hv = e.bandMapHoverHz {
                             let xx = x(hv)
                             ctx.stroke(Path { q in q.move(to: CGPoint(x: xx, y: top)); q.addLine(to: CGPoint(x: xx, y: top + Self.scaleH)) }, with: .color(.white.opacity(0.6)), lineWidth: 1)
@@ -819,7 +835,7 @@ struct BandMap: View {
                     }
                 }
             }
-            .frame(height: CGFloat(e.bandMapRows) * Self.rowH + 4 + Self.scaleH + Self.funnelH)
+            .frame(height: CGFloat(e.bandMapRows) * Self.rowH + 4 + Self.scaleH)
             .onPreferenceChange(RowsKey.self) { e.bandMapRows = max(1, $0) }
         }
     }
@@ -887,7 +903,16 @@ struct BandScope: View {
                 } label: { chip("Display", Engine.paletteNames[max(0, min(e.palette, Engine.paletteNames.count - 1))]) }
                 .menuStyle(.borderlessButton).fixedSize()
             }
-            BandMap(e: e).padding(.leading, Scope.gutter).padding(.trailing, Scope.trailing)
+            HStack(alignment: .bottom, spacing: 0) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(Band.of(e.dial)?.name ?? "").font(.system(size: 12, weight: .semibold))
+                    Text("band").font(.system(size: 10)).foregroundStyle(Theme.text3)
+                }
+                .frame(width: Scope.gutter, alignment: .leading).padding(.bottom, 2)
+                BandMap(e: e).padding(.trailing, Scope.trailing)
+            }
+            .padding(.bottom, 6)
+            .overlay(alignment: .bottom) { Rectangle().fill(Theme.border).frame(height: 1) }
             GeometryReader { g in
                 let axis: CGFloat = 20
                 let h = g.size.height - axis
