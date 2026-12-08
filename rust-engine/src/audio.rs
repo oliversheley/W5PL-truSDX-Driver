@@ -1,4 +1,4 @@
-//! Bounded audio queue and stateful nominal-rate interpolation.
+//! Bounded audio queue and stateful band-limited nominal-rate interpolation.
 use std::collections::VecDeque;
 pub struct AudioQueue { samples: VecDeque<f32>, capacity: usize, pub dropped: u64, pub missing: u64, pub waiting: u64 }
 impl AudioQueue {
@@ -21,24 +21,50 @@ impl AudioQueue {
     pub fn is_empty(&self) -> bool { self.samples.is_empty() }
     pub fn clear(&mut self) { self.samples.clear(); }
 }
-pub struct Resampler { source: u32, target: u32, phase: u64, prev: Option<f32> }
+// 32-tap Blackman-windowed sinc, 256 fractional phases. The kernel is
+// precomputed once, not per sample. A fixed 15-input-sample delay permits
+// causal streaming without a per-chunk transient or a future-data read.
+const TAPS:usize=32;
+const PHASES:usize=256;
+pub struct Resampler {
+    source:u32, target:u32, phase:u64, started:bool,
+    history:[f32;TAPS], kernels:Vec<[f32;TAPS]>,
+    pub clipped:u64,
+}
 impl Resampler {
-    pub fn new(source: u32, target: u32) -> Option<Self> {
-        if source == 0 || target < source || target > 192_000 || source < 1000 { return None; }
-        Some(Self { source, target, phase: 0, prev: None })
-    }
-    pub fn reset(&mut self) { self.phase = 0; self.prev = None; }
-    pub fn push(&mut self, data: &[u8], mut out: impl FnMut(f32)) {
-        for &b in data {
-            let sample = (f32::from(b) - 128.0) / 128.0;
-            if let Some(prev) = self.prev {
-                while self.phase < u64::from(self.target) {
-                    out(prev + (sample-prev) * (self.phase as f32 / self.target as f32));
-                    self.phase += u64::from(self.source);
-                }
-                self.phase -= u64::from(self.target);
+    pub fn new(source:u32,target:u32)->Option<Self> {
+        if source==0 || target<source || target>192_000 || source<1000 {return None;}
+        let mut kernels=Vec::with_capacity(PHASES+1);
+        for p in 0..=PHASES {
+            let fractional=p as f64/PHASES as f64;
+            let mut k=[0.0f32;TAPS]; let mut sum=0.0;
+            for (n,coeff) in k.iter_mut().enumerate() {
+                let x=n as f64-15.0-fractional;
+                let arg=std::f64::consts::PI*0.92*x;
+                let sinc=if arg.abs()<1e-12 {0.92}else{0.92*arg.sin()/arg};
+                let window=0.42+0.5*(std::f64::consts::PI*x/16.0).cos()+0.08*(std::f64::consts::TAU*x/16.0).cos();
+                let w=if x.abs()<=16.0{sinc*window}else{0.0};
+                *coeff=w as f32; sum+=w;
             }
-            self.prev = Some(sample);
+            for c in &mut k {*c/=sum as f32;}
+            kernels.push(k);
+        }
+        Some(Self{source,target,phase:0,started:false,history:[0.0;TAPS],kernels,clipped:0})
+    }
+    pub fn reset(&mut self) {self.phase=0;self.started=false;self.history.fill(0.0);}
+    pub fn push(&mut self,data:&[u8],mut out:impl FnMut(f32)) {
+        for &b in data {
+            self.history.copy_within(1..,0);
+            self.history[TAPS-1]=(f32::from(b)-128.0)/128.0;
+            if !self.started {self.started=true;continue;}
+            while self.phase<u64::from(self.target) {
+                let p=((self.phase*PHASES as u64+u64::from(self.target)/2)/u64::from(self.target)) as usize;
+                let sample=self.history.iter().zip(&self.kernels[p]).map(|(x,k)|x*k).sum::<f32>();
+                if sample.abs()>1.0 {self.clipped+=1;}
+                out(sample.clamp(-1.0,1.0));
+                self.phase+=u64::from(self.source);
+            }
+            self.phase-=u64::from(self.target);
         }
     }
 }
@@ -66,6 +92,39 @@ mod tests {
         let mut b=Resampler::new(7812,48000).unwrap(); let mut split=Vec::new();
         for chunk in bytes.chunks(37) { b.push(chunk,|v| split.push(v)); }
         assert_eq!(whole,split); assert_eq!(whole.len(),48000);
+    }
+    fn tone_amplitude(data:&[f32],freq:f64)->f64 {
+        let (mut re,mut im)=(0.0,0.0);
+        for (i,&v) in data.iter().enumerate() {
+            let phase=std::f64::consts::TAU*freq*i as f64/48000.0;
+            re+=f64::from(v)*phase.cos(); im+=f64::from(v)*phase.sin();
+        }
+        2.0*re.hypot(im)/data.len() as f64
+    }
+    #[test] fn high_audio_tone_and_image_rejection() {
+        let rate=7812;
+        let raw:Vec<u8>=(0..2*rate+1).map(|i|(128.0+48.0*(std::f64::consts::TAU*2800.0*i as f64/rate as f64).sin()).round() as u8).collect();
+        let mut resampler=Resampler::new(rate,48000).unwrap(); let mut result=Vec::new();
+        resampler.push(&raw,|s|result.push(s));
+        let usable=&result[48000..96000];
+        let tone=tone_amplitude(usable,2800.0);
+        let image=tone_amplitude(usable,rate as f64-2800.0);
+        assert!(tone>0.33 && tone<0.41,"tone amplitude {tone}");
+        assert!(image<0.01,"spectral image {image}");
+        assert_eq!(resampler.clipped,0);
+    }
+    #[test] fn wspr_length_sample_accounting_and_silence() {
+        let rate=7812u32;
+        // 110.6 s at nominal input rate, accelerated (no RF waveform).
+        let n=(u64::from(rate)*1106/10) as usize;
+        let mut r=Resampler::new(rate,48000).unwrap();
+        let mut count=0u64;
+        for chunk in (0..n).step_by(512) {
+            let block=[128u8;512];
+            r.push(&block[..(n-chunk).min(512)],|v|{assert_eq!(v,0.0);count+=1;});
+        }
+        let expected=((n as u64-1)*48000).div_ceil(u64::from(rate));
+        assert_eq!(count,expected); assert_eq!(r.clipped,0);
     }
     #[test] fn invalid_rates() { assert!(Resampler::new(0,48000).is_none()); assert!(Resampler::new(48000,7812).is_none()); }
     #[test] fn tci_frame_layout() {
