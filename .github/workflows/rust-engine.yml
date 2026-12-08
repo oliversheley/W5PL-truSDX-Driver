@@ -26,3 +26,18 @@ jobs:
             rust-engine/target/release/trusdx-engine
             rust-engine/target/release/trusdx-engine.exe
           retention-days: 14
+      - name: Build bundled Swift and Rust macOS app
+        if: runner.os == 'macOS'
+        run: |
+          bash macos/build.sh
+          ditto -c -k --keepParent "build/truSDX Rust Receiver.app" build/trusdx-rust-receiver.zip
+          shasum -a 256 build/trusdx-rust-receiver.zip > build/SHA256SUMS.txt
+      - name: Upload native macOS app
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: trusdx-rust-macos-app
+          path: |
+            rust-engine/build/trusdx-rust-receiver.zip
+            rust-engine/build/SHA256SUMS.txt
+          retention-days: 14

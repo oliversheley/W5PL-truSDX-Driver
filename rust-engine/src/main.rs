@@ -180,9 +180,10 @@ fn run(o:Options)->Result<()> {
     let status_shared=shared.clone(); let status_stop=stop.clone();
     let status_worker=thread::spawn(move|| {
         while !stopped(&status_stop) {
-            { let rx=status_shared.lock().unwrap();
+            let line={ let rx=status_shared.lock().unwrap();
               let fresh=rx.last.map_or(false,|t|t.elapsed()<Duration::from_millis(500));
-              println!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing); }
+              format!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing) };
+            println!("{line}");
             for _ in 0..10 { if stopped(&status_stop) {break;} thread::sleep(Duration::from_millis(100)); }
         }
     });
