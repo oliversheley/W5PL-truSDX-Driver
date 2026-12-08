@@ -20,3 +20,6 @@ windows/installer-build/arm64-drivers/*
 .DS_Store
 Thumbs.db
 dist/
+
+# Native macOS development bundle
+macOS/build/
