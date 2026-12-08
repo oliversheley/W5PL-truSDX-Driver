@@ -294,6 +294,31 @@ class TransmitFailureSafety(unittest.TestCase):
         self.assertTrue(self.m.emergency_unkey(self.radio))
         self.assertFalse(self.radio.tx)
 
+    def test_short_key_write_preserves_uncertain_state(self):
+        original = self.radio.write
+        def short_key(data):
+            if data == b"TX0;":
+                original(data)  # conservative simulation: hardware saw TX despite short return
+                return len(data) - 1
+            return original(data)
+        self.radio.write = short_key
+        with self.assertRaises(self.m.serial.SerialTimeoutException):
+            self.m.start_tx(self.radio, None, "test")
+        self.assertTrue(self.radio.tx)
+        self.assertTrue(self.m.tx_may_be_keyed[0])
+        self.assertTrue(self.m.emergency_unkey(self.radio))
+        self.assertFalse(self.radio.tx)
+
+    def test_short_rx_write_does_not_clear_uncertain_state(self):
+        self.m.start_tx(self.radio, None, "test")
+        original = self.radio.write
+        self.radio.write = lambda data: 0 if data == b";RX;" else original(data)
+        self.assertFalse(self.m.emergency_unkey(self.radio))
+        self.assertTrue(self.m.tx_may_be_keyed[0])
+        self.radio.write = original
+        self.assertTrue(self.m.emergency_unkey(self.radio))
+        self.assertFalse(self.radio.tx)
+
     def test_idle_cleanup_does_not_send_rx(self):
         self.assertTrue(self.m.emergency_unkey(self.radio))
         self.assertNotIn(b";RX;", self.radio.written())
