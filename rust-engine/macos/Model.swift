@@ -326,7 +326,7 @@ final class Engine {
     var timeServer: String { didSet { save() } }
 
     // Session state
-    var tab: Tab = .radio
+    var tab: Tab = .operate
     var phase: Phase = .stopped
     var status: EngineStatus?
     var stale = false
