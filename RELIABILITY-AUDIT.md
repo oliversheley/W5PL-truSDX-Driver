@@ -57,3 +57,15 @@ If auto-detection finds multiple adapters, use --serial-port with the confirmed 
 6. Only then consider native CoreAudio virtual device/app, menu bar UI, signed installer, and cross-platform distribution. Existing installer is script-based and requires BlackHole/PortAudio; no new signed package has been created.
 
 No hardware pass, certification or production release is claimed.
+
+## Phase 2 — TX watchdog, CAT transport and native receiver
+
+- Default software TX duration limit: 150 seconds, configurable with --max-tx-seconds. Measured from the initial key write, not the last repeated PTT command. Timeout, TCP CAT session loss/replacement or a radio TX-audio error requests RX and latches a lockout until explicit RX or process restart. The lockout survives reconnects. A watchdog sharing the sole writer cannot preempt a blocked native call or guarantee RF off.
+- TCP CAT tracks connection generations, preserves fragmented CAT commands, bounds buffering and socket waits, detects lost sessions, and closes its listener at process exit. TCP disconnection detection does not extend to the legacy virtual serial/PTY interface.
+- Radio writes must report their complete length. Partial write failures preserve uncertain PTT state and attempt recovery. Audio reads wait for a full 20 ms block.
+- Added tests for watchdog thresholds, repeated PTT, lockout, real loopback TCP disconnect, short serial writes, and an accelerated 5,530-block (~110.6 s simulated) WSPR-length audio path. These do not generate or validate a WSPR waveform over RF.
+- Native Swift/AppKit receive-only supervisor and local .app builder added; actual audio still uses Python, PortAudio and BlackHole. The app is not notarized and has not been run on a physical Mac.
+- CI compile checks added on all platforms, plus native macOS arm64 build. [Run 47969730849](https://github.com/oliversheley/W5PL-truSDX-Driver/actions/runs/47969730849) at 27886aa: Ubuntu 44/44, Windows 44/44, macOS 44/44 (132/132); all compile checks and native app build passed. A prior Windows run measured the USB quiet interval as 187 ms using the coarse monotonic clock. At 8bb9ac2 the test measurement was switched to perf_counter without weakening the assertion or changing the driver delay. Recheck CI for that revision.
+- Apple recommends an Audio Server Driver Plug-in for virtual audio devices rather than AudioDriverKit. This is the selected direction for a future separate CoreAudio endpoint; no HAL plug-in is installed or implemented. See macOS/RECEIVER.md.
+
+Remaining: real M4/BlackHole/WSJT-X reception and shutdown, exact nG firmware qualification, RF-independent confirmation of RX, blocked-call and cable-disconnection failure modes, real WSPR transmit endurance, native virtual audio endpoint, signing and packaging. Do not consider simulated test success to be hardware qualification.
