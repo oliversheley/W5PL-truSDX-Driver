@@ -217,7 +217,7 @@ struct SpectrumCanvas: View {
         let g = Scope.gutter, w = size.width - g
         var used: [ClosedRange<CGFloat>] = []; var out: [Placed] = []
         for t in tags {
-            let cx = g + w * (Double(t.df) + 25) / Engine.spanHz
+            let cx: CGFloat = g + w * CGFloat((Double(t.df) + 25) / Engine.spanHz)
             guard cx > g, cx < size.width else { continue }
             let width = CGFloat(t.text.count) * 6.6 + 12
             let r = (cx - width / 2)...(cx + width / 2)
