@@ -10,7 +10,7 @@ jobs:
   test:
     # macOS (Apple Silicon) only: the project targets MacBook Air portable operation.
     timeout-minutes: 25
-    runs-on: macos-latest
+    runs-on: macos-15
     env:
       HAS_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.AC_API_KEY_P8 != '' }}
     defaults:
