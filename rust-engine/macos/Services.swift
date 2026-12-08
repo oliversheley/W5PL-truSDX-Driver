@@ -244,18 +244,4 @@ enum GreyLine {
         lon = (lon + 540).truncatingRemainder(dividingBy: 360) - 180
         return (dec * 180 / .pi, lon)
     }
-    /// Closed polygon (lat, lon) covering the night side.
-    static func night(_ date: Date) -> [(lat: Double, lon: Double)] {
-        let s = subsolar(date)
-        let dec = max(abs(s.lat), 0.1) * (s.lat < 0 ? -1 : 1) * .pi / 180
-        var pts: [(Double, Double)] = []
-        for lon in stride(from: -180.0, through: 180.0, by: 3) {
-            let h = (lon - s.lon) * .pi / 180
-            let lat = atan(-cos(h) / tan(dec)) * 180 / .pi
-            pts.append((max(-85, min(85, lat)), lon))
-        }
-        let pole = s.lat > 0 ? -85.0 : 85.0
-        pts.append((pole, 180)); pts.append((pole, -180))
-        return pts
-    }
 }

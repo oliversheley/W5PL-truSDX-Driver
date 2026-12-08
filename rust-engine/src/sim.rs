@@ -29,7 +29,7 @@ struct State {
     log:SimLog, streaming:bool, keyed:bool, tx_audio:bool, cmd:Vec<u8>, out:VecDeque<u8>, need_marker:bool,
     rx_start:Instant, rx_emitted:u64, tone_phase:f64,
     tx_first:Option<Instant>, tx_bytes:u64, last_level:f64, last_write:Option<Instant>,
-    unplugged:bool,
+    unplugged:bool, noise:u64,
 }
 
 /// Cloneable handle: one side is the port the engine reads and writes, the other the log tests inspect.
@@ -39,7 +39,7 @@ impl SimRadio {
     pub fn new(hz:u64)->Self {
         Self(Arc::new(Mutex::new(State{log:SimLog{hz,..Default::default()},streaming:false,keyed:false,tx_audio:false,
             cmd:Vec::new(),out:VecDeque::new(),need_marker:false,rx_start:Instant::now(),rx_emitted:0,tone_phase:0.0,
-            tx_first:None,tx_bytes:0,last_level:0.0,last_write:None,unplugged:false})))
+            tx_first:None,tx_bytes:0,last_level:0.0,last_write:None,unplugged:false,noise:0x9E37_79B9_7F4A_7C15})))
     }
     pub fn log(&self)->SimLog { self.0.lock().unwrap().log.clone() }
     /// Change the dial as an operator turning the knob would: nothing is sent to the engine.
@@ -115,9 +115,13 @@ impl Read for SimRadio {
                     if due>s.rx_emitted {
                         if s.need_marker { s.out.extend(*b"US"); s.need_marker=false; }
                         for _ in s.rx_emitted..due {
-                            // 1 kHz test tone at 3/8 of full scale; 0x3B is shifted to 0x3C as the firmware does
+                            // 1 kHz test tone at 3/8 of full scale over band-like noise (about 3 LSB rms, roughly Gaussian),
+                            // so the spectrum looks like a real receiver rather than quantisation spurs.
+                            // 0x3B is shifted to 0x3C as the firmware does.
                             s.tone_phase+=std::f64::consts::TAU*1000.0/RX_HZ;
-                            let mut v=(128.0+48.0*s.tone_phase.sin()).round() as u8;
+                            let mut n=0.0;
+                            for _ in 0..4 { s.noise^=s.noise<<13; s.noise^=s.noise>>7; s.noise^=s.noise<<17; n+=(s.noise>>40) as f64/16_777_216.0-0.5; }
+                            let mut v=(128.0+48.0*s.tone_phase.sin()+n*5.2).round().clamp(0.0,255.0) as u8;
                             if v==b';' { v=b'<'; }
                             s.out.push_back(v);
                         }

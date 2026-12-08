@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import MapKit
 
 // MARK: - Theme and building blocks
 
@@ -821,25 +820,31 @@ struct DecodeTable: View {
 
 struct BandActivityTable: View {
     @Bindable var e: Engine
+    var compact = false
     var body: some View {
         let list = e.stations.values.sorted { $0.last > $1.last }
+        let w: [CGFloat] = compact ? [82, 52, 36, 46, 44, 56] : [110, 70, 50, 70, 70, 80]
         VStack(spacing: 0) {
-            HStack(spacing: 0) { col("Callsign", 110); col("Grid", 70); col("dB", 50, .trailing); col("Freq", 70, .trailing); col("Mode", 70, .trailing); col("km", 80, .trailing); col("Heard", 80, .trailing); Spacer() }
-                .font(.system(size: 12)).foregroundStyle(Theme.text2).padding(.vertical, 6).padding(.horizontal, 10).background(Theme.inset)
+            HStack(spacing: 0) {
+                col("Callsign", w[0]); col("Grid", w[1]); col("dB", w[2], .trailing); col("Freq", w[3], .trailing); col("Mode", w[4], .trailing); col("km", w[5], .trailing)
+                if !compact { col("Heard", 80, .trailing) }
+                Spacer(minLength: 0)
+            }
+            .font(.system(size: 12)).foregroundStyle(Theme.text2).padding(.vertical, 6).padding(.horizontal, 10).background(Theme.inset)
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(list) { s in
                         HStack(spacing: 0) {
-                            Text(s.call).frame(width: 110, alignment: .leading)
-                            Text(s.grid ?? "").frame(width: 70, alignment: .leading)
-                            Text("\(s.snr)").frame(width: 50, alignment: .trailing)
-                            Text("\(s.df)").frame(width: 70, alignment: .trailing)
-                            Text(s.mode).frame(width: 70, alignment: .trailing)
-                            Text(s.grid.flatMap { Maidenhead.distanceKm(e.myGrid, $0) }.map { String(format: "%.0f", $0) } ?? "").frame(width: 80, alignment: .trailing)
-                            Text("×\(s.count)").frame(width: 80, alignment: .trailing).foregroundStyle(Theme.text2)
-                            Spacer()
+                            Text(s.call).frame(width: w[0], alignment: .leading)
+                            Text(s.grid ?? "").frame(width: w[1], alignment: .leading)
+                            Text("\(s.snr)").frame(width: w[2], alignment: .trailing)
+                            Text("\(s.df)").frame(width: w[3], alignment: .trailing)
+                            Text(s.mode).frame(width: w[4], alignment: .trailing)
+                            Text(s.grid.flatMap { Maidenhead.distanceKm(e.myGrid, $0) }.map { String(format: "%.0f", $0) } ?? "").frame(width: w[5], alignment: .trailing)
+                            if !compact { Text("×\(s.count)").frame(width: 80, alignment: .trailing).foregroundStyle(Theme.text2) }
+                            Spacer(minLength: 0)
                         }
-                        .font(.system(size: 13, design: .monospaced)).padding(.vertical, 4).padding(.horizontal, 10)
+                        .font(.system(size: compact ? 12 : 13, design: .monospaced)).padding(.vertical, 4).padding(.horizontal, 10)
                     }
                 }
             }
@@ -944,41 +949,90 @@ struct OperateTab: View {
 
 struct Pin: Identifiable {
     let id: String
-    let coordinate: CLLocationCoordinate2D
+    let lat: Double
+    let lon: Double
     let snr: Int?
-    let spot: Bool
 }
 
+/// World map drawn with Canvas from bundled Natural Earth outlines: works offline, no map service needed.
+/// Equirectangular, latitudes 75 N to 58 S. Night side shaded from the computed solar terminator.
 struct WorldMap: View {
     @Bindable var e: Engine
+    static let north = 75.0, south = -58.0
     var body: some View {
-        let heard = e.stations.values.compactMap { s -> Pin? in
+        let heard: [Pin] = e.stations.values.compactMap { s in
             guard let g = s.grid, let c = Maidenhead.coordinate(g) else { return nil }
-            return Pin(id: "rx-" + s.call, coordinate: CLLocationCoordinate2D(latitude: c.lat, longitude: c.lon), snr: s.snr, spot: false)
+            return Pin(id: "rx-" + s.call, lat: c.lat, lon: c.lon, snr: s.snr)
         }
         var seen = Set<String>()
-        let spots = e.spots.compactMap { s -> Pin? in
-            guard !seen.contains(s.receiver), let c = Maidenhead.coordinate(String(s.locator.prefix(6))) ?? Maidenhead.coordinate(String(s.locator.prefix(4))) else { return nil }
-            seen.insert(s.receiver)
-            return Pin(id: "sp-" + s.receiver, coordinate: CLLocationCoordinate2D(latitude: c.lat, longitude: c.lon), snr: s.snr, spot: true)
-        }
-        let home = Maidenhead.coordinate(e.myGrid).map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
-        return TimelineView(.periodic(from: .now, by: 300)) { ctx in
-            let night = GreyLine.night(ctx.date).map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
-            Map(initialPosition: .rect(MKMapRect.world)) {
-                MapPolygon(coordinates: night).foregroundStyle(Color.black.opacity(0.32))
-                if let h = home {
-                    ForEach(spots) { p in MapPolyline(coordinates: [h, p.coordinate]).stroke(Theme.purple.opacity(0.4), lineWidth: 1) }
-                    Annotation("", coordinate: h) { Image(systemName: "house.fill").font(.system(size: 11)).foregroundStyle(Theme.amber) }
-                }
-                ForEach(heard) { p in Annotation("", coordinate: p.coordinate) { Dot(color: color(p.snr), size: 7) } }
-                ForEach(spots) { p in Annotation("", coordinate: p.coordinate) { Circle().stroke(Theme.purple, lineWidth: 2).frame(width: 9, height: 9) } }
+        var spots: [Pin] = []
+        for s in e.spots where !seen.contains(s.receiver) {
+            if let c = Maidenhead.coordinate(String(s.locator.prefix(6))) ?? Maidenhead.coordinate(String(s.locator.prefix(4))) {
+                seen.insert(s.receiver)
+                spots.append(Pin(id: "sp-" + s.receiver, lat: c.lat, lon: c.lon, snr: s.snr))
             }
-            .mapStyle(.standard(emphasis: .muted))
-            .environment(\.colorScheme, .dark)
+        }
+        let home = Maidenhead.coordinate(e.myGrid)
+        return TimelineView(.periodic(from: .now, by: 60)) { ctx in
+            Canvas { g, size in draw(g, size, ctx.date, heard, spots, home) }
+        }
+        .background(Color(red: 0.035, green: 0.06, blue: 0.11))
+    }
+    func point(_ lat: Double, _ lon: Double, _ size: CGSize) -> CGPoint {
+        CGPoint(x: (lon + 180) / 360 * size.width, y: (Self.north - lat) / (Self.north - Self.south) * size.height)
+    }
+    func draw(_ g: GraphicsContext, _ size: CGSize, _ date: Date, _ heard: [Pin], _ spots: [Pin], _ home: (lat: Double, lon: Double)?) {
+        // graticule every 30 degrees
+        var grid = Path()
+        for lon in stride(from: -150.0, through: 150, by: 30) { grid.move(to: point(Self.north, lon, size)); grid.addLine(to: point(Self.south, lon, size)) }
+        for lat in stride(from: -30.0, through: 60, by: 30) { grid.move(to: point(lat, -180, size)); grid.addLine(to: point(lat, 180, size)) }
+        g.stroke(grid, with: .color(.white.opacity(0.06)), lineWidth: 1)
+        // land
+        var land = Path()
+        for ring in WorldLand.polygons where ring.count > 2 {
+            land.move(to: point(ring[0].lat, ring[0].lon, size))
+            for p in ring.dropFirst() { land.addLine(to: point(p.lat, p.lon, size)) }
+            land.closeSubpath()
+        }
+        g.fill(land, with: .color(Color(red: 0.13, green: 0.19, blue: 0.27)))
+        g.stroke(land, with: .color(Color(red: 0.32, green: 0.45, blue: 0.6).opacity(0.7)), lineWidth: 0.7)
+        // night side: for each longitude, the terminator latitude; shade toward the dark pole
+        let sun = GreyLine.subsolar(date)
+        let dec = (abs(sun.lat) < 0.1 ? 0.1 : sun.lat) * .pi / 180
+        var night = Path()
+        let poleLat = sun.lat > 0 ? Self.south : Self.north
+        night.move(to: point(poleLat, -180, size))
+        for lon in stride(from: -180.0, through: 180, by: 2) {
+            let h = (lon - sun.lon) * .pi / 180
+            let lat = atan(-cos(h) / tan(dec)) * 180 / .pi
+            night.addLine(to: point(max(Self.south, min(Self.north, lat)), lon, size))
+        }
+        night.addLine(to: point(poleLat, 180, size)); night.closeSubpath()
+        g.fill(night, with: .color(.black.opacity(0.38)))
+        let sp = point(sun.lat, sun.lon, size)
+        g.fill(Path(ellipseIn: CGRect(x: sp.x - 5, y: sp.y - 5, width: 10, height: 10)), with: .color(Theme.amber.opacity(0.8)))
+        // paths from home to stations that hear us, then markers
+        if let h = home {
+            let hp = point(h.lat, h.lon, size)
+            var lines = Path()
+            for p in spots { lines.move(to: hp); lines.addLine(to: point(p.lat, p.lon, size)) }
+            g.stroke(lines, with: .color(Theme.purple.opacity(0.35)), lineWidth: 1)
+        }
+        for p in heard {
+            let c = point(p.lat, p.lon, size)
+            let col: Color = (p.snr ?? -30) >= -5 ? Theme.green : ((p.snr ?? -30) >= -15 ? Theme.amber : Theme.red)
+            g.fill(Path(ellipseIn: CGRect(x: c.x - 3.5, y: c.y - 3.5, width: 7, height: 7)), with: .color(col))
+        }
+        for p in spots {
+            let c = point(p.lat, p.lon, size)
+            g.stroke(Path(ellipseIn: CGRect(x: c.x - 4.5, y: c.y - 4.5, width: 9, height: 9)), with: .color(Theme.purple), lineWidth: 2)
+        }
+        if let h = home {
+            let c = point(h.lat, h.lon, size)
+            g.fill(Path(ellipseIn: CGRect(x: c.x - 5, y: c.y - 5, width: 10, height: 10)), with: .color(Theme.amber))
+            g.stroke(Path(ellipseIn: CGRect(x: c.x - 8, y: c.y - 8, width: 16, height: 16)), with: .color(Theme.amber.opacity(0.6)), lineWidth: 1.5)
         }
     }
-    func color(_ snr: Int?) -> Color { guard let s = snr else { return Theme.text2 }; return s >= -5 ? Theme.green : (s >= -15 ? Theme.amber : Theme.red) }
 }
 
 struct MapTab: View {
@@ -989,7 +1043,8 @@ struct MapTab: View {
                 HStack(spacing: 16) {
                     Label("Heard by you (\(e.stations.values.filter { $0.grid != nil }.count))", systemImage: "circle.fill").foregroundStyle(Theme.green)
                     Label("Hearing you, PSK Reporter (\(Set(e.spots.map(\.receiver)).count))", systemImage: "circle").foregroundStyle(Theme.purple)
-                    Label("Night (grey line)", systemImage: "moon.fill").foregroundStyle(Theme.text2)
+                    Label("Night side", systemImage: "moon.fill").foregroundStyle(Theme.text2)
+                    Label("Sun", systemImage: "sun.max.fill").foregroundStyle(Theme.amber)
                     Spacer()
                 }
                 .font(.system(size: 12))
@@ -1001,7 +1056,7 @@ struct MapTab: View {
             VStack(spacing: 12) {
                 SolarPanel(e: e)
                 PSKPanel(e: e)
-                Panel(title: "Band Activity (\(Band.of(e.dial)?.name ?? "—"))", icon: "dot.radiowaves.left.and.right", iconColor: Theme.green) { BandActivityTable(e: e) }
+                Panel(title: "Band Activity (\(Band.of(e.dial)?.name ?? "—"))", icon: "dot.radiowaves.left.and.right", iconColor: Theme.green) { BandActivityTable(e: e, compact: true) }
             }
             .frame(width: 400)
         }

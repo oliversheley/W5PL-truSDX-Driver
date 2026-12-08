@@ -22,7 +22,7 @@ done
 echo "swiftc: $(xcrun swiftc --version 2>&1 | head -1)"
 echo "SDK: $SDK; plugin options: ${PLUGINS[*]:-none}"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-macos14.0" -sdk "$SDK" ${PLUGINS[@]+"${PLUGINS[@]}"} \
-    macos/App.swift macos/Model.swift macos/Services.swift macos/Views.swift -o "$APP/Contents/MacOS/Airwave"
+    macos/App.swift macos/Model.swift macos/Services.swift macos/Views.swift macos/WorldLand.swift -o "$APP/Contents/MacOS/Airwave"
 cp target/release/airwave-engine "$APP/Contents/MacOS/airwave-engine"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		B1C2D3E4F5A6B7C8D9E0F1A2 /* WorldLand.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6A7B8C9D0E1F2 /* WorldLand.swift */; };
 		80B40DD461DC991525EB1139 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0104EEA69BD8EED54BBDA5AC /* App.swift */; };
 		AF11DCFD5FB48F4232C8A58B /* Model.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0D388D2E590AB130AA9BF2F /* Model.swift */; };
 		42BF9992F3604D2E0C16F03B /* Services.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C3C121807E41D17716D6A25 /* Services.swift */; };
@@ -14,6 +15,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A1B2C3D4E5F6A7B8C9D0E1F2 /* WorldLand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorldLand.swift; sourceTree = "<group>"; };
 		0104EEA69BD8EED54BBDA5AC /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
 		A0D388D2E590AB130AA9BF2F /* Model.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Model.swift; sourceTree = "<group>"; };
 		8C3C121807E41D17716D6A25 /* Services.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Services.swift; sourceTree = "<group>"; };
@@ -47,6 +49,7 @@
 				A0D388D2E590AB130AA9BF2F /* Model.swift */,
 				8C3C121807E41D17716D6A25 /* Services.swift */,
 				124CA9BC5B6923FBF456604E /* Views.swift */,
+				A1B2C3D4E5F6A7B8C9D0E1F2 /* WorldLand.swift */,
 			);
 			name = Sources;
 			sourceTree = "<group>";
@@ -150,6 +153,7 @@
 				AF11DCFD5FB48F4232C8A58B /* Model.swift in Sources */,
 				42BF9992F3604D2E0C16F03B /* Services.swift in Sources */,
 				ACEF0D14F2618932A4009D86 /* Views.swift in Sources */,
+				B1C2D3E4F5A6B7C8D9E0F1A2 /* WorldLand.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
