@@ -12,6 +12,12 @@ RATE = 48000
 SOURCE_RATE = 7812
 FRAMES = 960
 HEADER = struct.Struct("<16I")
+# Queue level the clock-drift control holds (80 ms at 48 kHz): enough to absorb USB/UDP/event-loop jitter, small
+# enough for FT8/WSPR timing. The radio's sample clock and the nominal --source-rate never match exactly (7812 vs the
+# documented 7825 Hz is 0.17%), so without control the queue either fills to its 0.5 s cap and drops audio, or drains
+# and pads blocks with silence.
+TARGET = 4 * FRAMES
+MAX_CORRECTION = 4  # samples dropped/repeated per 960-sample block: at most 0.42% rate correction
 
 class Resampler:
     """Stateful linear interpolation, integer phase, no reset at packet boundaries."""
@@ -34,13 +40,15 @@ class Resampler:
             self.previous = sample
         return out
 
-def rx_frame(samples):
+def rx_frame(samples, count=0):
     if not 0 < len(samples) <= 4096: raise ValueError("invalid frame length")
     if any(not math.isfinite(x) or not -1 <= x <= 1 for x in samples):
         raise ValueError("invalid sample")
     stereo = [v for x in samples for v in (x,x)]
-    # TCI float32 type 3, RX stream type 1, length is total float count.
-    return HEADER.pack(0,RATE,3,0,0,len(stereo),1,0,2,0,0,0,0,0,0,0)+struct.pack("<%df"%len(stereo),*stereo)
+    # TCI 2.1 Stream header: receiver, sample_rate, format (3 = float32), codec, crc, length (number of float
+    # samples in data), type (1 = RX audio), channels, count (packet counter), reserv[7]. WSJT-X/JTDX declare the
+    # last nine words reserved and ignore them; channels was previously written to the count word.
+    return HEADER.pack(0,RATE,3,0,0,len(stereo),1,2,count & 0xFFFFFFFF,0,0,0,0,0,0,0)+struct.pack("<%df"%len(stereo),*stereo)
 
 class AudioInput(asyncio.DatagramProtocol):
     def __init__(self, source_rate=SOURCE_RATE):
@@ -50,6 +58,8 @@ class AudioInput(asyncio.DatagramProtocol):
         self.last_packet=None
         self.overflows=0
         self.underruns=0
+        self.primed=False
+        self.corrections=0
     def datagram_received(self,data,addr):
         if addr[0]!="127.0.0.1" or not 0<len(data)<=2048: return
         now=time.monotonic()
@@ -61,11 +71,31 @@ class AudioInput(asyncio.DatagramProtocol):
         self.overflows+=max(0,len(self.samples)+len(new)-self.samples.maxlen)
         self.samples.extend(new)
     def block(self):
+        """One 960-sample block. Starts (and restarts after an underrun) only once TARGET samples are queued, then
+        keeps the queue near TARGET by dropping or repeating a few samples per block (clock-drift control)."""
         if self.last_packet is None or time.monotonic()-self.last_packet>0.5:
             self.samples.clear()
-        if len(self.samples)<FRAMES:
+            if self.primed: self.underruns+=1
+            self.primed=False
+        if not self.primed:
+            if len(self.samples)<TARGET:
+                return [0.0]*FRAMES
+            self.primed=True
+        error=len(self.samples)-TARGET
+        k=max(-MAX_CORRECTION,min(MAX_CORRECTION,int(error/(FRAMES//2))))  # no correction within 10 ms of TARGET
+        if k>0:  # radio faster than nominal: drop k input samples
+            for _ in range(k): self.samples.popleft()
+            self.corrections+=k
+        if len(self.samples)<FRAMES-max(0,-k):
             self.underruns+=1
-        return [self.samples.popleft() if self.samples else 0.0 for _ in range(FRAMES)]
+            self.primed=False
+            out=list(self.samples); self.samples.clear()
+            return out+[0.0]*(FRAMES-len(out))
+        out=[self.samples.popleft() for _ in range(FRAMES+min(0,k))]
+        for _ in range(-k):  # radio slower than nominal: repeat the last sample
+            out.append(out[-1])
+        self.corrections+=max(0,-k)
+        return out
 
 class Session:
     def __init__(self,hz):
@@ -81,6 +111,9 @@ class Session:
                 "audio_samplerate:48000;","audio_stream_sample_type:float32;",
                 "audio_stream_channels:2;","start;","ready;"]
     def commands(self,message):
+        """Answer every recognised read or set with the actual fixed state. TCI servers reply to an unsupported set
+        with the current value (TCI 2.1); staying silent left clients waiting for a reply until their timeout. Sets
+        never change the dial, mode, split or transmit state here."""
         if not isinstance(message,str) or len(message)>4096: return []
         replies=[]
         for command in message.lower().split(";")[:-1]:
@@ -91,25 +124,14 @@ class Session:
             elif name=="audio_stop" and args=="0":
                 self.streaming=False
                 replies.append("audio_stop:0;")
-            elif name=="vfo" and args in ("0,0",f"0,0,{self.hz}"):
-                replies.append(f"vfo:0,0,{self.hz};")
-            elif name=="modulation" and args in ("0","0,usb"):
-                replies.append("modulation:0,usb;")
-            elif name=="trx" and args.startswith("0"):
-                replies.append("trx:0,false;")
-            elif name=="split_enable" and args in ("0","0,false"):
-                replies.append("split_enable:0,false;")
-            elif name=="audio_samplerate" and args in ("","48000"):
-                replies.append("audio_samplerate:48000;")
-            elif name=="audio_stream_sample_type" and args in ("","float32"):
-                replies.append("audio_stream_sample_type:float32;")
-            elif name=="audio_stream_channels" and args in ("","2"):
-                replies.append("audio_stream_channels:2;")
-            elif name=="rx_enable" and args in ("0","0,true"):
-                replies.append("rx_enable:0,true;")
-            elif name=="tx_enable" and args.startswith("0"):
-                replies.append("tx_enable:0,false;")
+            elif name in self.FIXED and (args=="" or args.split(",")[0]=="0" or name.startswith("audio_")):
+                replies.append(self.FIXED[name].format(hz=self.hz))
         return replies
+
+    FIXED={"vfo":"vfo:0,0,{hz};","dds":"dds:0,{hz};","modulation":"modulation:0,usb;","trx":"trx:0,false;",
+           "split_enable":"split_enable:0,false;","rx_enable":"rx_enable:0,true;","tx_enable":"tx_enable:0,false;",
+           "audio_samplerate":"audio_samplerate:48000;","audio_stream_sample_type":"audio_stream_sample_type:float32;",
+           "audio_stream_channels":"audio_stream_channels:2;"}
 
 async def serve(hz,port,pcm_port,ready=None,source_rate=SOURCE_RATE):
     from websockets.asyncio.server import serve as ws_serve
@@ -130,9 +152,11 @@ async def serve(hz,port,pcm_port,ready=None,source_rate=SOURCE_RATE):
                     await ws.send(reply)
         async def stream():
             deadline=loop.time()
+            count=0
             while True:
                 if state.streaming:
-                    await ws.send(rx_frame(audio.block()))
+                    await ws.send(rx_frame(audio.block(),count))
+                    count+=1
                 else:
                     audio.samples.clear()
                 deadline+=FRAMES/RATE
@@ -155,7 +179,7 @@ async def serve(hz,port,pcm_port,ready=None,source_rate=SOURCE_RATE):
             print(f"PCM input UDP 127.0.0.1:{pcm_port}; set actual radio dial manually.",flush=True)
             while True:
                 await asyncio.sleep(30)
-                print(f"PCM samples dropped={audio.overflows}, underrun blocks={audio.underruns}",flush=True)
+                print(f"PCM samples dropped={audio.overflows}, underrun blocks={audio.underruns}, drift corrections={audio.corrections} samples",flush=True)
     finally:
         transport.close()
 
