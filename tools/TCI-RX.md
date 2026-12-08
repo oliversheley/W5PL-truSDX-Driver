@@ -20,3 +20,5 @@ WSJT-X TCI Client RX1 and TCI audio at 127.0.0.1:50001 are intended for interope
 The PCM sender uses the existing RX parser; the TCI bridge uses linear interpolation from nominal 7812 Hz to 48 kHz and a bounded 0.5 s queue with silence on underrun. This is a transport prototype, not a calibrated low-latency DSP implementation. Clock drift, anti-imaging filtering, true tuning feedback, stream sequencing and packet loss metrics need work. The legacy BlackHole/PortAudio path is unchanged.
 
 References: Expert Electronics TCI protocol https://github.com/ExpertSDR3/TCI ; WSJT-X client https://github.com/WSJTX/wsjtx/blob/master/Transceiver/TCITransceiver.cpp ; interoperability observations https://james.ahlstrom.name/tci.html and https://github.com/WSJTX/wsjtx/issues/63 .
+
+For firmware investigations, --source-rate HZ selects the resampler's nominal input rate. Match the driver's --rx-rate; the legacy default is 7812. Measure the actual sample arrival rate before changing it. See ../FIRMWARE-AUDIT.md.

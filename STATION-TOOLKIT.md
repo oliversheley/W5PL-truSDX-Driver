@@ -65,3 +65,7 @@ GitHub Actions now builds the arm64 app and packages its unsigned zip, source zi
 - Audio DSP resampler and clock drift measurement, live automatic calibration, receive waterfall, automatic band hopping, FT8 propagation analysis and regional authorization profiles remain incomplete.
 - Real WSPR/FT8/JS8Call reception and legal, supervised dummy-load transmit endurance. TCI transmit transport and tuning negotiation remain unimplemented.
 - Secure remote hardware qualification, long-duration CPU/memory measurements, signing/notarization and production packaging.
+
+## Firmware audit
+
+See [FIRMWARE-AUDIT.md](FIRMWARE-AUDIT.md) for the evidence, parser fixes and nG receive-only qualification plan. The JSON status includes configured and estimated received sample throughput. Match the TCI source rate if changing the driver RX rate.

@@ -16,7 +16,7 @@ paced.
 
 Download from the [Releases](../../releases) page.
 
-> **Development fork:** The reliability-audit branch is experimental. Its new receive-only option, shutdown and recovery changes have not been qualified on physical nG firmware. See [RELIABILITY-AUDIT.md](RELIABILITY-AUDIT.md) for verification results, setup and release gates, and [STATION-TOOLKIT.md](STATION-TOOLKIT.md) for the new station capabilities. A successful serial write does not establish the radio's RF state. The development branch also includes a configurable 150-second software TX watchdog and a native receive-only macOS controller; see [macOS/RECEIVER.md](macOS/RECEIVER.md).
+> **Development fork:** The reliability-audit branch is experimental. Its new receive-only option, shutdown and recovery changes have not been qualified on physical nG firmware. See [RELIABILITY-AUDIT.md](RELIABILITY-AUDIT.md) for verification results, setup and release gates, and [STATION-TOOLKIT.md](STATION-TOOLKIT.md) for the new station capabilities. A successful serial write does not establish the radio's RF state. The development branch includes an incremental receiver parser, [firmware/field-report audit](FIRMWARE-AUDIT.md), a configurable 150-second software TX watchdog and a native receive-only macOS controller; see [macOS/RECEIVER.md](macOS/RECEIVER.md).
 
 > **Beta.** Tested on macOS 13 with (tr)uSDX firmware 2.00x and WSJT-X v3.3.0-beta5 (Hamlib 4.7.2): CAT, Tune and full
 > FT8 transmit cycles, un-keying back to receive in about 0.2–0.3 s. The Windows installers have been built and
