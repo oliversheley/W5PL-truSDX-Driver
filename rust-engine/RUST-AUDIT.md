@@ -33,6 +33,15 @@ Scope: independent Rust branch only. The Python reference branch is retained for
 
 ## Migration gaps / release gates
 
-Rust does not yet implement the Python toolkit's physical TX, WSPR database, calibration tools beyond replay and diagnostics, actual CAT frequency feedback, automatic reconnect, full conventional audio/CAT support, remote radio service, band hopping, or firmware-specific telemetry. The simulated safety model is not connected to physical TX. No hardware tests of nG, real WSJT-X/JS8Call, USB sleep/wake, receive sensitivity, RF confirmation or long-duration real-time operation. No signed/notarized package. The nominal resampler does not adapt to clock drift; a bounded queue can still lose samples when clocks differ. Strict default may reject firmware that sends unmarked audio; use explicit legacy only after documenting captures. Software cannot guarantee RTS behavior at serial open or RF off. No claim that all public forums were available or all defects found.
+Rust does not yet implement the Python toolkit's physical TX, WSPR database, calibration tools beyond replay and diagnostics, actual CAT frequency feedback, automatic reconnect, full conventional audio/CAT support, remote radio service, band hopping, or firmware-specific telemetry. The simulated safety model is not connected to physical TX. No hardware tests of nG, real WSJT-X/JS8Call, USB sleep/wake, receive sensitivity, RF confirmation or long-duration real-time operation. No signed/notarized package. Clock drift is absorbed by continuous ratio trimming of the sinc resampler (added in the independent audit), driven by queue occupancy; it is not a calibrated oscillator measurement. Strict default may reject firmware that sends unmarked audio; use explicit legacy only after documenting captures. Software cannot guarantee RTS behavior at serial open or RF off. No claim that all public forums were available or all defects found.
 
 For bench qualification: confirm firmware and board, physically disable automatic TX, suitable dummy load, verified serial path, disable TX in WSJT-X; compare strict and legacy raw captures, rate and replay; then test actual WSPR/FT8 decodes and compare to a conventional receiver. Do not merge into the Python review branch. No hardware TX command is implemented in this Rust runtime.
+
+## Update: nG operating guide (2026-12-07)
+
+DL2MAN's [nG guide, section 9](https://dl2man.de/ng) gives 115200 8N1, RX 7812.5 B/s unsigned 8-bit, a `;` that never
+occurs in RX audio (0x3B is shifted to 0x3C), and nothing sent unrequested after power-on (nG0.244). This engine's
+receive path already matches: 8N1 default, strict `US` framing, `UA2` start, drift control absorbing the 64 ppm
+between the 7812 default and 7812.5. The guide's transmit format (4807.69 B/s, no `US`, lead-in and tail silence)
+matters only once TX exists here; the Python driver's `--firmware ng` profile records it. The Swift app now holds a
+latency-critical, no-idle-sleep activity while the engine runs.
