@@ -195,7 +195,7 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
         // Tuning requests from the TCI client come through Rx.
         let tune=shared.lock().unwrap().tune.take();
         if let Some(hz)=tune { port.write_all(&tune_command(hz))?; }
-        let stale=shared.lock().unwrap().last.map_or(true,|t|t.elapsed()>Duration::from_secs(2));
+        let stale=shared.lock().unwrap().last.is_none_or(|t|t.elapsed()>Duration::from_secs(2));
         if !stale { retries=0; }
         if stale && last_retry.elapsed()>Duration::from_secs(3u64 << retries.min(3)) {
             if retries>=5 { return Err("No usable RX audio after bounded retries; check firmware, USB and settings".into()); }
@@ -506,7 +506,7 @@ fn run(o:Options)->Result<()> {
         while !stopped(&status_stop) {
             { let rx=status_shared.lock().unwrap();
               if app { if let Some((seq,bins))=rx.spectrum.as_ref().filter(|(n,_)|*n!=sent) { sent = *seq; println!("TRUSDX_SPECTRUM {}",spectrum::hex(bins)); } }
-              if tick%10==0 { println!("{}",if app { format!("TRUSDX_STATUS {}",status_json(&rx,&meta,started.elapsed())) } else { status_text(&rx) }); }
+              if tick.is_multiple_of(10) { println!("{}",if app { format!("TRUSDX_STATUS {}",status_json(&rx,&meta,started.elapsed())) } else { status_text(&rx) }); }
             }
             tick=tick.wrapping_add(1);
             thread::sleep(Duration::from_millis(100));

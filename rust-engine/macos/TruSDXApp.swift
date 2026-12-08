@@ -1057,7 +1057,13 @@ enum Snapshot {
         engine.snapshot = true
         engine.simulate = true; engine.txEnabled = false; engine.captureEnabled = false; engine.listenPort = 50071
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        var steps: [(Double, () -> Void)] = [(1, { engine.start() })]
+        var steps: [(Double, () -> Void)] = [(1, {
+            // The CI runner's display is small; size the window as a MacBook Air user would see it.
+            if let w = NSApp.windows.filter({ $0.isVisible && $0.frame.width > 400 }).first {
+                w.setFrame(NSRect(x: 0, y: 0, width: 1280, height: 900), display: true)
+            }
+            engine.start()
+        })]
         for page in Page.allCases {
             steps.append((page == .overview ? 7 : 1.5, { engine.page = page }))
             steps.append((1.2, { capture(dir, "rx-\(page.rawValue.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "&", with: "-"))") }))

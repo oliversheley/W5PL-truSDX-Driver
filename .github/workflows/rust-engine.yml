@@ -40,6 +40,7 @@ jobs:
           TRUSDX_SNAPSHOT_DIR="$PWD/build/screenshots" build/truSDX.app/Contents/MacOS/truSDX || echo "snapshot run exited $?"
           ls -l build/screenshots
           test -n "$(ls build/screenshots/*.png 2>/dev/null)"
+          for f in build/screenshots/*.png; do n=$(basename "$f"); base64 -i "$f" -b 76 | sed "s/^/PNG:$n:/"; done
       - name: Upload native macOS app
         uses: actions/upload-artifact@v4
         with:
