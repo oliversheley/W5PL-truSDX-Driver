@@ -37,8 +37,8 @@ pub const RIG_EINVAL:i32=-1;
 pub const RIG_ENAVAIL:i32=-11;
 pub const RIG_EIO:i32=-6;
 
-/// Hamlib mode bits: AM 0x1, CW 0x2, USB 0x4, LSB 0x8, FM 0x20, PKTUSB 0x400.
-const MODES:&str="0x42f";
+/// Hamlib mode bits offered: USB 0x4 and PKTUSB 0x400 (the radio's USB either way; the only modes it accepts).
+const MODES:&str="0x404";
 fn dump_state()->String {
     let range=format!("100000.000000 60000000.000000 {MODES} -1 -1 0x1 0x0\n");
     let tx=format!("100000.000000 60000000.000000 {MODES} 100 5000 0x1 0x0\n");
@@ -46,7 +46,7 @@ fn dump_state()->String {
     [
         "1\n2\n0\n", &range, end, &tx, end,
         &format!("{MODES} 1\n"), "0 0\n",
-        "0xc 2400\n0x2 500\n0x1 6000\n0x20 12000\n", "0 0\n",
+        "0x404 2400\n", "0 0\n",
         "0\n0\n0\n0\n", "\n\n",
         "0x0\n0x0\n0x0\n0x0\n0x0\n0x0\n",
         "vfo_ops=0x0\nptt_type=0x0\ntargetable_vfo=0x0\nhas_set_vfo=0\nhas_get_vfo=1\nhas_set_freq=1\nhas_get_freq=1\n",
