@@ -78,7 +78,35 @@ As of this commit, `--tx` together with `--legacy` is refused, so a 2.00x radio 
 - Other TCI servers drop a PTT-owning client that stops answering keepalives and unkey after about 15 s. *BierWave:* unkeys
   when the owning client disconnects or the watchdog trips. Done.
 
-## 6. Feature ideas, by value
+## 6. Status after BierWave 0.5 (2026-12-08)
+
+BierWave supports nG firmware only. Everything from the list below was built and tested against the simulated radio
+(no real radio yet, no transmission).
+
+| Item | Status |
+|---|---|
+| Firmware check | Done: measured from the receive rate after 30 s (nG 7812.5 Hz, 2.00x 7825 Hz). Transmit is refused on anything but nG. Green "nG" chip in the top bar. |
+| 2.00x transmit | Not built: nG only, by decision. `--tx --legacy` is refused. |
+| RX stall watchdog | Done: `;UA0;UA2;` reset after 2 s of no audio, counted in Diagnostics. |
+| TX offset check | Done: the engine measures the transmitted tone; warns above 2050 Hz and above the 2404 Hz limit. The app also warns as soon as WSJT-X's TX offset is above 2000 Hz. |
+| Radio refused TX | Done: if receive audio keeps arriving 0.6 s after `TX0;`, the engine un-keys and says to check SWR, ID and supply. Not a lockout. Assumes nG stops streaming while keyed (true per the nG guide; confirm on the radio). |
+| Drive helper | Done: clipping and very-low-level warnings per transmission. AGC (Off/On/DIGI, `GTn;`) and volume (`AG0nn;`) controls, re-applied on every connect. |
+| Warm-up and drift | Done: "Warming up" for 15 min after the port opens; drift in Hz/min from WSJT-X decodes. |
+| Port auto-select | Done: Settings defaults to Automatic (the CH340). Warns if WCH's driver is in use. |
+| Hamlib port | Done: rigctld-compatible on 127.0.0.1:4532 (frequency and mode; PTT refused). Checked with Hamlib 4.5.5's rigctl (tests/hamlib.sh, also in CI). |
+| PSK Reporter | Was already there; added a "Heard by" list (farthest first, SNR, band, age). |
+| Log interleaving | Found during testing and fixed: engine log lines could split status and waterfall lines. |
+
+### WSJT-X TCI PTT (still open)
+
+Reproduced with WSJT-X 3.0.2 and the simulated engine: Test CAT passes, but Test PTT sends nothing. The engine counted no
+`trx` message, yet WSJT-X's Test PTT button turns red. Reading WSJT-X's source (Transceiver/TCITransceiver.cpp,
+`do_ptt`): it returns early without sending when `busy_PTT_`, `!tci_Ready` or `!_power_`. Its polling layer
+(`PollingTransceiver::do_post_ptt`) still reports PTT on, which is why the button lies. `TransceiverBase::set` also skips
+PTT whenever the same update carries an audio-setting change. The next step is WSJT-X's own debug output (its
+`printf`/`qDebug` lines, visible in Console.app or when WSJT-X is started from a terminal) during one Test PTT click.
+
+## 7. Original feature list, by value
 
 1. Firmware family detection with a version chip (nG 0.256 / 2.00x), and TX enabled only for a supported family.
 2. 2.00x TX path (11520 Hz pacing, 0x3C escape), validated on a dummy load.
