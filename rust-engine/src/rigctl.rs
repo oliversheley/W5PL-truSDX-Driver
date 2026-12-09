@@ -23,7 +23,12 @@ pub fn looks_like_http(line:&str)->bool {
     let l=line.trim_start();
     ["GET ","POST ","PUT ","HEAD ","OPTIONS ","DELETE ","PATCH ","CONNECT "].iter().any(|m|l.starts_with(m))
         || l.contains("HTTP/1.") || l.contains("HTTP/2") || l.to_ascii_lowercase().starts_with("host:")
-        || l.to_ascii_lowercase().starts_with("origin:")
+        || l.to_ascii_lowercase().starts_with("origin:") || header_form(l)
+}
+/// "Name: value", the form of every HTTP header line. No rigctl command looks like that.
+fn header_form(l:&str)->bool {
+    let Some((name,rest))=l.split_once(':') else { return false };
+    !name.is_empty() && name.bytes().all(|b|b.is_ascii_alphanumeric()||b"!#$%&'*+.^_`|~-".contains(&b)) && rest.starts_with([' ','\t'])
 }
 /// Longest command line accepted; a longer one is dropped whole, never cut short and run.
 pub const MAX_LINE:usize=256;
@@ -104,7 +109,7 @@ mod tests {
     #[test] fn data_mode_reads_back_and_browsers_are_recognised() {
         let mut r=fake();
         assert_eq!(respond("M PKTUSB 2400",&mut r).0,"RPRT 0\n"); assert_eq!(respond("m",&mut r).0,"PKTUSB\n2400\n");
-        for l in ["POST / HTTP/1.1","GET /x HTTP/1.1","Host: 127.0.0.1:4532","Origin: https://evil.example"] { assert!(looks_like_http(l),"{l}"); }
+        for l in ["POST / HTTP/1.1","GET /x HTTP/1.1","Host: 127.0.0.1:4532","Origin: https://evil.example","Content-Type: text/plain","Accept: */*"] { assert!(looks_like_http(l),"{l}"); }
         for l in ["F 7074000","f","\\dump_state","M USB 2400"] { assert!(!looks_like_http(l),"{l}"); }
     }
     #[test] fn answers_like_rigctld() {

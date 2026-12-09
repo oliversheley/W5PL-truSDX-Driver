@@ -97,6 +97,11 @@ BierWave supports nG firmware only. Everything from the list below was built and
 | PSK Reporter | Was already there; added a "Heard by" list (farthest first, SNR, band, age). |
 | Log interleaving | Found during testing and fixed: engine log lines could split status and waterfall lines. |
 
+### To confirm on the radio
+- nG does not answer the set command `FAn;` (only the `FA;` query). The engine's FA reply counting depends on it; a capture of one tune will show.
+- nG stops its receive stream while keyed (radio-refused detection depends on it).
+- After a reconnect, `auto` waits for the radio in the same USB socket.
+
 ### WSJT-X TCI PTT (still open)
 
 Reproduced with WSJT-X 3.0.2 and the simulated engine: Test CAT passes, but Test PTT sends nothing. The engine counted no

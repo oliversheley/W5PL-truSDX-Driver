@@ -466,7 +466,7 @@ struct TopBar: View {
         if let f = e.firmware {
             switch f {
             case "nG": Pill(text: "nG", color: Theme.green).help("Firmware nG, measured from the radio's 7812.5 Hz receive rate")
-            case "checking": Pill(text: "nG?", color: Theme.text2).help("Measuring the receive rate (30 s) to confirm nG firmware")
+            case "checking": Pill(text: "nG?", color: Theme.text2).help("Measuring the receive rate to confirm nG firmware: about a minute of receiving. Transmit waits until it is confirmed.")
             default: Pill(text: f, color: Theme.red).help(e.status?.firmwareTxBlock ?? "Not nG firmware: transmit is off")
             }
         }

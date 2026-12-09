@@ -43,7 +43,7 @@ pub fn pick(ports:&[Port])->Result<String,String> {
 pub fn find_again(ports:&[Port],first:&Port)->Option<String> {
     let same=|p:&&Port| match &first.serial {
         Some(sn)=>p.serial.as_ref()==Some(sn) && p.usb==first.usb,
-        None=>p.name==first.name,
+        None=>p.name==first.name && p.usb==first.usb,
     };
     let mut c:Vec<&Port>=ports.iter().filter(same).collect();
     c.sort_by_key(|p|(u8::from(!p.name.contains("/cu.")),p.name.clone()));
@@ -61,6 +61,7 @@ mod tests {
         let first=Port{name:"/dev/cu.usbserial-110".into(),usb:Some((0x1A86,0x7523)),serial:None};
         assert_eq!(find_again(&[p("/dev/cu.usbserial-110",Some((0x1A86,0x7523)))],&first).as_deref(),Some("/dev/cu.usbserial-110"));
         assert_eq!(find_again(&[p("/dev/cu.usbserial-410",Some((0x1A86,0x7523)))],&first),None,"another CH340 is not the radio");
+        assert_eq!(find_again(&[p("/dev/cu.usbserial-110",Some((0x0403,0x6001)))],&first),None,"another device in the same socket");
         let sn=Port{serial:Some("ABC".into()),..first.clone()};
         let moved=Port{name:"/dev/cu.usbserial-410".into(),usb:Some((0x1A86,0x7523)),serial:Some("ABC".into())};
         assert_eq!(find_again(&[moved],&sn).as_deref(),Some("/dev/cu.usbserial-410"),"same serial on another socket");

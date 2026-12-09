@@ -292,7 +292,8 @@ fn rigctl_client(stream:TcpStream,shared:&Mutex<Rx>,stop:&AtomicBool)->io::Resul
         for &b in &buf[..n] {
             if b!=b'\n' { if line.len()<rigctl::MAX_LINE { line.push(b); } else { overlong=true; } continue; }
             let text=String::from_utf8_lossy(&line).to_string(); line.clear();
-            if std::mem::take(&mut overlong) { out.write_all(format!("RPRT {}\n",rigctl::RIG_EINVAL).as_bytes())?; continue; }
+            // No rigctl command is that long: it is abuse or a web page (whose header lines can be made long).
+            if overlong { eprintln!("Hamlib port: closed a connection that sent an over-long line"); return Ok(()); }
             if rigctl::looks_like_http(&text) { eprintln!("Hamlib port: refused a web browser request"); return Ok(()); }
             let (reply,close)=rigctl::respond(&text,&mut rig);
             if close { return Ok(()); }
@@ -477,7 +478,9 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
     let mut rx=shared.lock().unwrap();
     let request=rx.tx.key_req.take();
     if pacer.is_none() {
-        if request!=Some(true) { return (Vec::new(),None); }
+        // No request (or a cancelled one): forget any dial question, so the next request asks afresh and never
+        // keys on an answer the radio gave before its knob was turned.
+        if request!=Some(true) { rx.tx.dial_asked=None; return (Vec::new(),None); }
         // A tune not yet sent would move the dial after the check below: send it first, then decide.
         if rx.tune.is_some() && rx.tx.dial_asked.is_none() { rx.tx.key_req=Some(true); return (Vec::new(),None); }
         // The licence check must use the dial the radio reports now, not a cached one (the knob may have
@@ -929,7 +932,8 @@ fn run(o:Options)->Result<()> {
             let resolve_shared=worker_shared.clone();
             let mut found:Option<ports::Port>=None;
             supervise(|first,stop| {
-                // `auto` is resolved on every (re)connection: the port's name changes if the radio is replugged elsewhere.
+                // With `auto`, a reconnection waits for the same radio (same USB serial, or same port and USB ids),
+                // so plug it back into the same USB socket; another device is never opened in its place.
                 let name=loop {
                     match resolve_port(&p,&resolve_shared,&mut found) {
                         Ok(n)=>break n,
@@ -1732,6 +1736,20 @@ mod tx_end_to_end {
             assert_eq!(log.hz,14_300_000); assert!(!log.commands.contains(&"TX0".into()),"run {run}: keyed in the phone segment");
         }
     }
+    #[test] fn a_cancelled_request_never_leaves_a_stale_dial_for_the_next_over() {
+        // N1, step by step through the worker's decision: request (dial asked), cancel, an old answer arrives,
+        // the knob moves, request again. The second request must ask the radio afresh, not key on the old answer.
+        let shared=Mutex::new(Rx::with_tx(Some(TxPolicy::Segments(License::Extra)),Duration::from_secs(150)));
+        let mut pacer=None; let t=Duration::from_secs(1);
+        { let mut rx=shared.lock().unwrap(); rx.radio_hz=Some(14_074_000); rx.firmware=Firmware::Ng; rx.tx.safety.connected(); rx.tx.safety.received_audio(); rx.tx.key_req=Some(true); }
+        let (w,e)=transmit_step(&shared,&mut pacer,t); assert_eq!(w,b";FA;"); assert!(e.is_none());
+        shared.lock().unwrap().tx.key_req=None;                                   // HALT
+        let (w,_)=transmit_step(&shared,&mut pacer,t); assert!(w.is_empty());
+        assert!(shared.lock().unwrap().tx.dial_asked.is_none(),"cancel forgets the question");
+        { let mut rx=shared.lock().unwrap(); rx.dial_at=Some(Instant::now()); rx.fa_pending=0; rx.tx.key_req=Some(true); }  // old answer, then a new request
+        let (w,e)=transmit_step(&shared,&mut pacer,t);
+        assert_eq!(w,b";FA;","asks again"); assert!(e.is_none() && pacer.is_none(),"did not key on the old answer");
+    }
     #[test] fn classic_firmware_never_keys() {
         let mut st=Station::start(14_074_000,Some(License::Extra),Duration::from_secs(150));
         st.shared.lock().unwrap().firmware=Firmware::Classic;
@@ -1775,11 +1793,18 @@ mod tx_end_to_end {
         assert_eq!(ask("f\n",1),"7074000\n");   // the target, until the radio confirms
         assert!(st.wait(|s|s.log().hz==7_074_000 && s.shared.lock().unwrap().radio_hz==Some(7_074_000),2.0));
         assert_eq!(ask("T 1\n",1),"RPRT -11\n");
-        assert_eq!(ask(&format!("{}\n","F".repeat(300)),1),"RPRT -1\n");   // over-long: dropped, not run
+
         assert_eq!(ask("t\n",1),"0\n");
         assert!(st.shared.lock().unwrap().rigctl_clients==1);
         drop(c);
         assert!(st.wait(|s|s.shared.lock().unwrap().rigctl_clients==0,2.0));
+        // An over-long line closes the connection; so does any line in HTTP header form.
+        for bad in [format!("GET /{} HTTP/1.1\n","a".repeat(300)),"Content-Type: text/plain\n".to_string()] {
+            let mut c2=TcpStream::connect(addr).unwrap(); c2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c2.write_all(bad.as_bytes()).unwrap(); c2.write_all(b"F 3500000\n").unwrap();
+            let mut sink=Vec::new(); let _=c2.read_to_end(&mut sink);
+            assert!(!String::from_utf8_lossy(&sink).contains("RPRT 0"),"{bad}");
+        }
         // A web page posting to the port is cut off before its body can retune the radio.
         let mut web=TcpStream::connect(addr).unwrap(); web.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         web.write_all(b"POST / HTTP/1.1\r\nHost: 127.0.0.1:4532\r\n\r\n\nF 3500000\n").unwrap();
