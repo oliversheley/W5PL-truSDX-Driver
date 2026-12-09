@@ -28,3 +28,4 @@ macOS/build/
 xcuserdata/
 **/*.xcodeproj/project.xcworkspace/
 .DS_Store
+wsjtx-trace/
