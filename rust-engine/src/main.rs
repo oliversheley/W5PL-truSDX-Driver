@@ -61,6 +61,9 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
     radio_mode:Option<u8>, mode_unconfirmed:bool, tuner:bool,
     /// The engine set a mode other than USB this session (so it sets USB again when it stops).
     mode_touched:bool,
+    /// A retune or mode change was just sent: the radio pauses its audio briefly, so the sample-rate measurement
+    /// (firmware check, radio clock) starts a new window instead of counting the pause as a slow clock.
+    rate_restart:bool,
     /// Receive-stream restarts by the stall watchdog; firmware family (latched once measured); when the port was
     /// opened (which resets the radio, so it is also when the radio powered up).
     rx_restarts:u64, firmware:Firmware, radio_up:Option<Instant>,
@@ -80,7 +83,7 @@ impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
     fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
-        cat_out:Vec::new(),radio_mode:None,mode_unconfirmed:false,tuner:false,mode_touched:false,rx_restarts:0,firmware:Firmware::Unknown,radio_up:None,tune_target:None,drift:DriftTracker::new(),port_name:None,driver_warning:None,volume:None,agc:None,rigctl_clients:0,fa_pending:0,fw_samples:0,fw_secs:0.0} }
+        cat_out:Vec::new(),radio_mode:None,mode_unconfirmed:false,tuner:false,mode_touched:false,rate_restart:false,rx_restarts:0,firmware:Firmware::Unknown,radio_up:None,tune_target:None,drift:DriftTracker::new(),port_name:None,driver_warning:None,volume:None,agc:None,rigctl_clients:0,fa_pending:0,fw_samples:0,fw_secs:0.0} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
     }
@@ -160,7 +163,6 @@ fn fa_hz(reply:&[u8])->Option<u64> {
     if digits.len()!=11 || !digits.iter().all(u8::is_ascii_digit) { return None; }
     std::str::from_utf8(digits).ok()?.parse().ok()
 }
-/// Set-and-query command for a tuning request: the radio does not answer FAn; the FA; query confirms the result.
 /// Mode from an MD reply ("MD2;"), if it is one: the radio's code 1-5.
 fn md_mode(reply:&[u8])->Option<u8> {
     match reply { [b'M',b'D',d,b';'] if (b'1'..=b'5').contains(d) => Some(d-b'0'), _=>None }
@@ -170,6 +172,7 @@ fn mode_code(name:&str)->Option<u8> {
     match name.to_ascii_lowercase().as_str() { "lsb"=>Some(1), "usb"=>Some(2), "cw"=>Some(3), "fm"=>Some(4), "am"=>Some(5), _=>None }
 }
 fn mode_name(code:u8)->&'static str { match code { 1=>"LSB", 2=>"USB", 3=>"CW", 4=>"FM", 5=>"AM", _=>"?" } }
+/// Set-and-query command for a tuning request: the radio does not answer FAn; the FA; query confirms the result.
 fn tune_command(hz:u64)->Vec<u8> { format!(";FA{hz:011};FA;").into_bytes() }
 /// FA; queries (each gets one FA reply) in bytes about to be written. Tuning writes are counted where they are sent.
 fn fa_queries(bytes:&[u8])->u32 { bytes.windows(4).filter(|w|*w==b";FA;").count() as u32 }
@@ -177,6 +180,13 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     let mut rx=shared.lock().expect("RX mutex");
     if bytes.is_empty() { return; }
     let now=Instant::now();
+    if rx.rate_restart {
+        // Seen on the radio: a band sweep read the clock 0.5 % slow, and a band change gave 7805 Hz (not nG).
+        rx.rate_restart=false;
+        let (window,count)=(rx.rate_window(),rx.rate_samples);
+        if window>=health::MIN_STRETCH_S { rx.fw_samples+=count; rx.fw_secs+=window; }
+        rx.rate_start=Some(now); rx.rate_samples=0;
+    }
     if rx.last.is_none_or(|t|now.saturating_duration_since(t)>Duration::from_millis(500)) {
         // The unbroken stretch that just ended counts toward the firmware check if it was long enough.
         let (window,count)=(rx.rate_window(),rx.rate_samples);
@@ -459,12 +469,12 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
         }
         if pacer.is_some() { continue; }   // no tuning or stream restarts while transmitting
         let cat=std::mem::take(&mut shared.lock().unwrap().cat_out);
-        if !cat.is_empty() { port.write_all(&cat)?; }
+        if !cat.is_empty() { port.write_all(&cat)?; shared.lock().unwrap().rate_restart=true; }
         // While the Tuner has the radio, keep its mode current (the operator may also change it on the radio).
         if shared.lock().unwrap().tuner && last_md.elapsed()>Duration::from_secs(2) { port.write_all(b";MD;")?; last_md=Instant::now(); }
         // Tuning requests from the TCI client come through Rx.
         let tune=shared.lock().unwrap().tune.take();
-        if let Some(hz)=tune { port.write_all(&tune_command(hz))?; shared.lock().unwrap().fa_pending+=1; }
+        if let Some(hz)=tune { port.write_all(&tune_command(hz))?; let mut rx=shared.lock().unwrap(); rx.fa_pending+=1; rx.rate_restart=true; }
         let stale=shared.lock().unwrap().last.is_none_or(|t|t.elapsed()>Duration::from_secs(2));
         if !stale { retries=0; }
         if stale && last_retry.elapsed()>Duration::from_secs(3u64 << retries.min(3)) {

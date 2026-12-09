@@ -97,7 +97,7 @@ final class Tuner {
     var toMHz = "14.350"
     var stepKHz = 5.0
     var dwell = 5.0
-    var squelch = 12.0
+    var squelch = 15.0
     var scanning = false
     var paused = false
     var scanStatus = ""
@@ -241,17 +241,21 @@ final class Tuner {
         snr = Tuner.signal(db)
         if let after = collectAfter, Date() >= after { collected.append(db) }
     }
-    /// Strongest bin above the median (the noise floor) between 300 and 2700 Hz of audio.
+    /// Strongest signal above the median (the noise floor) between 300 and 2700 Hz of audio. Bins are ~7.6 Hz
+    /// wide; averaging 5 neighbours (~40 Hz) keeps single noise spikes from looking like signals (on the dummy
+    /// load the raw maximum sat 14-17 dB above the median on noise alone).
     static func signal(_ db: [Double]) -> Double? {
         guard db.count > 16 else { return nil }
         let lo = Tuner.bin(300, db.count), hi = min(db.count - 1, Tuner.bin(2_700, db.count))
-        guard hi > lo + 4 else { return nil }
-        let part = Array(db[lo...hi]).sorted()
-        return (part.last ?? 0) - part[part.count / 2]
+        guard hi > lo + 8 else { return nil }
+        var smooth: [Double] = []
+        for i in (lo + 2)...(hi - 2) { smooth.append((db[i - 2] + db[i - 1] + db[i] + db[i + 1] + db[i + 2]) / 5) }
+        let sorted = smooth.sorted()
+        return (sorted.last ?? 0) - sorted[sorted.count / 2]
     }
     static func bin(_ hz: Double, _ count: Int) -> Int { max(0, min(count - 1, Int(hz / Engine.spanHz * Double(count)))) }
 
-    /// Tune, let the audio settle, then return the strongest value of each bin over the next spectra.
+    /// Tune, let the audio settle, then return each bin's average over the next spectra.
     @MainActor private func measure(_ hz: UInt64) async -> [Double]? {
         guard let e = e, e.running else { return nil }
         e.tune(hz)
@@ -263,10 +267,11 @@ final class Tuner {
         }
         collectAfter = nil
         guard !Task.isCancelled, let first = collected.first else { return nil }
-        var peak = first
-        for f in collected.dropFirst() where f.count == peak.count { for i in 0..<f.count { peak[i] = max(peak[i], f[i]) } }
+        var sum = first
+        var n = 1.0
+        for f in collected.dropFirst() where f.count == sum.count { for i in 0..<f.count { sum[i] += f[i] }; n += 1 }
         collected = []
-        return peak
+        return sum.map { $0 / n }
     }
 
     // MARK: Band sweep
@@ -594,11 +599,13 @@ struct TunerPanorama: View {
                     Canvas { ctx, size in
                         let vals = t.sweep
                         guard !vals.isEmpty else { return }
-                        let finite = vals.filter { $0.isFinite }
-                        let lo = (finite.min() ?? -120), hi = max(lo + 20, finite.max() ?? -60)
+                        // Scale from just under the noise floor (the median) so noise stays low and signals stand out.
+                        let finite = vals.filter { $0.isFinite }.sorted()
+                        guard !finite.isEmpty else { return }
+                        let lo = finite[finite.count / 2] - 4, hi = max(lo + 30, finite.last ?? lo + 30)
                         let w = size.width / CGFloat(vals.count)
                         for (i, v) in vals.enumerated() where v.isFinite {
-                            let frac = (v - lo) / (hi - lo)
+                            let frac = max(0, min(1, (v - lo) / (hi - lo)))
                             let h = max(1, size.height * CGFloat(frac))
                             let color = frac > 0.7 ? Theme.cyan : (frac > 0.4 ? Theme.blue : Theme.blue.opacity(0.45))
                             ctx.fill(Path(CGRect(x: CGFloat(i) * w, y: size.height - h, width: max(1, w - 0.5), height: h)), with: .color(color))
@@ -627,7 +634,7 @@ struct TunerPanorama: View {
                 if !t.sweep.isEmpty {
                     Text(Tuner.mhz(t.sweepLo)).font(Theme.mono)
                     Spacer()
-                    ForEach(Array(t.peaks.prefix(5)), id: \.self) { p in
+                    ForEach(Array(t.peaks.prefix(5)).sorted { $0.hz < $1.hz }, id: \.self) { p in
                         Button(Tuner.mhz(p.hz)) { t.tune(p.hz > 1_000 ? p.hz - 1_000 : p.hz) }.buttonStyle(.link).font(.system(size: 11).monospacedDigit())
                     }
                     Spacer()

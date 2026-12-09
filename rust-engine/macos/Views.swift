@@ -446,7 +446,7 @@ struct TopBar: View {
                 Image(systemName: call.isEmpty ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle")
                 if call.isEmpty { Text("Set callsign") }
                 else {
-                    Text(verbatim: call).font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    Text(verbatim: call).font(.system(size: 12.5, weight: .semibold, design: .monospaced)).lineLimit(1).fixedSize()
                     if !grid.isEmpty { Text(verbatim: String(grid.prefix(6)).uppercased()).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2) }
                     Text(e.license.short).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Theme.text3)
                 }
