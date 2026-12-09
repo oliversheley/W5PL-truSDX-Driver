@@ -21,8 +21,9 @@ pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT
 for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.1; done
 failed=0
-out() { rigctl -m 2 -r 127.0.0.1:$PORT "$@" 2>/dev/null; true; }        # stdout only
-all() { rigctl -m 2 -r 127.0.0.1:$PORT "$@" 2>&1; true; }               # stdout and stderr
+# Each call's duration goes to stderr, so slow calls show up in the log.
+out() { local t=$(date +%s); rigctl -m 2 -r 127.0.0.1:$PORT "$@" 2>/dev/null; echo "     ($* took $(( $(date +%s) - t )) s)" >&2; true; }
+all() { local t=$(date +%s); rigctl -m 2 -r 127.0.0.1:$PORT "$@" 2>&1; echo "     ($* took $(( $(date +%s) - t )) s)" >&2; true; }
 check() { local what=$1 got=$2 want=$3; if [ "$got" = "$want" ]; then echo "ok   $what"; else echo "FAIL $what: got '$got', want '$want'"; failed=1; fi; }
 
 start=$(date +%s)
