@@ -10,3 +10,6 @@ pub mod spectrum;
 pub mod wsjtx;
 pub mod jsonl;
 pub mod sntp;
+pub mod health;
+pub mod rigctl;
+pub mod ports;

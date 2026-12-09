@@ -9,11 +9,14 @@ pub struct Parser {
     framing: Framing,
     state: State,
     pending: Vec<u8>,
+    /// Receive audio bytes that arrived while transmitting (ignored). A radio that keeps streaming after `TX0;`
+    /// did not switch to transmit.
+    pub ignored_audio: u64,
 }
 impl Parser {
     pub const MAX_CAT: usize = 128;
     pub fn new(framing: Framing) -> Self {
-        Self { framing, state: State::Boundary, pending: Vec::new() }
+        Self { framing, state: State::Boundary, pending: Vec::new(), ignored_audio: 0 }
     }
     pub fn reset(&mut self) { self.state = State::Boundary; self.pending.clear(); }
     pub fn feed(&mut self, input: &[u8], tx_possible: bool) -> Vec<Event> {
@@ -28,7 +31,7 @@ impl Parser {
                     if b == b';' {
                         flush(&mut samples, &mut events);
                         self.state = State::Boundary;
-                    } else if !tx_possible { samples.push(b); }
+                    } else if !tx_possible { samples.push(b); } else { self.ignored_audio += 1; }
                 }
                 State::Discard => if b == b';' { self.state = State::Boundary; },
                 State::Boundary => {

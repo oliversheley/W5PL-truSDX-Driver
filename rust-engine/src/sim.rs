@@ -30,6 +30,8 @@ struct State {
     rx_start:Instant, rx_emitted:u64, tone_phase:f64,
     tx_first:Option<Instant>, tx_bytes:u64, last_level:f64, last_write:Option<Instant>,
     unplugged:bool, noise:u64,
+    /// Fault injection: a receive stream that stops until `UA0;`, and a radio whose protection refuses to key.
+    stalled:bool, refuse_tx:bool,
 }
 
 /// Cloneable handle: one side is the port the engine reads and writes, the other the log tests inspect.
@@ -39,13 +41,18 @@ impl SimRadio {
     pub fn new(hz:u64)->Self {
         Self(Arc::new(Mutex::new(State{log:SimLog{hz,..Default::default()},streaming:false,keyed:false,tx_audio:false,
             cmd:Vec::new(),out:VecDeque::new(),need_marker:false,rx_start:Instant::now(),rx_emitted:0,tone_phase:0.0,
-            tx_first:None,tx_bytes:0,last_level:0.0,last_write:None,unplugged:false,noise:0x9E37_79B9_7F4A_7C15})))
+            tx_first:None,tx_bytes:0,last_level:0.0,last_write:None,unplugged:false,noise:0x9E37_79B9_7F4A_7C15,stalled:false,refuse_tx:false})))
     }
     pub fn log(&self)->SimLog { self.0.lock().unwrap().log.clone() }
     /// Change the dial as an operator turning the knob would: nothing is sent to the engine.
     pub fn front_panel_tune(&self,hz:u64) { self.0.lock().unwrap().log.hz=hz; }
     /// Pull the USB cable: every later read and write fails, as a vanished serial device does.
     pub fn unplug(&self) { self.0.lock().unwrap().unplugged=true; }
+    /// The receive stream stops (as reported after TX on some radios) and stays stopped until `UA0;` resets it.
+    pub fn stall(&self) { self.0.lock().unwrap().stalled=true; }
+    /// Refuse to key, as nG does on high SWR, a missing ID or low supply ("TX BLOCKED"): `TX0;` is ignored and the
+    /// radio keeps receiving.
+    pub fn refuse_tx(&self) { self.0.lock().unwrap().refuse_tx=true; }
 }
 impl State {
     fn reply(&mut self,r:&[u8]) {
@@ -60,8 +67,9 @@ impl State {
         self.log.commands.push(c.clone());
         match c.as_str() {
             "UA1"|"UA2"=>{ self.reply(format!("{c};").as_bytes()); if !self.streaming { self.streaming=true; self.need_marker=true; self.rx_start=Instant::now(); self.rx_emitted=0; } },
-            "UA0"=>{ self.streaming=false; },
+            "UA0"=>{ self.streaming=false; self.stalled=false; },
             "FA"=>{ let r=format!("FA{:011};",self.log.hz); self.reply(r.as_bytes()); },
+            "TX0"|"TX" if self.refuse_tx=>{},
             "TX0"|"TX"=>{ self.keyed=true; self.log.keyed=true; self.log.transmissions.push(Vec::new()); self.tx_first=None; self.tx_bytes=0; },
             "RX"=>{ self.keyed=false; self.log.keyed=false; self.tx_audio=false; if self.streaming { self.need_marker=true; self.rx_start=Instant::now(); self.rx_emitted=0; } },
             _=>if let Some(d)=c.strip_prefix("FA") { if let Ok(hz)=d.parse() { if d.len()==11 { self.log.hz=hz; } } },
@@ -110,7 +118,7 @@ impl Read for SimRadio {
             {
                 let mut s=self.0.lock().unwrap();
                 if s.unplugged { return Err(io::Error::new(io::ErrorKind::BrokenPipe,"device not configured")); }
-                if s.streaming && !s.keyed {
+                if s.streaming && !s.keyed && !s.stalled {
                     let due=(s.rx_start.elapsed().as_secs_f64()*RX_HZ) as u64;
                     if due>s.rx_emitted {
                         if s.need_marker { s.out.extend(*b"US"); s.need_marker=false; }

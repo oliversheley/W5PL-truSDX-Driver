@@ -35,7 +35,9 @@ impl<'a> Reader<'a> {
 
 /// One WSJT-X datagram as an app line (`TRUSDX_WSJTX_*`/`TRUSDX_DECODE`/...) plus the sender's id.
 #[derive(Debug,PartialEq)]
-pub struct Parsed { pub id:String, pub kind:u32, pub line:Option<String> }
+pub struct Parsed { pub id:String, pub kind:u32, pub line:Option<String>,
+    /// For a new (not replayed) decode: its audio offset in Hz and message, for the drift tracker.
+    pub decode:Option<(u32,String)> }
 
 pub fn parse(datagram:&[u8])->Option<Parsed> {
     let mut r=Reader{b:datagram,p:0};
@@ -43,6 +45,7 @@ pub fn parse(datagram:&[u8])->Option<Parsed> {
     let schema=r.u32()?; if !(1..=3).contains(&schema) { return None; }
     let kind=r.u32()?; let id=r.utf8()?;
     let idj=json_str(&id);
+    let mut decode=None;
     let line=match kind {
         0=>{ let max=r.u32()?; let version=r.utf8().unwrap_or_default(); let revision=r.utf8().unwrap_or_default();
              Some(format!("TRUSDX_WSJTX_HEARTBEAT {{\"id\":{idj},\"max_schema\":{max},\"version\":{},\"revision\":{}}}",json_str(&version),json_str(&revision))) },
@@ -63,6 +66,7 @@ pub fn parse(datagram:&[u8])->Option<Parsed> {
         2=>{
             let new=r.bool()?; let time=r.u32()?; let snr=r.i32()?; let dt=r.f64()?; let df=r.u32()?;
             let mode=r.utf8()?; let message=r.utf8()?; let low=r.bool().unwrap_or(false); let off_air=r.bool().unwrap_or(false);
+            if new && !off_air { decode=Some((df,message.clone())); }
             Some(format!("TRUSDX_DECODE {{\"id\":{idj},\"new\":{new},\"time_ms\":{time},\"snr\":{snr},\"dt\":{},\"df\":{df},\"mode\":{},\"message\":{},\"low_confidence\":{low},\"off_air\":{off_air}}}",
                 json_num(dt),json_str(&mode),json_str(&message)))
         },
@@ -86,7 +90,7 @@ pub fn parse(datagram:&[u8])->Option<Parsed> {
         },
         _=>None,
     };
-    Some(Parsed{id,kind,line})
+    Some(Parsed{id,kind,line,decode})
 }
 
 struct Writer(Vec<u8>);

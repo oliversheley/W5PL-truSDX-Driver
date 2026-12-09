@@ -24,6 +24,7 @@ jobs:
       - run: cargo test --locked --all-targets
       - run: cargo test --locked --release --all-targets
       - run: cargo build --locked --release
+      - run: brew install hamlib && bash tests/hamlib.sh
       - run: cargo run --locked --release -- --simulate --dial-hz 7038600 --seconds 2
       - uses: actions/upload-artifact@v4
         with:
