@@ -191,7 +191,9 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
         let w=rx.rate_window();
         if w>=health::MIN_STRETCH_S { samples+=rx.rate_samples; secs+=w; }
         let f=health::classify((secs>0.0).then(||samples as f64/secs),secs);
-        if f!=rx.firmware && f!=Firmware::Unknown {
+        // Compare the family, not the value: Other carries the measured rate, which changes on every chunk, and
+        // comparing it logged the same warning hundreds of times a second on the radio.
+        if std::mem::discriminant(&f)!=std::mem::discriminant(&rx.firmware) && f!=Firmware::Unknown {
             if let Some(why)=f.tx_block() { eprintln!("WARNING: {why}"); } else { eprintln!("Radio firmware: {} (receive rate)",f.label()); }
         }
         if f!=Firmware::Unknown { rx.firmware=f; }
