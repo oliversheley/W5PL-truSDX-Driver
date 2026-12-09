@@ -46,6 +46,25 @@ struct EngineStatus: Decodable {
     var tciLoops: UInt64?
     var tciText: UInt64?
     var tciBinary: UInt64?
+    // nG health checks (engine 0.5)
+    var firmware: String?
+    var firmwareTxBlock: String?
+    var rxRestarts: UInt64?
+    var radioUpS: UInt64?
+    var warmingUp: Bool?
+    var driftHzMin: Double?
+    var driftN: Int?
+    var txPitchHz: Double?
+    var txPitchMaxHz: Double?
+    var txClipPct: Double?
+    var txWarnings: [String]?
+    var radioRefused: String?
+    var port: String?
+    var driverWarning: String?
+    var volume: Int?
+    var agc: Int?
+    var rigctldPort: Int?
+    var rigctldClients: Int?
 }
 
 struct ClockMsg: Decodable { var server: String; var ok: Bool; var offsetMs: Double?; var rttMs: Double?; var error: String?; var answered: Int?; var asked: Int? }
@@ -336,7 +355,7 @@ final class Engine {
     static let bins = 512
     static let rowsShown = 300
     static let spanHz = 3906.25
-    static let version = "0.4.0"
+    static let version = "0.5.0"
 
     // Persisted settings
     var simulate: Bool { didSet { save() } }
@@ -377,6 +396,11 @@ final class Engine {
     var qrzAuto: Bool { didSet { save() } }
     var fieldMode: Int { didSet { save(); applyFieldMode() } }   // 0 auto (on battery), 1 on, 2 off
     var timeServer: String { didSet { save() } }
+    var rigctldEnabled: Bool { didSet { save() } }
+    var rigctldPort: Int { didSet { save() } }
+    /// Receive AGC (0 off, 1 on, 2 DIGI) and volume (0-31) chosen in the app; -1 leaves the radio's own setting.
+    var agcMode: Int { didSet { save() } }
+    var rxVolume: Int { didSet { save() } }
 
     // Session state
     var tab: Tab = .operate
@@ -461,8 +485,8 @@ final class Engine {
         func b(_ k: String, _ v: Bool) -> Bool { d.object(forKey: k) as? Bool ?? v }
         func i(_ k: String, _ v: Int) -> Int { d.object(forKey: k) as? Int ?? v }
         func f(_ k: String, _ v: Double) -> Double { d.object(forKey: k) as? Double ?? v }
-        simulate = b("simulate", true); port = d.string(forKey: "port") ?? ""
-        dialHz = i("dialHz", 14_074_000); rxRate = i("rxRate", 7812); strict = b("strict", true); listenPort = i("listenPort", 50001)
+        simulate = b("simulate", true); port = { let p = d.string(forKey: "port") ?? ""; return p.isEmpty ? "auto" : p }()
+        dialHz = i("dialHz", 14_074_000); rxRate = i("rxRate", 7812); strict = true;   // nG only: strict US framing listenPort = i("listenPort", 50001)
         txEnabled = b("txEnabled", false); txMode = TxMode(rawValue: d.string(forKey: "txMode") ?? "") ?? .segments; license = LicenseClass(rawValue: d.string(forKey: "license") ?? "") ?? .extra; maxTx = i("maxTx", 150)
         wsjtxEnabled = b("wsjtxEnabled", true); wsjtxPort = i("wsjtxPort", 2237)
         myCall = d.string(forKey: "myCall") ?? ""; myGrid = d.string(forKey: "myGrid") ?? ""
@@ -476,6 +500,8 @@ final class Engine {
         lookupEnabled = b("lookupEnabled", true); qrzAuto = b("qrzAuto", false); fieldMode = i("fieldMode", 0)
         // Open NTP Pool by default; earlier builds defaulted to Apple's server, so move those over too.
         timeServer = { let t = d.string(forKey: "timeServer") ?? ""; return t.isEmpty || t == "time.apple.com" ? "pool.ntp.org" : t }()
+        rigctldEnabled = b("rigctldEnabled", true); rigctldPort = i("rigctldPort", 4532)
+        agcMode = i("agcMode", -1); rxVolume = i("rxVolume", -1)
         loading = false
         onBattery = Power.onBattery
         loadQsos()
@@ -505,6 +531,7 @@ final class Engine {
         d.set(notifyCalls, forKey: "notifyCalls"); d.set(pskEnabled, forKey: "pskEnabled"); d.set(solarEnabled, forKey: "solarEnabled")
         d.set(lookupEnabled, forKey: "lookupEnabled"); d.set(qrzAuto, forKey: "qrzAuto"); d.set(fieldMode, forKey: "fieldMode")
         d.set(timeServer, forKey: "timeServer")
+        d.set(rigctldEnabled, forKey: "rigctldEnabled"); d.set(rigctldPort, forKey: "rigctldPort"); d.set(agcMode, forKey: "agcMode"); d.set(rxVolume, forKey: "rxVolume")
     }
 
     // MARK: derived state
@@ -547,6 +574,7 @@ final class Engine {
         if !(1...65535).contains(listenPort) { return "TCI port must be 1 to 65535" }
         if wsjtxEnabled && (!(1...65535).contains(wsjtxPort) || wsjtxPort == listenPort) { return "WSJT-X UDP port must be 1 to 65535 and differ from TCI" }
         if !simulate && port.isEmpty { return "Choose the radio's serial device in Settings" }
+        if rigctldEnabled && (!(1...65535).contains(rigctldPort) || rigctldPort == listenPort || (wsjtxEnabled && rigctldPort == wsjtxPort)) { return "Hamlib port must be 1 to 65535 and differ from the TCI and WSJT-X ports" }
         if txEnabled && !(1...300).contains(maxTx) { return "Maximum transmission must be 1 to 300 s" }
         if captureEnabled && simulate { return "Capture records a physical radio" }
         if captureEnabled && captureURL == nil { return "Choose where to save the capture" }
@@ -558,7 +586,7 @@ final class Engine {
         var a = ["--app", "--listen", String(listenPort), "--dial-hz", String(dialHz), "--rx-rate", String(rxRate)]
         if wsjtxEnabled { a += ["--wsjtx-udp", String(wsjtxPort)] }
         if simulate { a.append("--simulate") } else { a += ["--port", port] }
-        if !strict { a.append("--legacy") }
+        if rigctldEnabled { a += ["--rigctld", String(rigctldPort)] }
         if captureEnabled, !simulate, let url = captureURL { a += ["--capture", url.path] }
         if txEnabled {
             a.append("--tx")
@@ -629,6 +657,29 @@ final class Engine {
     private func send(_ line: String) {
         guard let h = input?.fileHandleForWriting else { flash("Start the engine first"); return }
         h.write(Data((line + "\n").utf8))
+    }
+
+    /// nG receive controls. Applied now if the engine runs, and again each time the radio connects (it forgets them on reset).
+    func setAGC(_ mode: Int) {
+        agcMode = mode
+        if running, mode >= 0 { send("AGC " + ["off", "on", "digi"][min(mode, 2)]) }
+    }
+    func setVolume(_ v: Int) {
+        rxVolume = max(-1, min(31, v))
+        if running, rxVolume >= 0 { send("VOLUME \(rxVolume)") }
+    }
+    private func applyRadioControls() {
+        if agcMode >= 0 { send("AGC " + ["off", "on", "digi"][min(agcMode, 2)]) }
+        if rxVolume >= 0 { send("VOLUME \(rxVolume)") }
+    }
+    /// The radio's firmware as measured by the engine: nG, 2.00x, checking, or unknown.
+    var firmware: String? { phase == .running ? status?.firmware : nil }
+    /// Problems with the last (or current) transmission that the operator can fix.
+    var txWarnings: [String] { phase == .running ? (status?.txWarnings ?? []) : [] }
+    /// WSJT-X's TX offset is above what nG passes cleanly (about 2.1 kHz; FT8 is 50 Hz wide).
+    var txOffsetTooHigh: Int? {
+        guard wsjtxLive, let df = wsjtx?.txDf, df > 2000, ["FT8", "FT4", "JS8"].contains(wsjtx?.mode ?? "") else { return nil }
+        return df
     }
 
     func tune(_ hz: UInt64) {
@@ -838,6 +889,12 @@ final class Engine {
         if let r = s.txRefused, r != old?.txRefused { flash("TX refused: \(r)") }
         if old?.reconnecting != true && s.reconnecting { note("Radio connection lost; waiting for it to return", .warning); flash("Radio disconnected: waiting for it to return (receive only)") }
         if let o = old, s.reconnects > o.reconnects { note("Radio reconnected", .app); flash("Radio reconnected") }
+        if !(old?.connected ?? false) && s.connected { applyRadioControls() }
+        if let f = s.firmware, f != old?.firmware, f != "checking" { note("Radio firmware: \(f) (from its receive sample rate)", s.firmwareTxBlock == nil ? .app : .error) }
+        if let r = s.radioRefused, r != old?.radioRefused { note("Radio refused to transmit: \(r)", .error); flash("The radio did not transmit: check SWR, ID and supply") }
+        if let w = s.driverWarning, w != old?.driverWarning { note(w, .warning) }
+        if let n = s.rxRestarts, n > (old?.rxRestarts ?? 0) { note("Receive audio stalled; the stream was restarted (\(n) so far)", .warning) }
+        if old?.txKeyed == true && !s.txKeyed { for w in s.txWarnings ?? [] { note("TX check: \(w)", .warning) }; if let w = s.txWarnings?.first { flash(w) } }
     }
 
     private func updateRates(_ s: EngineStatus) {

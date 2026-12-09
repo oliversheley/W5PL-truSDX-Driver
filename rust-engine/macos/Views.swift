@@ -424,6 +424,7 @@ struct TopBar: View {
             }
             Spacer(minLength: 10)
             connection
+            firmwarePill
             station
             Button { e.running ? e.stop() : e.start() } label: {
                 Label(e.running ? "Stop" : "Start", systemImage: e.running ? "stop.fill" : "play.fill").frame(width: 66)
@@ -459,6 +460,16 @@ struct TopBar: View {
         .buttonStyle(.plain)
         .help("Your callsign, grid and licence class")
         .popover(isPresented: $e.stationEditing, arrowEdge: .bottom) { StationEditor(e: e) }
+    }
+    /// Radio firmware measured from its receive sample rate (BierWave transmits on nG only).
+    @ViewBuilder var firmwarePill: some View {
+        if let f = e.firmware {
+            switch f {
+            case "nG": Pill(text: "nG", color: Theme.green).help("Firmware nG, measured from the radio's 7812.5 Hz receive rate")
+            case "checking": Pill(text: "nG?", color: Theme.text2).help("Measuring the receive rate (30 s) to confirm nG firmware")
+            default: Pill(text: f, color: Theme.red).help(e.status?.firmwareTxBlock ?? "Not nG firmware: transmit is off")
+            }
+        }
     }
     @ViewBuilder var connection: some View {
         switch e.phase {
@@ -499,6 +510,11 @@ struct AlertStrip: View {
             if e.lockedOut { return ("lock.fill", "Transmit locked out after a safety trip (\(e.status?.txFault ?? "fault")). Check the radio, then restart the engine.", Theme.red) }
             if e.status?.reconnecting == true { return ("cable.connector.slash", "Radio disconnected. Waiting for it to return; it will resume receiving only.", Theme.amber) }
             if e.stale { return ("questionmark.circle.fill", "No status from the engine for over 4 seconds. Check the radio.", Theme.amber) }
+            if let b = e.status?.firmwareTxBlock, e.policy != "receive_only" { return ("cpu", "Transmit is off: \(b).", Theme.red) }
+            if let r = e.status?.radioRefused { return ("exclamationmark.triangle.fill", "Last transmission: \(r)", Theme.amber) }
+            if let w = e.txWarnings.first { return ("waveform.badge.exclamationmark", "Last transmission: \(w)", Theme.amber) }
+            if let df = e.txOffsetTooHigh, e.policy != "receive_only" { return ("arrow.up.and.down.text.horizontal", "WSJT-X's TX offset is \(df) Hz. The nG filter rolls off above about 2100 Hz and passes nothing above 2404 Hz: set the TX offset to 2000 Hz or lower.", Theme.amber) }
+            if let w = e.status?.driverWarning { return ("cable.connector.slash", w, Theme.amber) }
         }
         if let o = e.clockOffsetMs, abs(o) > 1000 {
             return ("clock.badge.exclamationmark", String(format: "This Mac's clock is %.1f s off UTC. FT8 needs under 1 s: System Settings → General → Date & Time.", abs(o) / 1000), Theme.amber)
@@ -557,7 +573,7 @@ struct StatusBar: View {
                 Text(radioText).font(.system(size: 12, weight: .semibold)).foregroundStyle(e.receiving ? Theme.green : Theme.text2)
             }
             sep
-            Label(e.simulate ? "simulated radio" : (e.port.isEmpty ? "no device" : e.port), systemImage: "cable.connector")
+            Label(e.simulate ? "simulated radio" : (e.status?.port ?? (e.port == "auto" ? "automatic" : (e.port.isEmpty ? "no device" : e.port))), systemImage: "cable.connector")
                 .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2).lineLimit(1)
             sep
             Label("SNR (avg): " + (avgSNR.map { String(format: "%+.0f dB", $0) } ?? "—"), systemImage: "chart.bar.fill").font(.system(size: 12))
@@ -571,6 +587,10 @@ struct StatusBar: View {
             sep
             Label("CPU " + (e.cpu.map { String(format: "%.1f%%", $0) } ?? "—"), systemImage: "cpu").font(.system(size: 12))
             if e.fieldActive { sep; Label("Field mode", systemImage: "leaf.fill").font(.system(size: 12)).foregroundStyle(Theme.green) }
+            if e.phase == .running, e.status?.warmingUp == true, e.status?.simulated == false, let up = e.status?.radioUpS {
+                sep; Label("Warming up · \(max(1, (900 - Int(up)) / 60)) min", systemImage: "thermometer.medium").font(.system(size: 12)).foregroundStyle(Theme.amber)
+                    .help("The radio was reset when the port opened. Its crystal drifts for about 15 minutes while it warms up; decodes may slide a few hertz.")
+            }
             Spacer()
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
                 Text(Self.utcTime.string(from: ctx.date) + " UTC").font(.system(size: 12.5, weight: .medium).monospacedDigit())
@@ -715,6 +735,12 @@ struct TransmitCard: View {
                 Text(e.txMode == .anyFrequency ? "ANY (operator)" : "\(e.license.short) data segments").font(.system(size: 12, weight: .medium))
                     .foregroundStyle(e.txMode == .anyFrequency ? Theme.red : Theme.text2)
             }
+            if let p = e.status?.txPitchMaxHz {
+                let clip = e.status?.txClipPct ?? 0
+                Text(String(format: "Last over: tone up to %.0f Hz · clipping %.1f%%", p, clip))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(p > 2050 || clip > 0.1 ? Theme.amber : Theme.text2)
+            }
             if e.running { Text("Stop the engine to change transmit settings.").font(.system(size: 10.5)).foregroundStyle(Theme.text3) }
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -739,6 +765,20 @@ struct AudioCard: View {
                     .help("Play the radio's receive audio on this Mac")
                 Slider(value: $e.monitorVolume, in: 0...1).controlSize(.mini).disabled(!e.monitorOn)
             }
+            HStack(spacing: 8) {
+                Text("AGC").font(.system(size: 11)).foregroundStyle(Theme.text2).frame(width: 30, alignment: .leading)
+                Picker("", selection: Binding(get: { e.agcMode }, set: { e.setAGC($0) })) {
+                    Text("Radio").tag(-1); Text("Off").tag(0); Text("On").tag(1); Text("DIGI").tag(2)
+                }
+                .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+                .help("nG receive AGC (GT command). DIGI suits FT8 and WSPR. “Radio” leaves the radio's own setting.")
+            }
+            HStack(spacing: 8) {
+                Text("Vol").font(.system(size: 11)).foregroundStyle(Theme.text2).frame(width: 30, alignment: .leading)
+                Slider(value: Binding(get: { Double(max(e.rxVolume, 0)) }, set: { e.setVolume(Int($0.rounded())) }), in: 0...31, step: 1).controlSize(.mini)
+                Text(e.rxVolume < 0 ? "radio" : "\(e.rxVolume)").font(.system(size: 10.5).monospacedDigit()).foregroundStyle(Theme.text2).frame(width: 36, alignment: .trailing)
+            }
+            .help("Radio receive volume (AG0, 0 to 31). It sets the level of the audio the engine receives as well as the speaker.")
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -1360,6 +1400,22 @@ struct PSKPanel: View {
                     stat("Stations", "\(Set(e.spots.map(\.receiver)).count)")
                     stat("Best DX", e.bestSpotKm.map { String(format: "%.0f km", $0) } ?? "—")
                 }
+                if !heardBy.isEmpty {
+                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
+                        GridRow { Text("Heard by"); Text("Distance"); Text("SNR"); Text("Band"); Text("Ago") }
+                            .font(.system(size: 10.5)).foregroundStyle(Theme.text3)
+                        ForEach(heardBy, id: \.receiver) { r in
+                            GridRow {
+                                Text(verbatim: r.receiver).font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                Text(Maidenhead.distanceKm(e.myGrid, String(r.locator.prefix(6))).map { String(format: "%.0f km", $0) } ?? r.locator)
+                                Text(r.snr.map { String(format: "%+d dB", $0) } ?? "—")
+                                Text(Band.of(r.frequency)?.name ?? String(format: "%.3f", Double(r.frequency) / 1e6))
+                                Text(ago(r.time))
+                            }
+                            .font(.system(size: 11.5).monospacedDigit())
+                        }
+                    }
+                }
                 if let err = e.spotsError { Text(err).font(.system(size: 11)).foregroundStyle(Theme.amber) }
                 Text("Updated " + (e.spotsUpdated.map { StatusBar.utcTime.string(from: $0) + " UTC" } ?? "—") + " · refreshes every 5 min").font(.system(size: 10.5)).foregroundStyle(Theme.text3)
             }
@@ -1367,6 +1423,17 @@ struct PSKPanel: View {
         .fixedSize(horizontal: false, vertical: true)
     }
     func stat(_ k: String, _ v: String) -> some View { VStack(alignment: .leading, spacing: 1) { Text(k).font(.system(size: 10.5)).foregroundStyle(Theme.text2); Text(v).font(.system(size: 16, weight: .semibold).monospacedDigit()) } }
+    /// The farthest stations that reported you (latest report from each), up to eight.
+    var heardBy: [Spot] {
+        var latest: [String: Spot] = [:]
+        for s in e.spots where (latest[s.receiver]?.time ?? .min) < s.time { latest[s.receiver] = s }
+        let km = { (s: Spot) in Maidenhead.distanceKm(e.myGrid, String(s.locator.prefix(6))) ?? -1 }
+        return Array(latest.values.sorted { km($0) > km($1) }.prefix(8))
+    }
+    func ago(_ t: Int) -> String {
+        let m = max(0, Int(Date().timeIntervalSince1970) - t) / 60
+        return m < 60 ? "\(m) min" : "\(m / 60) h"
+    }
 }
 
 // MARK: - Logbook
@@ -1472,6 +1539,12 @@ struct ToolsTab: View {
                             GridRow { kv("Reconnects", "\(s.reconnects)"); kv("TX state", s.txState) }
                             GridRow { kv("TX sent", "\(s.txSentBytes) B"); kv("Underrun / dropped", "\(s.txUnderrunBytes) / \(s.txDroppedBytes)") }
                             GridRow { kv("TCI loop passes", "\(s.tciLoops ?? 0)"); kv("TCI msgs text / binary", "\(s.tciText ?? 0) / \(s.tciBinary ?? 0)") }
+                            GridRow { kv("Firmware", s.firmware ?? "—"); kv("RX stream restarts", "\(s.rxRestarts ?? 0)") }
+                            GridRow { kv("Radio up", s.radioUpS.map { "\($0 / 60) min" + (s.warmingUp == true ? " (warming)" : "") } ?? "—")
+                                      kv("Drift", s.driftHzMin.map { String(format: "%+.2f Hz/min (%ld)", $0, s.driftN ?? 0) } ?? "needs decodes") }
+                            GridRow { kv("TX tone (max)", s.txPitchMaxHz.map { String(format: "%.0f Hz", $0) } ?? "—"); kv("TX clipping", s.txClipPct.map { String(format: "%.2f%%", $0) } ?? "—") }
+                            GridRow { kv("Serial port", s.port ?? (s.simulated ? "simulated" : "—")); kv("Hamlib clients", s.rigctldPort.map { "\(s.rigctldClients ?? 0) on :\($0)" } ?? "off") }
+                            GridRow { kv("Radio AGC / volume", (s.agc.map { ["off", "on", "DIGI"][min($0, 2)] } ?? "radio") + " / " + (s.volume.map(String.init) ?? "radio")); kv("Refused by radio", s.radioRefused == nil ? "no" : "yes") }
                             GridRow { kv("Engine CPU / memory", String(format: "%.1f%% / %.1f MB", e.cpu ?? 0, e.memMB ?? 0)); kv("App memory", String(format: "%.0f MB", e.appMemMB ?? 0)) }
                         }
                         .font(.system(size: 12).monospacedDigit())
@@ -1537,17 +1610,16 @@ struct SettingsTab: View {
                             GridRow {
                                 Text("Serial device").foregroundStyle(Theme.text2)
                                 HStack {
-                                    Picker("", selection: $e.port) { Text("Choose…").tag(""); ForEach(portChoices, id: \.self) { Text($0).tag($0) } }.labelsHidden()
+                                    Picker("", selection: $e.port) { Text("Automatic (find the (tr)uSDX)").tag("auto"); ForEach(portChoices, id: \.self) { Text($0).tag($0) } }.labelsHidden()
                                     Button { e.refreshPorts() } label: { Image(systemName: "arrow.clockwise") }.help("Rescan")
                                 }
                                 .disabled(e.simulate)
                             }
                             GridRow { Text("Start dial").foregroundStyle(Theme.text2); HStack { TextField("", value: $e.dialHz, format: .number.grouping(.never)).frame(width: 110); Text("Hz").foregroundStyle(Theme.text2) } }
                             GridRow { Text("RX sample rate").foregroundStyle(Theme.text2); HStack { TextField("", value: $e.rxRate, format: .number.grouping(.never)).frame(width: 70); Text("Hz (nG: 7812)").foregroundStyle(Theme.text2) } }
-                            GridRow { Text("Framing").foregroundStyle(Theme.text2); Toggle("Strict US framing", isOn: $e.strict).toggleStyle(.checkbox) }
                         }
                         .disabled(e.running)
-                        note("Opening the port resets the radio (DTR is wired to its reset). If the cable drops, the engine waits for the radio and resumes receiving only. If one CH340 shows two devices, use cu.wchusbserial.")
+                        note("Opening the port resets the radio (DTR is wired to its reset). If the cable drops, the engine waits for the radio and resumes receiving only. Automatic picks the radio's CH340 USB chip. Use Apple's built-in driver (port named usbserial); WCH's own driver (wchusbserial) is a known cause of dropped CAT and audio. BierWave supports nG firmware; it measures the firmware from the receive rate and keeps transmit off on anything else.")
                     }
                     Panel(title: "Transmit", icon: "dot.radiowaves.up.forward", iconColor: Theme.amber) {
                         VStack(alignment: .leading, spacing: 9) {
@@ -1584,9 +1656,17 @@ struct SettingsTab: View {
                                 }
                                 .disabled(e.running)
                             }
+                            GridRow {
+                                Text("Hamlib (rigctld)").foregroundStyle(Theme.text2)
+                                HStack {
+                                    Toggle("Serve on 127.0.0.1 port", isOn: $e.rigctldEnabled).toggleStyle(.checkbox)
+                                    TextField("", value: $e.rigctldPort, format: .number.grouping(.never)).frame(width: 70)
+                                }
+                                .disabled(e.running)
+                            }
                             GridRow { Text("Time server").foregroundStyle(Theme.text2); HStack { TextField("pool.ntp.org", text: $e.timeServer).frame(width: 200); Button("Default") { e.timeServer = "pool.ntp.org" }.disabled(e.timeServer == "pool.ntp.org") } }
                         }
-                        note("WSJT-X: Settings → Radio: Rig “TCI Client”, Network Server 127.0.0.1:\(e.status?.tciPort ?? e.listenPort). Settings → Reporting: UDP Server 127.0.0.1, port \(e.wsjtxPort), tick Accept UDP requests. Only one program can use the UDP port at a time. Time: the open NTP Pool (four servers per check, median offset); a regional zone like us.pool.ntp.org or a list of servers also works.")
+                        note("WSJT-X: Settings → Radio: Rig “TCI Client”, Network Server 127.0.0.1:\(e.status?.tciPort ?? e.listenPort). Settings → Reporting: UDP Server 127.0.0.1, port \(e.wsjtxPort), tick Accept UDP requests. Only one program can use the UDP port at a time. Loggers, JS8Call and other Hamlib programs: Rig “Hamlib NET rigctl” (model 2) at 127.0.0.1:\(e.rigctldPort). They can read and set the frequency; keying stays with WSJT-X over TCI. Time: the open NTP Pool (four servers per check, median offset); a regional zone like us.pool.ntp.org or a list of servers also works.")
                     }
                 }
                 .frame(width: 600)
@@ -1644,7 +1724,7 @@ struct SettingsTab: View {
             Text("The engine will key the radio wherever it is tuned, with no band, segment or mode check. You accept responsibility, as control operator, for every emission.")
         }
     }
-    var portChoices: [String] { var p = e.ports; if !e.port.isEmpty && !p.contains(e.port) { p.insert(e.port, at: 0) }; return p }
+    var portChoices: [String] { var p = e.ports; if !e.port.isEmpty && e.port != "auto" && !p.contains(e.port) { p.insert(e.port, at: 0) }; return p }
     var modeBinding: Binding<TxMode> {
         Binding(get: { e.txMode }, set: { new in if new == .anyFrequency && e.txMode != .anyFrequency { e.confirmAnyFrequency = true } else { e.txMode = new } })
     }
