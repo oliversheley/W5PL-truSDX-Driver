@@ -154,6 +154,8 @@ impl TxPacer {
     /// buffer never holds more than the usual lead (it discards surplus, and the un-key command must not be lost),
     /// then `;RX;;UA2;`.
     pub fn begin_unkey(&mut self) { if self.end_at.is_none() { self.end_at=Some(self.written+bytes_for(TAIL_MS)); } }
+    /// True once un-keying has begun (the tail is being sent).
+    pub fn unkeying(&self)->bool { self.end_at.is_some() }
     /// True once the tail and the un-key command have been returned by pump.
     pub fn finished(&self)->bool { self.finished }
     pub fn pump(&mut self,now:Duration,queue:&mut VecDeque<u8>)->Vec<u8> {
@@ -336,6 +338,11 @@ mod tests {
         let tail=&all[..all.len()-9]; let silence=tail.iter().rev().take_while(|&&b|b==0x80).count();
         assert_eq!(silence as u64,bytes_for(TAIL_MS));
         assert!(p.pump(ms(t+100),&mut q).is_empty());
+    }
+    #[test] fn pacer_reports_unkeying_once_begun() {
+        let (mut p,_)=TxPacer::key(ms(0)); let mut q=VecDeque::new();
+        assert!(!p.unkeying()); p.pump(ms(10),&mut q);
+        p.begin_unkey(); assert!(p.unkeying()); p.begin_unkey(); assert!(p.unkeying());
     }
     #[test] fn unkey_sequence() {
         let u=unkey_bytes(b"UA2;");

@@ -526,10 +526,11 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
     }
     let client=rx.tx.client;
     let fault=rx.tx.safety.watchdog(now,client);
-    if let Some(f)=fault {
+    let p=pacer.as_mut().unwrap();
+    // The watchdog keeps reporting the fault until the tail is out; say so once.
+    if let (Some(f),false)=(fault,p.unkeying()) {
         eprintln!("WARNING: transmit stopped ({f:?}). TX is locked out until the engine is restarted; check the radio is receiving.");
     }
-    let p=pacer.as_mut().unwrap();
     if fault.is_some() || request==Some(false) { p.begin_unkey(); rx.tx.queue.clear(); }
     let bytes=p.pump(now,&mut rx.tx.queue);
     if p.finished() {
