@@ -448,7 +448,7 @@ struct TopBar: View {
                 else {
                     Text(verbatim: call).font(.system(size: 12.5, weight: .semibold, design: .monospaced)).lineLimit(1).fixedSize()
                     if !grid.isEmpty { Text(verbatim: String(grid.prefix(6)).uppercased()).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2) }
-                    Text(e.license.short).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Theme.text3)
+                    Text(e.license.short).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Theme.text3).lineLimit(1).fixedSize()
                 }
             }
             .font(.system(size: 12, weight: .medium))
