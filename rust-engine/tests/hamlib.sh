@@ -9,6 +9,7 @@ ENGINE=${ENGINE:-target/release/bierwave-engine}
 PORT=${PORT:-14532}
 command -v rigctl >/dev/null || { echo "rigctl not installed; skipping"; exit 0; }
 rigctl --version | head -1
+t0=$(date +%s); rigctl -m 1 f >/dev/null 2>&1; echo "baseline: one call to Hamlib's own dummy rig took $(( $(date +%s) - t0 )) s"
 "$ENGINE" --simulate --dial-hz 14074000 --listen 50199 --rigctld "$PORT" --tx --license extra --seconds 90 >/tmp/hamlib-engine.log 2>&1 &
 pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT
