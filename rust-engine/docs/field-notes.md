@@ -127,3 +127,13 @@ of your choice) and real mouse clicks, against the simulated radio:
 8. Auto-select the CH340 port, and warn if the WCH driver is installed.
 9. A Hamlib (rigctld) compatible port for JS8Call, fldigi and loggers.
 10. PSK Reporter / WSPRnet spot view for "where did my signal go".
+
+## First transmit on the radio (2026-12-09, dummy load)
+
+WSJT-X Tune on 14.074 MHz + 1500 Hz exposed a TCI transmit bug: we asked for 960 in the TX_CHRONO `length`
+word as stereo frames, but WSJT-X/JTDX treat `length` as floats over both channels. They fill 960 floats
+(480 frames) and send a 1920-float buffer whose second half is uninitialised memory. Result: "non-finite
+sample" rejections, 111 k underrun bytes, 10.8 % clipping and a tone of 910 Hz (the 1180 Hz seen on the
+simulator had the same cause). Fixed in 20a9694 (request 2 x frames, read only `length` floats). Retest:
+tone 1500 Hz, clipping 0.00 %, underrun 55 bytes (lead-in only), 33 790 bytes sent in about 7 s
+(4 808 B/s expected), receive resumed after un-key.
