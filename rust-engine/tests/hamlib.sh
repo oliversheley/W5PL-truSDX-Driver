@@ -9,7 +9,7 @@ ENGINE=${ENGINE:-target/release/bierwave-engine}
 PORT=${PORT:-14532}
 command -v rigctl >/dev/null || { echo "rigctl not installed; skipping"; exit 0; }
 rigctl --version | head -1
-"$ENGINE" --simulate --dial-hz 14074000 --listen 50199 --rigctld "$PORT" --tx --license extra --seconds 12 >/tmp/hamlib-engine.log 2>&1 &
+"$ENGINE" --simulate --dial-hz 14074000 --listen 50199 --rigctld "$PORT" --tx --license extra --seconds 90 >/tmp/hamlib-engine.log 2>&1 &
 pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT
 for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.1; done
@@ -18,6 +18,7 @@ out() { rigctl -m 2 -r 127.0.0.1:$PORT "$@" 2>/dev/null; true; }        # stdout
 all() { rigctl -m 2 -r 127.0.0.1:$PORT "$@" 2>&1; true; }               # stdout and stderr
 check() { local what=$1 got=$2 want=$3; if [ "$got" = "$want" ]; then echo "ok   $what"; else echo "FAIL $what: got '$got', want '$want'"; failed=1; fi; }
 
+start=$(date +%s)
 check "get_freq" "$(out f)" 14074000
 out F 7074000 >/dev/null; sleep 0.3
 check "set_freq" "$(out f)" 7074000
@@ -28,7 +29,8 @@ lsb=$(all M LSB 2400)
 m=$(out m | head -1); check "LSB refused (mode stays USB)" "$m" USB; [ "$m" = USB ] || echo "  rigctl said: $lsb"
 all M PKTUSB 2400 >/dev/null
 check "mode is per client (a new client starts at USB)" "$(out m | head -1)" USB
-wait $pid 2>/dev/null
+kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null
+echo "checks took $(( $(date +%s) - start )) s"
 last=$(grep "tx_count=" /tmp/hamlib-engine.log | tail -1)
 case "$last" in *"tx_count=0 "*) echo "ok   never keyed";; *) echo "FAIL keyed or no status: $last"; failed=1;; esac
 if [ $failed -ne 0 ]; then echo "--- engine log"; cat /tmp/hamlib-engine.log; exit 1; fi
