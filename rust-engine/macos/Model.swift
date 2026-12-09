@@ -898,7 +898,8 @@ final class Engine {
         if let r = s.txRefused, r != old?.txRefused { flash("TX refused: \(r)") }
         if old?.reconnecting != true && s.reconnecting { note("Radio connection lost; waiting for it to return", .warning); flash("Radio disconnected: waiting for it to return (receive only)") }
         if let o = old, s.reconnects > o.reconnects { note("Radio reconnected", .app); flash("Radio reconnected") }
-        if !(old?.connected ?? false) && s.connected { applyRadioControls() }
+        // The radio forgets these on every reset (each port open); a reconnect can be quicker than one status line.
+        if (!(old?.connected ?? false) && s.connected) || s.reconnects > (old?.reconnects ?? s.reconnects) { applyRadioControls() }
         if let r = s.radioRefused, r != old?.radioRefused { note("Radio refused to transmit: \(r)", .error); flash("The radio did not transmit: check SWR, ID and supply") }
         if let w = s.driverWarning, w != old?.driverWarning { note(w, .warning) }
         if let n = s.rxRestarts, n > (old?.rxRestarts ?? 0) { note("Receive audio stalled; the stream was restarted (\(n) so far)", .warning) }

@@ -32,6 +32,8 @@ struct State {
     unplugged:bool, noise:u64,
     /// Fault injection: a receive stream that stops until `UA0;`, and a radio whose protection refuses to key.
     stalled:bool, refuse_tx:bool,
+    /// Most bytes one read returns (a CH340 delivers small USB packets); 0 for no limit.
+    read_limit:usize,
 }
 
 /// Cloneable handle: one side is the port the engine reads and writes, the other the log tests inspect.
@@ -41,7 +43,7 @@ impl SimRadio {
     pub fn new(hz:u64)->Self {
         Self(Arc::new(Mutex::new(State{log:SimLog{hz,..Default::default()},streaming:false,keyed:false,tx_audio:false,
             cmd:Vec::new(),out:VecDeque::new(),need_marker:false,rx_start:Instant::now(),rx_emitted:0,tone_phase:0.0,
-            tx_first:None,tx_bytes:0,last_level:0.0,last_write:None,unplugged:false,noise:0x9E37_79B9_7F4A_7C15,stalled:false,refuse_tx:false})))
+            tx_first:None,tx_bytes:0,last_level:0.0,last_write:None,unplugged:false,noise:0x9E37_79B9_7F4A_7C15,stalled:false,refuse_tx:false,read_limit:0})))
     }
     pub fn log(&self)->SimLog { self.0.lock().unwrap().log.clone() }
     /// Change the dial as an operator turning the knob would: nothing is sent to the engine.
@@ -53,6 +55,8 @@ impl SimRadio {
     /// Refuse to key, as nG does on high SWR, a missing ID or low supply ("TX BLOCKED"): `TX0;` is ignored and the
     /// radio keeps receiving.
     pub fn refuse_tx(&self) { self.0.lock().unwrap().refuse_tx=true; }
+    /// Deliver at most `n` bytes per read, as USB packets do; replies then straddle reads like on a real radio.
+    pub fn limit_reads(&self,n:usize) { self.0.lock().unwrap().read_limit=n; }
 }
 impl State {
     fn reply(&mut self,r:&[u8]) {
@@ -137,7 +141,7 @@ impl Read for SimRadio {
                     }
                 }
                 if !s.out.is_empty() {
-                    let n=buf.len().min(s.out.len());
+                    let n=buf.len().min(s.out.len()).min(if s.read_limit>0 {s.read_limit} else {usize::MAX});
                     for b in buf.iter_mut().take(n) { *b=s.out.pop_front().unwrap(); }
                     return Ok(n);
                 }

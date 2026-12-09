@@ -4,7 +4,7 @@
 
 /// One serial port as the system lists it: path and USB vendor/product id, if it is a USB device.
 #[derive(Clone,Debug,PartialEq)]
-pub struct Port { pub name:String, pub usb:Option<(u16,u16)> }
+pub struct Port { pub name:String, pub usb:Option<(u16,u16)>, pub serial:Option<String> }
 
 pub const WCH_VENDOR:u16=0x1A86;
 /// CH340/CH341 and the CH9102/CH343 family that some later boards use.
@@ -21,8 +21,9 @@ remove it and use Apple's built-in driver (port named usbserial).";
 pub fn pick(ports:&[Port])->Result<String,String> {
     let mut found:Vec<&Port>=ports.iter().filter(|p|is_ch340(p)).collect();
     if found.is_empty() {
-        // macOS without vendor info (rare): fall back to the names the CH340 gets.
-        found=ports.iter().filter(|p|p.name.contains("usbserial")).collect();
+        // Only ports with no USB vendor information fall back to the CH340's names: an FTDI or other adapter is
+        // also named usbserial on macOS, and opening one asserts DTR, which can key whatever it is wired to.
+        found=ports.iter().filter(|p|p.usb.is_none() && p.name.contains("usbserial")).collect();
     }
     let rank=|p:&Port|(u8::from(!p.name.contains("/cu.")),u8::from(p.name.contains("wchusbserial")),p.name.clone());
     found.sort_by_key(|p|rank(p));
@@ -37,10 +38,33 @@ pub fn pick(ports:&[Port])->Result<String,String> {
     }
 }
 
+/// After a reconnection, the radio found at first: the same USB serial number if it has one, otherwise the same
+/// port name. Never a different device, which `pick` might choose if the radio is still unplugged.
+pub fn find_again(ports:&[Port],first:&Port)->Option<String> {
+    let same=|p:&&Port| match &first.serial {
+        Some(sn)=>p.serial.as_ref()==Some(sn) && p.usb==first.usb,
+        None=>p.name==first.name,
+    };
+    let mut c:Vec<&Port>=ports.iter().filter(same).collect();
+    c.sort_by_key(|p|(u8::from(!p.name.contains("/cu.")),p.name.clone()));
+    c.first().map(|p|p.name.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn p(n:&str,usb:Option<(u16,u16)>)->Port { Port{name:n.into(),usb} }
+    fn p(n:&str,usb:Option<(u16,u16)>)->Port { Port{name:n.into(),usb,serial:None} }
+    #[test] fn never_picks_another_vendors_usbserial() {
+        assert!(pick(&[p("/dev/cu.usbserial-A10K",Some((0x0403,0x6001)))]).is_err(),"FTDI cable");
+    }
+    #[test] fn reconnects_only_to_the_same_radio() {
+        let first=Port{name:"/dev/cu.usbserial-110".into(),usb:Some((0x1A86,0x7523)),serial:None};
+        assert_eq!(find_again(&[p("/dev/cu.usbserial-110",Some((0x1A86,0x7523)))],&first).as_deref(),Some("/dev/cu.usbserial-110"));
+        assert_eq!(find_again(&[p("/dev/cu.usbserial-410",Some((0x1A86,0x7523)))],&first),None,"another CH340 is not the radio");
+        let sn=Port{serial:Some("ABC".into()),..first.clone()};
+        let moved=Port{name:"/dev/cu.usbserial-410".into(),usb:Some((0x1A86,0x7523)),serial:Some("ABC".into())};
+        assert_eq!(find_again(&[moved],&sn).as_deref(),Some("/dev/cu.usbserial-410"),"same serial on another socket");
+    }
     #[test] fn picks_the_ch340_call_out_device() {
         let ports=[p("/dev/tty.Bluetooth-Incoming-Port",None),p("/dev/tty.usbserial-110",Some((0x1A86,0x7523))),p("/dev/cu.usbserial-110",Some((0x1A86,0x7523))),
             p("/dev/cu.usbmodem1",Some((0x2341,0x0043)))];

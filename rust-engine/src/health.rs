@@ -10,9 +10,13 @@ use crate::tx::NG_MAX_AUDIO_HZ;
 /// nG streams receive audio at 20 MHz / 2560 = 7812.5 Hz; the classic 2.00x firmware at 7825 Hz.
 pub const NG_RX_HZ:f64=7812.5;
 pub const CLASSIC_RX_HZ:f64=7825.0;
-/// Seconds of continuous receive audio needed before the rate is trusted. USB arrival jitter (~15 ms at each end of
-/// the window) is then under 1 Hz, and the two families are 12.5 Hz apart.
-pub const FIRMWARE_WINDOW_S:f64=30.0;
+/// Seconds of receive audio needed before the rate is trusted, summed over unbroken stretches of at least
+/// MIN_STRETCH_S (each transmission breaks the stream). The two families are 12.5 Hz apart; a 15 ms timing error at
+/// each end of a 10 s stretch is 0.2%, but over 60 s in total the error is under 2 Hz, inside the 6 Hz guard.
+pub const FIRMWARE_WINDOW_S:f64=60.0;
+pub const MIN_STRETCH_S:f64=10.0;
+/// Largest distance from a family's rate that still counts as that family (half the gap is 6.25 Hz).
+pub const FIRMWARE_TOLERANCE_HZ:f64=6.0;
 
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub enum Firmware {
@@ -29,13 +33,14 @@ impl Firmware {
     pub fn label(self)->String {
         match self { Firmware::Unknown=>"checking".into(), Firmware::Ng=>"nG".into(), Firmware::Classic=>"2.00x".into(), Firmware::Other(r)=>format!("unknown ({r:.1} Hz)") }
     }
-    /// Reason transmit must stay off on this firmware, if any. Unknown is allowed: the check needs 30 s of receive
-    /// audio, and refusing TX before that would make every first over fail.
+    /// Reason transmit must stay off, if any. Transmit waits for the check: a 2.00x radio given nG-paced audio
+    /// would put a starved, garbled signal on the air.
     pub fn tx_block(self)->Option<String> {
         match self {
+            Firmware::Unknown=>Some("the radio's firmware is still being checked from its receive rate (about a minute of receiving after connecting)".into()),
             Firmware::Classic=>Some("the radio runs 2.00x firmware (receive rate 7825 Hz); BierWave transmits on nG firmware only".into()),
-            Firmware::Other(r)=>Some(format!("the radio's receive rate ({r:.1} Hz) matches no known firmware; transmit is off until it is checked")),
-            _=>None,
+            Firmware::Other(r)=>Some(format!("the radio's receive rate ({r:.1} Hz) matches no known firmware (dropped USB data can also cause this); transmit stays off while it is re-measured")),
+            Firmware::Ng=>None,
         }
     }
 }
@@ -43,8 +48,8 @@ impl Firmware {
 pub fn classify(rate:Option<f64>,window_s:f64)->Firmware {
     let Some(r)=rate else { return Firmware::Unknown };
     if window_s<FIRMWARE_WINDOW_S || !r.is_finite() { return Firmware::Unknown; }
-    if (r-NG_RX_HZ).abs()<=4.0 { Firmware::Ng }
-    else if (r-CLASSIC_RX_HZ).abs()<=4.0 { Firmware::Classic }
+    if (r-NG_RX_HZ).abs()<=FIRMWARE_TOLERANCE_HZ { Firmware::Ng }
+    else if (r-CLASSIC_RX_HZ).abs()<=FIRMWARE_TOLERANCE_HZ { Firmware::Classic }
     else { Firmware::Other(r) }
 }
 
@@ -176,12 +181,14 @@ mod tests {
     }
     #[test] fn classifies_firmware_by_rate() {
         assert_eq!(classify(None,60.0),Firmware::Unknown);
-        assert_eq!(classify(Some(7812.4),10.0),Firmware::Unknown);           // too soon to trust
-        assert_eq!(classify(Some(7812.9),31.0),Firmware::Ng);
-        assert_eq!(classify(Some(7811.0),31.0),Firmware::Ng);
-        assert_eq!(classify(Some(7824.2),31.0),Firmware::Classic);
-        assert!(matches!(classify(Some(7900.0),31.0),Firmware::Other(_)));
-        assert!(Firmware::Ng.tx_block().is_none() && Firmware::Unknown.tx_block().is_none());
+        assert_eq!(classify(Some(7812.4),59.0),Firmware::Unknown);           // too soon to trust
+        assert_eq!(classify(Some(7812.9),61.0),Firmware::Ng);
+        assert_eq!(classify(Some(7807.0),61.0),Firmware::Ng);
+        assert_eq!(classify(Some(7824.2),61.0),Firmware::Classic);
+        assert_eq!(classify(Some(7830.5),61.0),Firmware::Classic);
+        assert!(matches!(classify(Some(7818.75),61.0),Firmware::Other(_)));   // exactly between: neither
+        assert!(matches!(classify(Some(7900.0),61.0),Firmware::Other(_)));
+        assert!(Firmware::Ng.tx_block().is_none() && Firmware::Unknown.tx_block().is_some());
         assert!(Firmware::Classic.tx_block().is_some() && Firmware::Other(7900.0).tx_block().is_some());
     }
     #[test] fn measures_pitch_and_warns_above_the_ng_passband() {
