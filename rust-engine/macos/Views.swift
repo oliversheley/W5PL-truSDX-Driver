@@ -1540,7 +1540,7 @@ struct ToolsTab: View {
                             GridRow { kv("TX sent", "\(s.txSentBytes) B"); kv("Underrun / dropped", "\(s.txUnderrunBytes) / \(s.txDroppedBytes)") }
                             GridRow { kv("TCI loop passes", "\(s.tciLoops ?? 0)"); kv("TCI msgs text / binary", "\(s.tciText ?? 0) / \(s.tciBinary ?? 0)") }
                             GridRow { kv("Firmware", s.firmware ?? "—"); kv("RX stream restarts", "\(s.rxRestarts ?? 0)") }
-                            GridRow { kv("Radio up", s.radioUpS.map { "\($0 / 60) min" + (s.warmingUp == true ? " (warming)" : "") } ?? "—")
+                            GridRow { kv("Radio up", s.radioUpS.map { "\($0 / 60) min" + (s.warmingUp == true && !s.simulated ? " (warming)" : "") } ?? "—")
                                       kv("Drift", s.driftHzMin.map { String(format: "%+.2f Hz/min (%ld)", $0, s.driftN ?? 0) } ?? "needs decodes") }
                             GridRow { kv("TX tone (max)", s.txPitchMaxHz.map { String(format: "%.0f Hz", $0) } ?? "—"); kv("TX clipping", s.txClipPct.map { String(format: "%.2f%%", $0) } ?? "—") }
                             GridRow { kv("Serial port", s.port ?? (s.simulated ? "simulated" : "—")); kv("Hamlib clients", s.rigctldPort.map { "\(s.rigctldClients ?? 0) on :\($0)" } ?? "off") }

@@ -466,6 +466,7 @@ final class Engine {
     @ObservationIgnored private var process: Process?
     @ObservationIgnored private var input: Pipe?
     @ObservationIgnored private var pending = Data()
+    @ObservationIgnored private var pendingErr = Data()
     @ObservationIgnored private var lastStatus: TimeInterval?
     @ObservationIgnored private var prevCounters: (uptime: Double, input: UInt64, sent: UInt64)?
     @ObservationIgnored private var activity: NSObjectProtocol?
@@ -604,11 +605,12 @@ final class Engine {
         guard FileManager.default.isExecutableFile(atPath: engineURL.path) else {
             exitNote = "Bundled engine missing"; note("Bundled engine missing at \(engineURL.path)", .error); return
         }
-        let p = Process(); let out = Pipe(); let inp = Pipe()
+        // Separate pipes: the engine's machine lines (stdout) and its log (stderr) must never interleave mid-line.
+        let p = Process(); let out = Pipe(); let err = Pipe(); let inp = Pipe()
         p.executableURL = engineURL
         p.arguments = arguments()
-        p.standardOutput = out; p.standardError = out; p.standardInput = inp
-        pending.removeAll(); lastStatus = nil; status = nil; stale = false; rawStatus = ""; prevCounters = nil
+        p.standardOutput = out; p.standardError = err; p.standardInput = inp
+        pending.removeAll(); pendingErr.removeAll(); lastStatus = nil; status = nil; stale = false; rawStatus = ""; prevCounters = nil
         rows.removeAll(); rowTimes.removeAll(); waterfall = nil; wfContext = nil; trace = []; peak = []; avg = []; accum = []; accumCount = 0
         queueHistory = []; trimHistory = []; rxBps = 0; txBps = 0
         out.fileHandleForReading.readabilityHandler = { [weak self, weak p] handle in
@@ -616,10 +618,16 @@ final class Engine {
             if data.isEmpty { handle.readabilityHandler = nil; return }
             DispatchQueue.main.async { guard let self = self, let p = p, self.process === p else { return }; self.consume(data) }
         }
+        err.fileHandleForReading.readabilityHandler = { [weak self, weak p] handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            DispatchQueue.main.async { guard let self = self, let p = p, self.process === p else { return }; self.consume(data, stderr: true) }
+        }
         p.terminationHandler = { [weak self] finished in
             DispatchQueue.main.async {
                 guard let self = self, self.process === finished else { return }
                 if !self.pending.isEmpty { self.consume(Data([10])) }
+                if !self.pendingErr.isEmpty { self.consume(Data([10]), stderr: true) }
                 self.process = nil; self.input = nil; self.phase = .stopped; self.status = nil; self.stale = false
                 self.cpu = nil; self.memMB = nil; self.monitor.stop()
                 self.endActivity()
@@ -634,12 +642,11 @@ final class Engine {
             note(txEnabled ? "Starting engine with transmit enabled (\(txMode == .anyFrequency ? "any frequency" : "\(license.name) data segments"))..."
                  : "Starting receive engine (\(simulate ? "simulated radio" : port))...", .app)
             if wsjtxEnabled { note("WSJT-X UDP listener on 127.0.0.1:\(wsjtxPort)", .app) }
-            note(strict ? "Strict framing enabled" : "Legacy framing enabled", .app)
             try p.run()
             process = p; input = inp; phase = .starting; exitNote = "Starting"
             beginActivity()
         } catch {
-            out.fileHandleForReading.readabilityHandler = nil
+            out.fileHandleForReading.readabilityHandler = nil; err.fileHandleForReading.readabilityHandler = nil
             exitNote = "Launch failed: \(error.localizedDescription)"; note(exitNote, .error)
         }
     }
@@ -791,14 +798,16 @@ final class Engine {
 
     // MARK: engine output
 
-    private func consume(_ data: Data) {
-        pending.append(data)
-        while let end = pending.firstIndex(of: 10) {
-            let line = String(decoding: pending[pending.startIndex..<end], as: UTF8.self)
-            pending.removeSubrange(pending.startIndex...end)
+    private func consume(_ data: Data, stderr: Bool = false) {
+        var buf = stderr ? pendingErr : pending
+        buf.append(data)
+        while let end = buf.firstIndex(of: 10) {
+            let line = String(decoding: buf[buf.startIndex..<end], as: UTF8.self)
+            buf.removeSubrange(buf.startIndex...end)
             handle(line)
         }
-        if pending.count > 65536 { note(String(decoding: pending, as: UTF8.self), .info); pending.removeAll() }
+        if buf.count > 65536 { note(String(decoding: buf, as: UTF8.self), .info); buf.removeAll() }
+        if stderr { pendingErr = buf } else { pending = buf }
     }
 
     @ObservationIgnored private let decoder: JSONDecoder = { let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase; return d }()
@@ -890,7 +899,6 @@ final class Engine {
         if old?.reconnecting != true && s.reconnecting { note("Radio connection lost; waiting for it to return", .warning); flash("Radio disconnected: waiting for it to return (receive only)") }
         if let o = old, s.reconnects > o.reconnects { note("Radio reconnected", .app); flash("Radio reconnected") }
         if !(old?.connected ?? false) && s.connected { applyRadioControls() }
-        if let f = s.firmware, f != old?.firmware, f != "checking" { note("Radio firmware: \(f) (from its receive sample rate)", s.firmwareTxBlock == nil ? .app : .error) }
         if let r = s.radioRefused, r != old?.radioRefused { note("Radio refused to transmit: \(r)", .error); flash("The radio did not transmit: check SWR, ID and supply") }
         if let w = s.driverWarning, w != old?.driverWarning { note(w, .warning) }
         if let n = s.rxRestarts, n > (old?.rxRestarts ?? 0) { note("Receive audio stalled; the stream was restarted (\(n) so far)", .warning) }

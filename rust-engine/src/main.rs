@@ -6,6 +6,10 @@ use bierwave_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,R
     safety::{Safety,RadioState,Fault},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,sntp,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ},
     health::{self,Firmware,ToneMeter,DriftTracker},rigctl,ports};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
+/// Log lines go to stderr in one write each, so they can never split a line on stdout when both share a pipe.
+macro_rules! eprintln {
+    ($($t:tt)*) => {{ let line=format!("{}\n",format_args!($($t)*)); let _=std::io::Write::write_all(&mut std::io::stderr().lock(),line.as_bytes()); }};
+}
 type Result<T> = std::result::Result<T,Box<dyn Error + Send + Sync>>;
 const BLOCK:usize=960;
 const TUNE_TIMEOUT:Duration=Duration::from_millis(1500);
