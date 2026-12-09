@@ -108,6 +108,9 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
         return Err("--tx needs --license CLASS (checked against its data segments) or --allow-any-frequency".into());
     }
     if o.any_frequency && !o.tx { return Err("--allow-any-frequency only applies with --tx".into()); }
+    // Transmit is written for nG firmware (4807.69 B/s, 0x3B->0x3A). 2.00x firmware plays 11520 Hz and escapes to
+    // 0x3C, so nG-paced audio would be starved and garbled on air. Refuse rather than transmit a bad signal.
+    if o.tx && o.framing==Framing::Legacy { return Err("--tx is nG firmware only; transmit on 2.00x (--legacy) firmware is not supported yet".into()); }
     if o.wsjtx_port.is_some() && !o.app { return Err("--wsjtx-udp needs --app".into()); }
     if o.wsjtx_port==Some(0) || o.wsjtx_port==Some(o.listen) { return Err("invalid WSJT-X UDP port".into()); }
     if !o.tx { o.license=None; }
@@ -897,6 +900,7 @@ mod tests {
     #[test] fn transmit_options() {
         assert!(parse(args(&["--simulate","--dial-hz","7038600","--tx"])).is_err());                       // needs a policy
         assert!(parse(args(&["--simulate","--dial-hz","7038600","--allow-any-frequency"])).is_err());      // only with --tx
+        assert!(parse(args(&["--simulate","--dial-hz","7038600","--legacy","--tx","--license","extra"])).is_err()); // nG only
         let any=parse(args(&["--simulate","--dial-hz","7038600","--tx","--allow-any-frequency"])).unwrap();
         assert!(any.tx && any.any_frequency && any.license.is_none());
         let seg=parse(args(&["--simulate","--dial-hz","7038600","--tx","--license","extra"])).unwrap();

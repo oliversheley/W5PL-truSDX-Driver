@@ -1,0 +1,92 @@
+# BierWave field notes: likely issues, compatibility and feature ideas
+
+Compiled 2026-12-08 from forum and project research before the first radio arrives. Each item says what was reported,
+what BierWave already does about it, and what is still open. Check every item against the real radio; forum reports are
+anecdotal and firmware changes often.
+
+## 1. The big one: which firmware is on the radio
+
+The (tr)uSDX ships with one of two firmware families, and they are not compatible on the wire.
+
+| | nG (DL2MAN "next generation") | 2.00x (classic) |
+|---|---|---|
+| RX audio rate | 7812.5 B/s | 7825 B/s |
+| TX audio rate | 4807.69 B/s (20 MHz / (64 x 65)); faster input is discarded | 11520 B/s, or the arrival rate if sent continuously |
+| TX passband | low-passed below 2404 Hz | wider |
+| `;` escape in audio | 0x3B -> 0x3A | 0x3B -> 0x3C |
+| Level control | `AG0nn;` (00-31), `GTn;` (0 off, 1 on, 2 DIGI), no reply to either | TS-480 subset (`AG0`, etc.) |
+| Serial | ~113,636 baud in practice (115200 nominal, -1.36%) | 115200 since 2.00t |
+
+**BierWave today:** RX works on both (`--legacy` framing for 2.00x; the rate trim absorbs 7825 vs 7812.5). TX is nG only.
+As of this commit, `--tx` together with `--legacy` is refused, so a 2.00x radio cannot be keyed with wrongly paced audio.
+
+**Open:**
+- Detect the family automatically. Candidates are the version on the boot screen, the `ID;` reply, and the escape byte
+  seen in the RX stream (0x3C appears only on 2.00x). The repo's Python driver transmits on 2.00x at 10473 B/s and was
+  tested on air on 2026-11-08, so a 2.00x TX path is possible later.
+- On arrival: read the version on the radio's boot screen before anything else.
+
+## 2. Serial and USB
+
+- **Opening the port resets the radio.** DTR is wired to reset. Hamlib and some apps reopen the port and reboot the radio
+  mid-session. *BierWave:* opens once, holds the port, waits 3 s for boot. Done.
+- **CH340 USB chip:** use Apple's built-in driver. The WCH vendor driver is a common source of trouble on macOS.
+  Port names vary (`tty.usbserial-110`, `-410`, and so on). *BierWave:* lists ports. Feature: auto-pick the CH340 port.
+- **The "US" audio marker can be split across reads.** It crashed other apps' parsers (FT8CN #123). *BierWave:* the parser
+  is incremental and tested byte by byte. Done.
+- **RX stream stalls after TX.** The Mac audio bridge project resets with `UA0`/`UA1` and has a 2 s stall watchdog.
+  *BierWave:* sends `RX;` `UA2;` after TX and retries UA2 a bounded number of times. Open: an RX stall watchdog during
+  long sessions, with the UA reset, shown in Diagnostics.
+- **Don't send CAT queries during TX.** *BierWave:* no tuning or stream restarts while transmitting. Done.
+- **Plain `TX;` keys the microphone, not CAT audio.** Use `TX0;`. *BierWave:* uses `TX0;`. Done.
+- **Cable and RF problems.** A Digirig cable with the mic/key plug inserted broke CAT for one user. Others needed ferrite
+  chokes on USB and the coax. Semi-QSK destabilises CAT on 12 V. Advice for the operator: turn Semi-QSK off, use clip-on
+  ferrites, use a real dummy load for first TX, and keep the coax away from the USB cable.
+- **2.00t was buggy, and 2.00w changed CAT and broke FT8CN.** If the radio is on 2.00x, note the exact letter.
+
+## 3. nG specifics
+
+- **TX blocked by protections:** nG refuses TX for SWR, ID and undervoltage, showing "TX BLOCKED: SWR/ID/U</U>".
+  On USB power only (below 6 V) the current limit is 300 mA, so output is well under 0.5 W.
+  Feature: show "radio refused TX (check SWR or supply)" when keyed but no TX audio is consumed.
+- **BAND menu can show the wrong band after a CAT QSY.** This is cosmetic on the radio, and the dial is still right. *BierWave:*
+  confirms the tune by reading the radio's frequency back. Done.
+- **Firmware fixes worth having:** nG0.244 (no unsolicited output after power-on) and nG0.246 (CAT reply termination).
+  Current version is nG0.256. Feature: warn below 0.246.
+- **TX offset:** nothing above 2404 Hz can be sent, and the filter rolls off around 2.1 kHz. *BierWave:* the README says to keep
+  WSJT-X TX offset at 200-2000 Hz. Open: clamp or warn automatically.
+
+## 4. Audio level and signal quality
+
+- **8-bit audio is easy to overdrive.** Bridge authors warn that a high level splatters. Keep WSJT-X Pwr low, aim for the
+  lowest drive that gives full power, and check on a second receiver (KiwiSDR) if possible.
+- **Frequency drift:** the stock radio uses an uncompensated 27 MHz crystal. Expect drift in the first minutes after power-on
+  and as the PA heats during long FT8 overs. A TCXO upgrade board exists. *BierWave:* the drift trim handles the audio clock, not
+  RF drift. Feature: a "warming up" note for the first 10-15 minutes, and a drift readout from decoded stations' offsets.
+- **Duty cycle:** FT8 runs 50% duty cycle at full carrier, which is hard on the BS170 PA. Keep power modest and watch heat. *BierWave:*
+  has a per-over TX time limit. Feature: an optional cooldown or duty cap.
+
+## 5. WSJT-X and TCI
+
+- **TCI PTT never arrives (open bug here):** WSJT-X 3.0.2 has not sent `trx` to BierWave in tests. Every macOS TCI guide
+  says to set PTT Method to **CAT** with a TCI rig. Check that setting first, then capture WSJT-X's CAT trace.
+- **WSJT-X needs one Retry after an engine restart.** This is WSJT-X behaviour and can't be fixed from our side.
+- **macOS audio note in the WSJT-X guide:** with external audio devices, TX audio can jump to the built-in device after a
+  few overs; 44100 Hz is the suggested workaround. TCI avoids Core Audio entirely, which is one reason to prefer it.
+- **JS8Call-improved** (2.4+, active, Mac builds) does not advertise TCI. JS8 users need Hamlib plus a virtual audio
+  device, or a later TCI release. Feature candidate: a rigctld-compatible port.
+- Other TCI servers drop a PTT-owning client that stops answering keepalives and unkey after about 15 s. *BierWave:* unkeys
+  when the owning client disconnects or the watchdog trips. Done.
+
+## 6. Feature ideas, by value
+
+1. Firmware family detection with a version chip (nG 0.256 / 2.00x), and TX enabled only for a supported family.
+2. 2.00x TX path (11520 Hz pacing, 0x3C escape), validated on a dummy load.
+3. RX stall watchdog with an automatic UA reset, counted in Diagnostics.
+4. TX-offset clamp or warning above 2000 Hz on nG.
+5. "Radio refused TX" detection (SWR, ID, low voltage) with a plain-English hint.
+6. Drive-level helper for `AG0nn`/`GT2` (DIGI) on nG, plus an overdrive warning.
+7. Warm-up and drift indicator.
+8. Auto-select the CH340 port, and warn if the WCH driver is installed.
+9. A Hamlib (rigctld) compatible port for JS8Call, fldigi and loggers.
+10. PSK Reporter / WSPRnet spot view for "where did my signal go".
