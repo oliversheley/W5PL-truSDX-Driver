@@ -1,0 +1,814 @@
+import SwiftUI
+import AppKit
+
+// MARK: - Tuner (expert receive): manual tuning, modes, band sweep and scanner
+//
+// While the Tuner tab is open it owns the radio: the engine refuses to transmit, WSJT-X gets no audio and no dial
+// changes (so it decodes and spots nothing wrong), and Hamlib cannot tune. Leaving the tab sets USB again and
+// tunes back to where WSJT-X was. The radio sends only ~3.9 kHz of audio, so a whole-band picture is built by
+// sweeping: tune, wait for the audio to settle, take a spectrum, move on.
+
+struct TunerMemory: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var name: String
+    var hz: UInt64
+    var mode: String
+}
+
+struct SweepPeak: Hashable {
+    let hz: UInt64
+    let db: Double
+}
+
+struct ScanHit: Identifiable {
+    let id = UUID()
+    let time: Date
+    let hz: UInt64
+    let mode: String
+    let snr: Double
+}
+
+/// Short-wave broadcast bands and other receive-only ranges offered beside the amateur bands.
+struct ListenBand: Identifiable, Hashable {
+    var id: String { name }
+    let name: String
+    let lowHz: UInt64
+    let highHz: UInt64
+    let mode: String
+    static let all: [ListenBand] = [
+        ListenBand(name: "MW", lowHz: 530_000, highHz: 1_700_000, mode: "AM"),
+        ListenBand(name: "49m", lowHz: 5_900_000, highHz: 6_200_000, mode: "AM"),
+        ListenBand(name: "41m", lowHz: 7_200_000, highHz: 7_450_000, mode: "AM"),
+        ListenBand(name: "31m", lowHz: 9_400_000, highHz: 9_900_000, mode: "AM"),
+        ListenBand(name: "25m", lowHz: 11_600_000, highHz: 12_100_000, mode: "AM"),
+        ListenBand(name: "19m", lowHz: 15_100_000, highHz: 15_800_000, mode: "AM"),
+    ]
+}
+
+@Observable
+final class Tuner {
+    @ObservationIgnored weak var e: Engine?
+
+    static let modes = ["USB", "LSB", "CW", "AM", "FM"]
+    static let steps: [UInt64] = [10, 100, 1_000, 5_000, 10_000, 100_000]
+    /// Bands the fitted low-band module filters (80-20 m). Elsewhere the radio still receives, unfiltered and weaker.
+    static let moduleRange: ClosedRange<UInt64> = 3_500_000...14_350_000
+    static let starterMemories: [TunerMemory] = [
+        TunerMemory(name: "WWV", hz: 5_000_000, mode: "AM"),
+        TunerMemory(name: "WWV", hz: 10_000_000, mode: "AM"),
+        TunerMemory(name: "WWV", hz: 15_000_000, mode: "AM"),
+        TunerMemory(name: "CHU Canada", hz: 7_850_000, mode: "USB"),
+        TunerMemory(name: "NCDXF beacons 20 m", hz: 14_100_000, mode: "CW"),
+        TunerMemory(name: "60 m channel 1", hz: 5_330_500, mode: "USB"),
+        TunerMemory(name: "40 m SSB", hz: 7_200_000, mode: "LSB"),
+        TunerMemory(name: "20 m SSB", hz: 14_230_000, mode: "USB"),
+    ]
+
+    // Ownership
+    var active = false
+    var savedHz: UInt64?
+
+    // Tuning
+    var step: UInt64 = 1_000
+    var wantMode = "USB"
+    var entry = ""
+    var entering = false
+
+    // Measurements
+    /// Strongest signal over the noise floor in the 300-2700 Hz passband (dB), from the latest spectrum.
+    var snr: Double?
+    @ObservationIgnored private var collectAfter: Date?
+    @ObservationIgnored private var collected: [[Double]] = []
+
+    // Band sweep
+    var sweep: [Double] = []
+    var sweepLo: UInt64 = 0
+    var sweepColHz: UInt64 = 500
+    var sweeping = false
+    var sweepProgress = 0.0
+    var lastSweep: Date?
+
+    // Scanner
+    enum Kind: Int { case range = 0, memories = 1, band = 2 }
+    var kind: Kind = .range
+    var fromMHz = "14.150"
+    var toMHz = "14.350"
+    var stepKHz = 5.0
+    var dwell = 5.0
+    var squelch = 12.0
+    var scanning = false
+    var paused = false
+    var scanStatus = ""
+    var stoppedOn: UInt64?
+    var hits: [ScanHit] = []
+    var lockouts: Set<UInt64> = []
+    var memories: [TunerMemory] { didSet { saveMemories() } }
+    var memoryName = ""
+    var naming = false
+    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var skipRequested = false
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: "tunerMemories"),
+           let list = try? JSONDecoder().decode([TunerMemory].self, from: data) {
+            memories = list
+        } else {
+            memories = Tuner.starterMemories
+        }
+    }
+    private func saveMemories() {
+        if let data = try? JSONEncoder().encode(memories) { UserDefaults.standard.set(data, forKey: "tunerMemories") }
+    }
+
+    // MARK: Ownership
+
+    func enter() {
+        guard let e = e, !active else { return }
+        if e.transmitting {
+            e.flash("Wait for the transmission to end before opening the Tuner")
+            DispatchQueue.main.async { e.tab = .operate }
+            return
+        }
+        savedHz = e.dial
+        active = true
+        wantMode = e.status?.radioMode ?? "USB"
+        if e.running {
+            e.send("TUNER on")
+            if e.wsjtxLive { e.send("WSJTX_HALT") }
+            e.applyFieldMode()
+            e.note("Tuner has the radio: transmit locked, WSJT-X paused", .app)
+        }
+    }
+
+    func exit() {
+        guard let e = e, active else { return }
+        stopAll()
+        active = false
+        wantMode = "USB"
+        if e.running {
+            e.send("TUNER off")   // the engine sets USB and refuses transmit until the radio confirms it
+            if let hz = savedHz { e.tune(hz) }
+            e.applyFieldMode()
+            e.note("Tuner released the radio: USB, back to \(Tuner.mhz(savedHz ?? e.dial)) MHz", .app)
+        }
+    }
+
+    /// Stop any scan or sweep (engine stopping, tab closing, or the operator pressing Stop).
+    func stopAll() {
+        task?.cancel(); task = nil
+        scanning = false; paused = false; sweeping = false
+        stoppedOn = nil; scanStatus = ""
+        collectAfter = nil; collected = []
+    }
+
+    // MARK: Tuning
+
+    func tune(_ hz: UInt64) {
+        guard let e = e else { return }
+        guard (100_000...30_000_000).contains(hz) else { e.flash("The radio tunes 0.1 to 30 MHz"); return }
+        e.tune(hz)
+    }
+    func nudge(_ steps: Int) {
+        guard let e = e else { return }
+        let d = Int64(e.dial) + Int64(steps) * Int64(step)
+        tune(UInt64(max(100_000, d)))
+    }
+    func setMode(_ m: String) {
+        guard let e = e else { return }
+        guard e.running else { e.flash("Start the engine first"); return }
+        wantMode = m
+        e.send("MODE \(m.lowercased())")
+    }
+    func applyEntry() {
+        entering = false
+        let t = entry.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        guard let v = Double(t), v > 0 else { e?.flash("Not a frequency"); return }
+        // Below 100: MHz; below 100 000: kHz; otherwise Hz.
+        tune(UInt64((v < 100 ? v * 1e6 : (v < 100_000 ? v * 1e3 : v)).rounded()))
+    }
+    func band(_ b: Band) {
+        if let m = Modes.dials["FT8"]?[b.name], b.name != "60m" {
+            // The phone end is where voices are; near the digital spots otherwise.
+            let voice: [String: UInt64] = ["160m": 1_900_000, "80m": 3_850_000, "40m": 7_200_000, "20m": 14_230_000,
+                                           "17m": 18_140_000, "15m": 21_300_000, "12m": 24_960_000, "10m": 28_400_000]
+            tune(voice[b.name] ?? m)
+            setModeIfRunning(b.lowHz < 10_000_000 ? "LSB" : "USB")
+        } else {
+            tune(b.lowHz)
+            setModeIfRunning("USB")
+        }
+    }
+    func listen(_ b: ListenBand) {
+        tune((b.lowHz + b.highHz) / 2 / 5_000 * 5_000)
+        setModeIfRunning(b.mode)
+    }
+    private func setModeIfRunning(_ m: String) { if e?.running == true { setMode(m) } }
+    /// Click on the live spectrum: put that audio offset where the mode is heard best.
+    func clickTune(offsetHz: Double) {
+        guard let e = e else { return }
+        let dial = Double(e.dial)
+        let target: Double
+        switch e.status?.radioMode ?? wantMode {
+        case "LSB": target = dial - offsetHz + 1_000
+        case "CW": target = dial + offsetHz - 700
+        case "AM", "FM": e.flash("In AM and FM the spectrum shows demodulated audio: tune with the dial"); return
+        default: target = dial + offsetHz - 1_000
+        }
+        tune(UInt64(max(100_000, (target / 10).rounded() * 10)))
+    }
+    var outsideModule: Bool { !Tuner.moduleRange.contains(e?.dial ?? 0) }
+
+    // MARK: Measuring
+
+    /// Every spectrum while the Tuner is open (512 bins over 0-3.9 kHz of audio, in dB).
+    func spectrum(_ db: [Double]) {
+        snr = Tuner.signal(db)
+        if let after = collectAfter, Date() >= after { collected.append(db) }
+    }
+    /// Strongest bin above the median (the noise floor) between 300 and 2700 Hz of audio.
+    static func signal(_ db: [Double]) -> Double? {
+        guard db.count > 16 else { return nil }
+        let lo = Tuner.bin(300, db.count), hi = min(db.count - 1, Tuner.bin(2_700, db.count))
+        guard hi > lo + 4 else { return nil }
+        let part = Array(db[lo...hi]).sorted()
+        return (part.last ?? 0) - part[part.count / 2]
+    }
+    static func bin(_ hz: Double, _ count: Int) -> Int { max(0, min(count - 1, Int(hz / Engine.spanHz * Double(count)))) }
+
+    /// Tune, let the audio settle, then return the strongest value of each bin over the next spectra.
+    @MainActor private func measure(_ hz: UInt64) async -> [Double]? {
+        guard let e = e, e.running else { return nil }
+        e.tune(hz)
+        collected = []
+        collectAfter = Date().addingTimeInterval(0.45)   // the radio retunes and its filters settle
+        let deadline = Date().addingTimeInterval(2.0)
+        while !Task.isCancelled && Date() < deadline && collected.count < 2 {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        collectAfter = nil
+        guard !Task.isCancelled, let first = collected.first else { return nil }
+        var peak = first
+        for f in collected.dropFirst() where f.count == peak.count { for i in 0..<f.count { peak[i] = max(peak[i], f[i]) } }
+        collected = []
+        return peak
+    }
+
+    // MARK: Band sweep
+
+    /// Sweep the band the radio is on (or 400 kHz around the dial outside the amateur bands) in 3 kHz steps,
+    /// keeping 500 Hz columns. About 0.6-1 s per step; the radio returns to the starting frequency afterwards.
+    func startSweep() {
+        guard let e = e else { return }
+        guard e.running else { e.flash("Start the engine first"); return }
+        stopAll()
+        let dial = e.dial
+        var lo: UInt64, hi: UInt64
+        if let b = Band.of(dial) { lo = b.lowHz; hi = b.highHz } else { lo = dial > 200_000 ? dial - 200_000 : 100_000; hi = dial + 200_000 }
+        if hi - lo > 400_000 { lo = dial > 200_000 ? max(lo, dial - 200_000) : lo; hi = min(hi, lo + 400_000) }
+        let stepHz: UInt64 = 3_000, cols = 6
+        let steps = Int((hi - lo) / stepHz) + 1
+        sweepLo = lo; sweepColHz = stepHz / UInt64(cols)
+        sweep = Array(repeating: -.infinity, count: steps * cols)
+        sweeping = true; sweepProgress = 0
+        let modeBefore = e.status?.radioMode ?? wantMode
+        if modeBefore != "USB" { setMode("USB") }   // the sweep reads RF as upper-sideband audio
+        task = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            for i in 0..<steps {
+                if Task.isCancelled { break }
+                guard let f = await self.measure(lo + UInt64(i) * stepHz) else { if Task.isCancelled { break } else { continue } }
+                for k in 0..<cols {
+                    // Audio 200-3200 Hz in 500 Hz columns: the USB passband the radio passes cleanly.
+                    let a = Tuner.bin(200 + Double(k) * 500, f.count), b = Tuner.bin(700 + Double(k) * 500, f.count)
+                    self.sweep[i * cols + k] = f[a..<max(a + 1, b)].max() ?? -120
+                }
+                self.sweepProgress = Double(i + 1) / Double(steps)
+            }
+            let finished = !Task.isCancelled
+            self.sweeping = false
+            if finished { self.lastSweep = Date() }
+            self.tune(dial)
+            if modeBefore != "USB" { self.setMode(modeBefore) }
+            self.task = nil
+        }
+    }
+    /// The strongest places on the last sweep: well above its median, merged within 3 kHz, strongest first.
+    var peaks: [SweepPeak] {
+        let vals = sweep.filter { $0.isFinite }
+        guard vals.count > 8 else { return [] }
+        let floor = vals.sorted()[vals.count / 2]
+        var out: [SweepPeak] = []
+        for (i, v) in sweep.enumerated() where v.isFinite && v > floor + squelch {
+            let hz = sweepLo + UInt64(i) * sweepColHz + 200
+            if let last = out.last, hz - last.hz < 3_000 { if v > last.db { out[out.count - 1] = SweepPeak(hz: last.hz, db: v) }; continue }
+            out.append(SweepPeak(hz: hz, db: v))
+        }
+        return Array(out.sorted { $0.db > $1.db }.prefix(12))
+    }
+    var sweepFloor: Double? {
+        let vals = sweep.filter { $0.isFinite }
+        return vals.isEmpty ? nil : vals.sorted()[vals.count / 2]
+    }
+
+    // MARK: Scanner
+
+    func startScan() {
+        guard let e = e else { return }
+        guard e.running else { e.flash("Start the engine first"); return }
+        var list: [(hz: UInt64, mode: String?)] = []
+        switch kind {
+        case .range:
+            guard let f = Double(fromMHz), let t = Double(toMHz), t > f, stepKHz >= 0.1 else { e.flash("Set From, To (MHz) and Step"); return }
+            var hz = f * 1e6
+            while hz <= t * 1e6 && list.count < 4_000 { list.append((hz: UInt64(hz.rounded()), mode: nil)); hz += stepKHz * 1e3 }
+        case .memories:
+            list = memories.map { (hz: $0.hz, mode: Optional($0.mode)) }
+        case .band:
+            // Stop on the sweep's peaks, centred for USB (signal ~1 kHz into the passband).
+            list = peaks.sorted { $0.hz < $1.hz }.map { (hz: $0.hz > 1_000 ? $0.hz - 1_000 : $0.hz, mode: Optional("USB")) }
+            if list.isEmpty { e.flash("Sweep the band first: its peaks are what Band scans"); return }
+        }
+        guard !list.isEmpty else { e.flash("Nothing to scan"); return }
+        stopAll()
+        scanning = true
+        task = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            var i = 0
+            while !Task.isCancelled && self.scanning {
+                if self.paused { try? await Task.sleep(nanoseconds: 200_000_000); continue }
+                let item = list[i % list.count]; i += 1
+                if self.lockouts.contains(item.hz) {
+                    if list.allSatisfy({ self.lockouts.contains($0.hz) }) { self.scanStatus = "Everything is locked out"; self.scanning = false; break }
+                    continue
+                }
+                if let m = item.mode, m != (self.e?.status?.radioMode ?? self.wantMode) {
+                    self.setMode(m)
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+                self.stoppedOn = nil
+                self.scanStatus = "\(Tuner.mhz(item.hz)) · \((i - 1) % list.count + 1) of \(list.count)"
+                guard let f = await self.measure(item.hz) else { continue }
+                let s = Tuner.signal(f) ?? 0
+                guard s >= self.squelch else { continue }
+                self.hits.insert(ScanHit(time: Date(), hz: item.hz, mode: item.mode ?? self.wantMode, snr: s), at: 0)
+                if self.hits.count > 200 { self.hits.removeLast(self.hits.count - 200) }
+                self.stoppedOn = item.hz
+                self.skipRequested = false
+                var end = Date().addingTimeInterval(self.dwell)
+                while !Task.isCancelled && self.scanning && !self.skipRequested && Date() < end {
+                    self.scanStatus = "Stopped on signal · \(Tuner.mhz(item.hz)) · \(String(format: "%.0f", max(0, end.timeIntervalSinceNow))) s"
+                    if self.paused { end = Date().addingTimeInterval(self.dwell); self.scanStatus = "Paused on \(Tuner.mhz(item.hz))" }
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                }
+            }
+            self.task = nil
+        }
+    }
+    func skip() { skipRequested = true }
+    func lockOut() {
+        if let hz = stoppedOn { lockouts.insert(hz); e?.flash("Locked out \(Tuner.mhz(hz)) MHz for this session") }
+        skip()
+    }
+    func saveCurrent() {
+        guard let e = e else { return }
+        let name = memoryName.trimmingCharacters(in: .whitespaces)
+        memories.append(TunerMemory(name: name.isEmpty ? "\(Tuner.mhz(e.dial)) \(currentMode)" : name, hz: e.dial, mode: currentMode))
+        memoryName = ""; naming = false
+    }
+    func recall(_ m: TunerMemory) {
+        tune(m.hz)
+        if m.mode != currentMode { setModeIfRunning(m.mode) }
+    }
+    var currentMode: String { e?.status?.radioMode ?? wantMode }
+
+    static func mhz(_ hz: UInt64) -> String { String(format: "%.4f", Double(hz) / 1e6) }
+}
+
+// MARK: - View
+
+struct TunerTab: View {
+    @Bindable var e: Engine
+    var t: Tuner { e.tuner }
+    var body: some View {
+        VStack(spacing: 10) {
+            banner
+            HStack(alignment: .top, spacing: 12) {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        TunerDial(e: e, t: t)
+                        TunerBands(e: e, t: t)
+                        TunerModes(e: e, t: t)
+                    }
+                }
+                .scrollIndicators(.never)
+                .frame(width: 330)
+                VStack(spacing: 12) {
+                    TunerPanorama(e: e, t: t).frame(height: 200)
+                    TunerLive(e: e, t: t).frame(minHeight: 260)
+                    TunerListen(e: e, t: t)
+                }
+                ScrollView {
+                    VStack(spacing: 12) {
+                        TunerScanner(e: e, t: t)
+                        TunerHits(t: t)
+                        TunerMemories(e: e, t: t)
+                    }
+                }
+                .scrollIndicators(.never)
+                .frame(width: 340)
+            }
+        }
+    }
+    var banner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "dial.medium").foregroundStyle(Theme.amber)
+            if e.running {
+                Text("Tuner has the radio.").fontWeight(.semibold)
+                + Text(" Transmit is locked and WSJT-X gets no audio. Its frequency is saved (\(Tuner.mhz(t.savedHz ?? e.dial)) MHz); another tab sets USB and tunes back.")
+            } else {
+                Text("Start the engine to tune the radio from here.").fontWeight(.semibold)
+            }
+            Spacer(minLength: 8)
+            if e.running {
+                Button("Back to Operate") { e.tab = .operate }.buttonStyle(.bordered).controlSize(.small)
+            } else {
+                Button("Start engine") { e.start() }.buttonStyle(.borderedProminent).tint(Theme.blue).controlSize(.small)
+            }
+        }
+        .font(.system(size: 12.5))
+        .foregroundStyle(Color(red: 1, green: 0.9, blue: 0.6))
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Theme.amber.opacity(0.12)))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.amber.opacity(0.45)))
+    }
+}
+
+struct TunerDial: View {
+    @Bindable var e: Engine
+    @Bindable var t: Tuner
+    var body: some View {
+        Panel(title: "Frequency", icon: "dial.medium", iconColor: Theme.cyan) {
+            Button { t.entry = String(format: "%.6f", Double(e.dial) / 1e6); t.entering = true } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(String(format: "%llu.%03llu", e.dial / 1_000_000, (e.dial / 1000) % 1000))
+                        .font(.system(size: 36, weight: .semibold, design: .rounded).monospacedDigit())
+                    Text(String(format: ".%03llu", e.dial % 1000)).font(.system(size: 24, design: .rounded).monospacedDigit()).foregroundStyle(Theme.text2)
+                    Text("MHz").font(.system(size: 14, weight: .medium)).foregroundStyle(Theme.text2)
+                    Spacer(minLength: 0)
+                    Text(t.currentMode).font(.system(size: 13, weight: .bold)).padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.blue.opacity(0.3)))
+                }
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Theme.inset))
+            }
+            .buttonStyle(.plain)
+            .help("Click to type a frequency: MHz (7.185), kHz (7185) or Hz")
+            .popover(isPresented: $t.entering) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Go to (MHz, kHz or Hz)").font(.headline)
+                    TextField("10000 or 7.185", text: $t.entry).frame(width: 180).onSubmit { t.applyEntry() }
+                    HStack { Spacer(); Button("Cancel") { t.entering = false }; Button("Tune") { t.applyEntry() }.keyboardShortcut(.defaultAction) }
+                }
+                .padding(14)
+            }
+            HStack(spacing: 8) {
+                Button { t.nudge(-1) } label: { Image(systemName: "minus").frame(maxWidth: .infinity, minHeight: 30) }
+                    .keyboardShortcut(.downArrow, modifiers: .command).help("Down one step (⌘↓)")
+                Button { t.nudge(1) } label: { Image(systemName: "plus").frame(maxWidth: .infinity, minHeight: 30) }
+                    .keyboardShortcut(.upArrow, modifiers: .command).help("Up one step (⌘↑)")
+            }
+            .buttonStyle(.bordered).disabled(!e.running)
+            HStack(spacing: 4) {
+                ForEach(Tuner.steps, id: \.self) { s in
+                    let on = t.step == s
+                    Button { t.step = s } label: {
+                        Text(s >= 1000 ? "\(s / 1000)k" : "\(s)").font(.system(size: 11.5, weight: .semibold))
+                            .frame(maxWidth: .infinity).padding(.vertical, 5)
+                            .foregroundStyle(on ? Color.white : Theme.text2)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(on ? Theme.blue : Theme.inset))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .help("Tuning step in Hz (k = kHz)")
+            if t.outsideModule {
+                Label("Outside the 80–20 m module: unfiltered, expect weak signals and images", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11)).foregroundStyle(Theme.amber).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct TunerBands: View {
+    @Bindable var e: Engine
+    @Bindable var t: Tuner
+    let cols = Array(repeating: GridItem(.flexible(), spacing: 5), count: 5)
+    var body: some View {
+        Panel(title: "Bands", icon: "square.grid.3x3", iconColor: Theme.cyan) {
+            LazyVGrid(columns: cols, spacing: 5) {
+                ForEach(Band.all) { b in
+                    chip(b.name.replacingOccurrences(of: "m", with: ""), on: Band.of(e.dial) == b,
+                         outside: !Tuner.moduleRange.contains(b.lowHz)) { t.band(b) }
+                }
+            }
+            Text("Broadcast (AM)").font(.system(size: 11)).foregroundStyle(Theme.text3)
+            LazyVGrid(columns: cols, spacing: 5) {
+                ForEach(ListenBand.all) { b in
+                    chip(b.name, on: (b.lowHz...b.highHz).contains(e.dial), outside: !Tuner.moduleRange.contains(b.lowHz)) { t.listen(b) }
+                }
+            }
+            Text("Amber: outside your module's filters. Any 0.1–30 MHz frequency can be typed in.").font(.system(size: 10.5)).foregroundStyle(Theme.text3)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .disabled(!e.running)
+    }
+    func chip(_ text: String, on: Bool, outside: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text).font(.system(size: 12, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 6)
+                .foregroundStyle(on ? Color.white : (outside ? Theme.amber : Color.white.opacity(0.85)))
+                .background(RoundedRectangle(cornerRadius: 6).fill(on ? Theme.blue : Theme.inset))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(on ? Theme.blue : (outside ? Theme.amber.opacity(0.5) : Theme.border),
+                                                                  style: StrokeStyle(lineWidth: 1, dash: outside && !on ? [3, 2] : [])))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct TunerModes: View {
+    @Bindable var e: Engine
+    @Bindable var t: Tuner
+    var body: some View {
+        Panel(title: "Mode", icon: "waveform", iconColor: Theme.cyan) {
+            HStack(spacing: 5) {
+                ForEach(Tuner.modes, id: \.self) { m in
+                    let on = t.currentMode == m
+                    Button { t.setMode(m) } label: {
+                        Text(m).font(.system(size: 12.5, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
+                            .foregroundStyle(on ? Color.white : Theme.text2)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(on ? Theme.blue : Theme.inset))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(on ? Theme.blue : Theme.border))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .disabled(!e.running)
+            Text(e.status?.modeUnconfirmed == true ? "Waiting for the radio to confirm the mode…" : "Set on the radio over USB and read back. Leaving the Tuner sets USB again.")
+                .font(.system(size: 10.5)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct TunerPanorama: View {
+    @Bindable var e: Engine
+    @Bindable var t: Tuner
+    var body: some View {
+        Panel(title: "Band panorama", icon: "chart.bar.xaxis", iconColor: Theme.cyan, accessory: AnyView(controls)) {
+            GeometryReader { g in
+                ZStack(alignment: .topLeading) {
+                    Canvas { ctx, size in
+                        let vals = t.sweep
+                        guard !vals.isEmpty else { return }
+                        let finite = vals.filter { $0.isFinite }
+                        let lo = (finite.min() ?? -120), hi = max(lo + 20, finite.max() ?? -60)
+                        let w = size.width / CGFloat(vals.count)
+                        for (i, v) in vals.enumerated() where v.isFinite {
+                            let frac = (v - lo) / (hi - lo)
+                            let h = max(1, size.height * CGFloat(frac))
+                            let color = frac > 0.7 ? Theme.cyan : (frac > 0.4 ? Theme.blue : Theme.blue.opacity(0.45))
+                            ctx.fill(Path(CGRect(x: CGFloat(i) * w, y: size.height - h, width: max(1, w - 0.5), height: h)), with: .color(color))
+                        }
+                        let span = Double(vals.count) * Double(t.sweepColHz)
+                        let x = (Double(e.dial) - Double(t.sweepLo)) / span * size.width
+                        if x >= 0 && x <= size.width {
+                            ctx.stroke(Path { p in p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: size.height)) }, with: .color(.white), lineWidth: 1.5)
+                        }
+                    }
+                    if t.sweep.isEmpty {
+                        Text(e.running ? "Sweep the band to see where the signals are (about a minute for 20 m)." : "Start the engine, then sweep the band.")
+                            .font(.system(size: 12)).foregroundStyle(Theme.text2)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { p in
+                    guard !t.sweep.isEmpty, g.size.width > 0 else { return }
+                    let span = Double(t.sweep.count) * Double(t.sweepColHz)
+                    let hz = Double(t.sweepLo) + Double(p.x / g.size.width) * span
+                    t.tune(UInt64(max(100_000, (hz / 100).rounded() * 100)))
+                }
+            }
+            HStack(spacing: 6) {
+                if !t.sweep.isEmpty {
+                    Text(Tuner.mhz(t.sweepLo)).font(Theme.mono)
+                    Spacer()
+                    ForEach(Array(t.peaks.prefix(5)), id: \.self) { p in
+                        Button(Tuner.mhz(p.hz)) { t.tune(p.hz > 1_000 ? p.hz - 1_000 : p.hz) }.buttonStyle(.link).font(.system(size: 11).monospacedDigit())
+                    }
+                    Spacer()
+                    Text(Tuner.mhz(t.sweepLo + UInt64(t.sweep.count) * t.sweepColHz)).font(Theme.mono)
+                }
+            }
+            .foregroundStyle(Theme.text2)
+        }
+    }
+    var controls: some View {
+        HStack(spacing: 8) {
+            if t.sweeping {
+                ProgressView(value: t.sweepProgress).frame(width: 90).controlSize(.small)
+                Button("Stop") { t.stopAll() }.controlSize(.small)
+            } else {
+                if let d = t.lastSweep { Text("swept \(d.formatted(date: .omitted, time: .shortened))").font(.system(size: 11)).foregroundStyle(Theme.text3) }
+                Button("Sweep band") { t.startSweep() }.controlSize(.small).disabled(!e.running || t.scanning)
+            }
+        }
+    }
+}
+
+struct TunerLive: View {
+    @Bindable var e: Engine
+    @Bindable var t: Tuner
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Text("Live · 3.9 kHz above the dial").font(.system(size: 13.5, weight: .semibold))
+                Spacer()
+                Text("Click a signal to tune to it").font(.system(size: 11)).foregroundStyle(Theme.text3)
+            }
+            GeometryReader { g in
+                VStack(spacing: 0) {
+                    SpectrumCanvas(e: e).frame(height: max(90, g.size.height * 0.42))
+                    FrequencyAxis(dial: e.dial).frame(height: 20).padding(.leading, Scope.gutter).padding(.trailing, Scope.trailing)
+                    HStack(spacing: 0) {
+                        TimeGutter(times: e.rowTimes).frame(width: Scope.gutter)
+                        ZStack {
+                            Rectangle().fill(Color(red: 0.02, green: 0.03, blue: 0.12))
+                            if let img = e.waterfall { Image(decorative: img, scale: 1).resizable().interpolation(.medium) }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        Color.clear.frame(width: Scope.trailing)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { p in
+                    let w = g.size.width - Scope.gutter - Scope.trailing
+                    guard w > 0, p.x > Scope.gutter, p.x < g.size.width - Scope.trailing else { return }
+                    t.clickTune(offsetHz: Double(p.x - Scope.gutter) / Double(w) * Engine.spanHz)
+                }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.panel))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.border))
+    }
+}
+
+struct TunerListen: View {
+    @Bindable var e: Engine
+    @Bindable var t: Tuner
+    var body: some View {
+        Panel(title: "", icon: nil) {
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Signal").font(.system(size: 12.5, weight: .semibold))
+                        Spacer()
+                        Text(t.snr.map { String(format: "%.0f dB over noise", $0) } ?? "—").font(.system(size: 11.5).monospacedDigit()).foregroundStyle(Theme.text2)
+                    }
+                    LevelMeter(dbfs: t.snr.map { $0 * 1.5 - 60 }).frame(height: 9)
+                    Text("Relative to the noise, not calibrated S-units").font(.system(size: 10)).foregroundStyle(Theme.text3)
+                }
+                .frame(minWidth: 200)
+                Toggle(isOn: $e.monitorOn) { Label("Speaker", systemImage: "speaker.wave.2.fill") }.toggleStyle(.checkbox)
+                Slider(value: $e.monitorVolume, in: 0...1).controlSize(.mini).frame(width: 90).disabled(!e.monitorOn)
+                Picker("", selection: Binding(get: { e.agcMode }, set: { e.setAGC($0) })) {
+                    Text("Radio").tag(-1); Text("AGC off").tag(0); Text("On").tag(1); Text("DIGI").tag(2)
+                }
+                .pickerStyle(.segmented).labelsHidden().controlSize(.small).frame(width: 220)
+                .help("Receive AGC. Off gives the sweep and the squelch the truest comparison between frequencies.")
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct TunerScanner: View {
+    @Bindable var e: Engine
+    @Bindable var t: Tuner
+    var body: some View {
+        Panel(title: "Scanner", icon: "scope", iconColor: Theme.cyan) {
+            Picker("", selection: $t.kind) {
+                Text("Range").tag(Tuner.Kind.range); Text("Memories").tag(Tuner.Kind.memories); Text("Band peaks").tag(Tuner.Kind.band)
+            }
+            .pickerStyle(.segmented).labelsHidden().disabled(t.scanning)
+            if t.kind == .range {
+                HStack(spacing: 8) {
+                    field("From (MHz)", $t.fromMHz)
+                    field("To (MHz)", $t.toMHz)
+                }
+                .disabled(t.scanning)
+                LabeledSlider(label: "Step", value: $t.stepKHz, range: 0.5...25, step: 0.5) { String(format: "%.1f kHz", $0) }.disabled(t.scanning)
+            } else if t.kind == .band {
+                Text(t.sweep.isEmpty ? "Sweep the band first; the scanner then visits its peaks." : "\(t.peaks.count) peaks from the last sweep.")
+                    .font(.system(size: 11)).foregroundStyle(Theme.text2)
+            } else {
+                Text("\(t.memories.count) memories, each in its own mode.").font(.system(size: 11)).foregroundStyle(Theme.text2)
+            }
+            LabeledSlider(label: "Squelch", value: $t.squelch, range: 3...40, step: 1) { String(format: "%.0f dB", $0) }
+                .help("Stop when a signal is this far above the noise")
+            LabeledSlider(label: "Listen", value: $t.dwell, range: 2...30, step: 1) { String(format: "%.0f s", $0) }
+                .help("How long to stay on a signal before moving on")
+            Text(t.scanStatus.isEmpty ? (t.scanning ? "Starting…" : "Idle") : t.scanStatus)
+                .font(.system(size: 11.5).monospacedDigit()).foregroundStyle(t.stoppedOn != nil ? Theme.green : Theme.text2).lineLimit(1)
+            HStack(spacing: 6) {
+                if t.scanning {
+                    Button(t.paused ? "Resume" : "Pause") { t.paused.toggle() }.buttonStyle(.borderedProminent).tint(Theme.blue)
+                    Button("Skip") { t.skip() }
+                    Button("Lock out") { t.lockOut() }.disabled(t.stoppedOn == nil)
+                    Button("Stop") { t.stopAll() }
+                } else {
+                    Button("Start scan") { t.startScan() }.buttonStyle(.borderedProminent).tint(Theme.blue).disabled(!e.running || t.sweeping)
+                    if !t.lockouts.isEmpty { Button("Clear \(t.lockouts.count) lockouts") { t.lockouts = [] } }
+                }
+            }
+            .controlSize(.small)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    func field(_ label: String, _ text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.system(size: 10.5)).foregroundStyle(Theme.text3)
+            TextField("", text: text).textFieldStyle(.roundedBorder).font(Theme.mono)
+        }
+    }
+}
+
+struct TunerHits: View {
+    @Bindable var t: Tuner
+    var body: some View {
+        Panel(title: "Heard while scanning", icon: "list.bullet", iconColor: Theme.cyan,
+              accessory: t.hits.isEmpty ? nil : AnyView(Button("Clear") { t.hits = [] }.buttonStyle(.link).font(.system(size: 11)))) {
+            if t.hits.isEmpty {
+                Text("Signals the scanner stops on are listed here.").font(.system(size: 11)).foregroundStyle(Theme.text3)
+            } else {
+                ForEach(t.hits.prefix(8)) { h in
+                    Button { t.tune(h.hz) } label: {
+                        HStack {
+                            Text(h.time.formatted(date: .omitted, time: .shortened)).foregroundStyle(Theme.text2)
+                            Text(Tuner.mhz(h.hz))
+                            Spacer()
+                            Text(h.mode).foregroundStyle(Theme.text2)
+                            Text(String(format: "+%.0f dB", h.snr)).frame(width: 52, alignment: .trailing)
+                        }
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct TunerMemories: View {
+    @Bindable var e: Engine
+    @Bindable var t: Tuner
+    var body: some View {
+        Panel(title: "Memories", icon: "bookmark", iconColor: Theme.cyan,
+              accessory: AnyView(Button("Save current") { t.naming = true }.controlSize(.small).disabled(!e.running)
+                .popover(isPresented: $t.naming) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Save \(Tuner.mhz(e.dial)) MHz \(t.currentMode)").font(.headline)
+                        TextField("Name (optional)", text: $t.memoryName).frame(width: 200).onSubmit { t.saveCurrent() }
+                        HStack { Spacer(); Button("Cancel") { t.naming = false }; Button("Save") { t.saveCurrent() }.keyboardShortcut(.defaultAction) }
+                    }
+                    .padding(14)
+                })) {
+            ForEach(t.memories) { m in
+                HStack(spacing: 6) {
+                    Button { t.recall(m) } label: {
+                        HStack {
+                            Text(m.name).lineLimit(1)
+                            Spacer()
+                            Text(Tuner.mhz(m.hz)).font(.system(size: 11.5).monospacedDigit()).foregroundStyle(Theme.text2)
+                            Text(m.mode).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Theme.text3).frame(width: 30, alignment: .trailing)
+                        }
+                        .font(.system(size: 12))
+                        .padding(.horizontal, 8).padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(e.dial == m.hz ? Theme.blue.opacity(0.3) : Theme.inset))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!e.running)
+                    Button { t.memories.removeAll { $0.id == m.id } } label: { Image(systemName: "xmark").font(.system(size: 9)) }
+                        .buttonStyle(.plain).foregroundStyle(Theme.text3).help("Delete this memory")
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}

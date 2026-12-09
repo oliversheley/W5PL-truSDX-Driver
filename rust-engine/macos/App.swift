@@ -2,6 +2,20 @@ import SwiftUI
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// One BierWave at a time: two copies would fight over the radio's serial port, the TCI port and the menu bar.
+    /// The newest launch wins (so Xcode's Run always gets the fresh build); older copies are asked to quit, which
+    /// stops their engines the normal way (the radio is left receiving).
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        guard ProcessInfo.processInfo.environment["TRUSDX_SNAPSHOT_DIR"] == nil, let id = Bundle.main.bundleIdentifier else { return }
+        let me = NSRunningApplication.current.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: id).filter { $0.processIdentifier != me && !$0.isTerminated }
+        guard !others.isEmpty else { return }
+        for app in others { app.terminate() }
+        let deadline = Date().addingTimeInterval(12)   // an engine stopping mid-transmission takes up to ~10 s
+        while others.contains(where: { !$0.isTerminated }) && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.endOrphanedEngines()
         if let dir = ProcessInfo.processInfo.environment["TRUSDX_SNAPSHOT_DIR"] { Snapshot.run(URL(fileURLWithPath: dir)) }

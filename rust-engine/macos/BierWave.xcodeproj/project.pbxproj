@@ -12,6 +12,7 @@
 		ACEF0D14F2618932A4009D86 /* Views.swift in Sources */ = {isa = PBXBuildFile; fileRef = 124CA9BC5B6923FBF456604E /* Views.swift */; };
 		AF11DCFD5FB48F4232C8A58B /* Model.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0D388D2E590AB130AA9BF2F /* Model.swift */; };
 		B1C2D3E4F5A6B7C8D9E0F1A2 /* WorldLand.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6A7B8C9D0E1F2 /* WorldLand.swift */; };
+		C7D8E9F0A1B2C3D4E5F60718 /* Tuner.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7E8F9A0B1C2D3E4F5A60719 /* Tuner.swift */; };
 		C3D4E5F6A7B8C9D0E1F2A3B4 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C3D4E5F6A7B8C9D0E1F2A3B5 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -21,6 +22,7 @@
 		8C3C121807E41D17716D6A25 /* Services.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Services.swift; sourceTree = "<group>"; };
 		A0D388D2E590AB130AA9BF2F /* Model.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Model.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F6A7B8C9D0E1F2 /* WorldLand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorldLand.swift; sourceTree = "<group>"; };
+		D7E8F9A0B1C2D3E4F5A60719 /* Tuner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tuner.swift; sourceTree = "<group>"; };
 		C3D4E5F6A7B8C9D0E1F2A3B5 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		D2A57DC1D883FD21FB995169 /* BierWave.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = BierWave.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -60,6 +62,7 @@
 				8C3C121807E41D17716D6A25 /* Services.swift */,
 				124CA9BC5B6923FBF456604E /* Views.swift */,
 				A1B2C3D4E5F6A7B8C9D0E1F2 /* WorldLand.swift */,
+				D7E8F9A0B1C2D3E4F5A60719 /* Tuner.swift */,
 				C3D4E5F6A7B8C9D0E1F2A3B5 /* Assets.xcassets */,
 			);
 			name = Sources;
@@ -158,6 +161,7 @@
 				42BF9992F3604D2E0C16F03B /* Services.swift in Sources */,
 				ACEF0D14F2618932A4009D86 /* Views.swift in Sources */,
 				B1C2D3E4F5A6B7C8D9E0F1A2 /* WorldLand.swift in Sources */,
+				C7D8E9F0A1B2C3D4E5F60718 /* Tuner.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

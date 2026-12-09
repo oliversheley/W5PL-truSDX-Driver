@@ -65,6 +65,11 @@ struct EngineStatus: Decodable {
     var agc: Int?
     var rigctldPort: Int?
     var rigctldClients: Int?
+    // Tuner tab (engine 0.6): the radio's mode as reported (USB, LSB, CW, FM, AM), a mode change awaiting the
+    // radio's answer, and whether the Tuner has the radio (transmit locked).
+    var radioMode: String?
+    var modeUnconfirmed: Bool?
+    var tuner: Bool?
 }
 
 struct ClockMsg: Decodable { var server: String; var ok: Bool; var offsetMs: Double?; var rttMs: Double?; var error: String?; var answered: Int?; var asked: Int? }
@@ -326,11 +331,12 @@ enum LicenseClass: String, CaseIterable, Identifiable {
     }
 }
 enum Tab: String, CaseIterable, Identifiable {
-    case operate = "Operate", logbook = "Logbook", map = "Map", tools = "Tools", settings = "Settings"
+    case operate = "Operate", tuner = "Tuner", logbook = "Logbook", map = "Map", tools = "Tools", settings = "Settings"
     var id: Tab { self }
     var icon: String {
         switch self {
         case .operate: return "antenna.radiowaves.left.and.right"
+        case .tuner: return "dial.medium"
         case .logbook: return "book.closed"
         case .map: return "globe.americas"
         case .tools: return "wrench.and.screwdriver"
@@ -355,7 +361,7 @@ final class Engine {
     static let bins = 512
     static let rowsShown = 300
     static let spanHz = 3906.25
-    static let version = "0.5.0"
+    static let version = "0.6.0"
 
     // Persisted settings
     var simulate: Bool { didSet { save() } }
@@ -403,7 +409,14 @@ final class Engine {
     var rxVolume: Int { didSet { save() } }
 
     // Session state
-    var tab: Tab = .operate
+    /// The expert Tuner tab takes the radio while it is open and hands it back when another tab is chosen.
+    var tab: Tab = .operate {
+        didSet {
+            guard tab != oldValue else { return }
+            if tab == .tuner { tuner.enter() } else if oldValue == .tuner { tuner.exit() }
+        }
+    }
+    @ObservationIgnored let tuner = Tuner()
     var phase: Phase = .stopped
     var status: EngineStatus?
     var stale = false
@@ -515,6 +528,7 @@ final class Engine {
         timers.append(Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in self?.healthNote() })
         if notifyCalls { Notify.authorize() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refreshSolar(); self?.refreshSpots() }
+        tuner.e = self
     }
 
     private func save() {
@@ -566,6 +580,7 @@ final class Engine {
         case .running:
             if transmitting { return "BierWave · TX" }
             if lockedOut { return "BierWave · LOCK" }
+            if tuner.active { return receiving ? "BierWave · Tuner" : "BierWave · ?" }
             return receiving ? "BierWave · RX" : "BierWave · ?"
         }
     }
@@ -652,6 +667,7 @@ final class Engine {
     }
 
     func stop(then done: (() -> Void)? = nil) {
+        tuner.stopAll()   // no scan or sweep may keep tuning a stopped (or restarting) engine
         guard let p = process else { done?(); return }
         if let done = done { exitWaiters.append(done) }
         guard phase != .stopping else { return }
@@ -661,7 +677,7 @@ final class Engine {
 
     func restart() { stop { [weak self] in self?.start() } }
 
-    private func send(_ line: String) {
+    func send(_ line: String) {
         guard let h = input?.fileHandleForWriting else { flash("Start the engine first"); return }
         h.write(Data((line + "\n").utf8))
     }
@@ -676,6 +692,7 @@ final class Engine {
         if running, rxVolume >= 0 { send("VOLUME \(rxVolume)") }
     }
     private func applyRadioControls() {
+        if tuner.active { send("TUNER on") }   // a reconnected or restarted engine starts without the Tuner
         if agcMode >= 0 { send("AGC " + ["off", "on", "digi"][min(agcMode, 2)]) }
         if rxVolume >= 0 { send("VOLUME \(rxVolume)") }
     }
@@ -986,6 +1003,7 @@ final class Engine {
 
     private func addSpectrum(_ bytes: [UInt8]) {
         let db = bytes.map { Double($0) / 2 - 120 }
+        if tuner.active { tuner.spectrum(db) }
         // Display trace: exponential average over time, then moving average across bins.
         if avg.count != db.count { avg = db } else { let a = max(0, min(0.95, averaging)); for i in 0..<db.count { avg[i] = avg[i] * a + db[i] * (1 - a) } }
         let w = max(1, Int(smoothing.rounded()))
@@ -1074,7 +1092,8 @@ final class Engine {
     }
     /// Field mode: on battery (or forced), spectra every 600 ms instead of 200 ms and a slower waterfall.
     var fieldActive: Bool { fieldMode == 1 || (fieldMode == 0 && onBattery) }
-    private func applyFieldMode() { if running && phase == .running { send("SPECTRUM \(fieldActive ? 600 : 200)") } }
+    /// The Tuner measures signals from the spectra, so it always gets them every 200 ms.
+    func applyFieldMode() { if running && phase == .running { send("SPECTRUM \(fieldActive && !tuner.active ? 600 : 200)") } }
     private func powerTick() {
         let b = Power.onBattery
         if b != onBattery { onBattery = b; applyFieldMode(); note(b ? "On battery: field mode" : "On mains power", .app) }

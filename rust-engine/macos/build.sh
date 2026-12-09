@@ -22,7 +22,7 @@ done
 echo "swiftc: $(xcrun swiftc --version 2>&1 | head -1)"
 echo "SDK: $SDK; plugin options: ${PLUGINS[*]:-none}"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-macos14.0" -sdk "$SDK" ${PLUGINS[@]+"${PLUGINS[@]}"} \
-    macos/App.swift macos/Model.swift macos/Services.swift macos/Views.swift macos/WorldLand.swift -o "$APP/Contents/MacOS/BierWave"
+    macos/App.swift macos/Model.swift macos/Services.swift macos/Views.swift macos/WorldLand.swift macos/Tuner.swift -o "$APP/Contents/MacOS/BierWave"
 cp target/release/bierwave-engine "$APP/Contents/MacOS/bierwave-engine"
 # App icon: the asset catalog's PNGs already use iconutil's names.
 ICONSET="$(mktemp -d)/AppIcon.iconset"; mkdir -p "$ICONSET" "$APP/Contents/Resources"

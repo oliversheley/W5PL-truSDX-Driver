@@ -413,7 +413,7 @@ struct TopBar: View {
                             Image(systemName: t.icon).font(.system(size: 17))
                             Text(t.rawValue).font(.system(size: 12, weight: .medium))
                         }
-                        .frame(width: 92, height: 50)
+                        .frame(width: 82, height: 50)
                         .foregroundStyle(e.tab == t ? Color.white : Theme.text2)
                         .background(RoundedRectangle(cornerRadius: 9).fill(e.tab == t ? Theme.blue.opacity(0.3) : Color.clear))
                         .overlay(RoundedRectangle(cornerRadius: 9).stroke(e.tab == t ? Theme.blue.opacity(0.85) : Color.clear))
@@ -425,6 +425,7 @@ struct TopBar: View {
             Spacer(minLength: 10)
             connection
             firmwarePill
+            if e.tuner.active && e.running { Pill(text: "RX only", color: Theme.amber).help("The Tuner tab has the radio: transmit is locked until you leave it") }
             station
             Button { e.running ? e.stop() : e.start() } label: {
                 Label(e.running ? "Stop" : "Start", systemImage: e.running ? "stop.fill" : "play.fill").frame(width: 66)
@@ -1743,6 +1744,7 @@ struct ContentView: View {
                 Group {
                     switch e.tab {
                     case .operate: OperateTab(e: e)
+                    case .tuner: TunerTab(e: e)
                     case .logbook: LogbookTab(e: e)
                     case .map: MapTab(e: e)
                     case .tools: ToolsTab(e: e)
