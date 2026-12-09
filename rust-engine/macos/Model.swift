@@ -816,6 +816,12 @@ final class Engine {
     }
 
     private func handle(_ line: String) {
+        // The engine refused or ended an over on its own (outside the licence segments, the dial moved while keyed,
+        // or the radio did not key). WSJT-X ignores a trx:false answer while it is in Tune or sending, so it would
+        // keep showing "Tx" with a running timer: stop it over UDP as HALT TX does.
+        if line.hasPrefix("TX refused:") || (line.hasPrefix("WARNING:") && (line.contains("un-keying") || line.contains("did not switch to transmit"))) {
+            if wsjtxLive { send("WSJTX_HALT") }
+        }
         if line.hasPrefix("TRUSDX_SPECTRUM ") {
             if let bins = Engine.decodeHex(line.dropFirst(16)), bins.count == Engine.bins { addSpectrum(bins) }
         } else if line.hasPrefix("TRUSDX_STATUS ") {
