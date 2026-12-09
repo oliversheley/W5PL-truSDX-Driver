@@ -137,3 +137,17 @@ sample" rejections, 111 k underrun bytes, 10.8 % clipping and a tone of 910 Hz (
 simulator had the same cause). Fixed in 20a9694 (request 2 x frames, read only `length` floats). Retest:
 tone 1500 Hz, clipping 0.00 %, underrun 55 bytes (lead-in only), 33 790 bytes sent in about 7 s
 (4 808 B/s expected), receive resumed after un-key.
+
+## Dummy-load test matrix (2026-12-09, mains then LiPo battery)
+
+| Test | Result |
+|---|---|
+| FT8 free-text over (Tx5 "DUMMY LOAD", 20 m) | 13 s, 65 946 B sent, max tone 1540 Hz, 0 % clip, 9 B underrun |
+| HALT TX during Tune | un-keyed, WSJT-X halted over UDP |
+| Tune at 14.1987 MHz (phone segment) | refused; WSJT-X now halted too (it ignores trx:false while tuning) |
+| Tune on 40 m | 1500 Hz, 0 % clip |
+| 30 s limit (battery) | un-keyed at 30.0 s, one warning, one WSJT-X halt, locked out until restart |
+| Firmware check after a band change (battery) | first window read 7805 Hz (unknown, TX blocked), nG on the next minute; warning now logged once |
+
+Notes: WSJT-X 3.0 has its own ~90 s Tune timeout, shorter than our 150 s default. After Xcode Run, a second
+idle BierWave copy sometimes appeared (two menu-bar items); quit the one that says "Engine stopped".
