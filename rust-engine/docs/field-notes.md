@@ -102,14 +102,18 @@ BierWave supports nG firmware only. Everything from the list below was built and
 - nG stops its receive stream while keyed (radio-refused detection depends on it).
 - After a reconnect, `auto` waits for the radio in the same USB socket.
 
-### WSJT-X TCI PTT (still open)
+### WSJT-X TCI PTT: resolved, not a bug (2026-12-08)
 
-Reproduced with WSJT-X 3.0.2 and the simulated engine: Test CAT passes, but Test PTT sends nothing. The engine counted no
-`trx` message, yet WSJT-X's Test PTT button turns red. Reading WSJT-X's source (Transceiver/TCITransceiver.cpp,
-`do_ptt`): it returns early without sending when `busy_PTT_`, `!tci_Ready` or `!_power_`. Its polling layer
-(`PollingTransceiver::do_post_ptt`) still reports PTT on, which is why the button lies. `TransceiverBase::set` also skips
-PTT whenever the same update carries an audio-setting change. The next step is WSJT-X's own debug output (its
-`printf`/`qDebug` lines, visible in Console.app or when WSJT-X is started from a terminal) during one Test PTT click.
+The earlier "WSJT-X never sends `trx`" came from how the tests clicked WSJT-X. Background clicks through macOS accessibility
+toggle a Qt check button's look (Tune and Test PTT turn red) without running its click handler, so WSJT-X never asked
+for PTT. Re-tested with WSJT-X's own trace log (a `wsjtx_log_config.ini` in `~/Library/Preferences` writing to a folder
+of your choice) and real mouse clicks, against the simulated radio:
+- Receive-only engine: `trx:0,true` sent by WSJT-X, refused by BierWave in 0.4 ms (`trx:0,false`).
+- Transmit enabled, Technician, 28.1246 MHz: keyed and confirmed in 9 ms (dial re-read included), 6.8 s of tune audio
+  (33,288 bytes, 15 bytes underrun, none dropped, 343 TCI audio packets), un-key confirmed in 58 ms.
+- BierWave's transmit check reported 31% clipping with WSJT-X's Pwr slider at maximum, and a tone of 1180 Hz against a
+  1500 Hz TX offset. That mismatch is still to be explained.
+- After a refused key, WSJT-X re-sends the key request when Tune is released, then the release ~0.3 s later.
 
 ## 7. Original feature list, by value
 
