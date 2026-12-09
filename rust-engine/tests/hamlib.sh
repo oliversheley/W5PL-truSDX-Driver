@@ -10,6 +10,12 @@ PORT=${PORT:-14532}
 command -v rigctl >/dev/null || { echo "rigctl not installed; skipping"; exit 0; }
 rigctl --version | head -1
 t0=$(date +%s); rigctl -m 1 f >/dev/null 2>&1; echo "baseline: one call to Hamlib's own dummy rig took $(( $(date +%s) - t0 )) s"
+if command -v rigctld >/dev/null; then
+  rigctld -m 1 -t $((PORT+1)) >/dev/null 2>&1 & rd=$!; sleep 1
+  t0=$(date +%s); rigctl -m 2 -r 127.0.0.1:$((PORT+1)) f >/dev/null 2>&1; echo "baseline: one call through Hamlib's own rigctld took $(( $(date +%s) - t0 )) s"
+  rigctl -m 2 -r 127.0.0.1:$((PORT+1)) -vvvvv f 2>&1 | grep -E "TX [0-9]+ bytes|RX [0-9]+ char|elapsed|timeout" | head -40 > /tmp/hamlib-real.trace
+  kill $rd 2>/dev/null
+fi
 "$ENGINE" --simulate --dial-hz 14074000 --listen 50199 --rigctld "$PORT" --tx --license extra --seconds 90 >/tmp/hamlib-engine.log 2>&1 &
 pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT
@@ -20,6 +26,8 @@ all() { rigctl -m 2 -r 127.0.0.1:$PORT "$@" 2>&1; true; }               # stdout
 check() { local what=$1 got=$2 want=$3; if [ "$got" = "$want" ]; then echo "ok   $what"; else echo "FAIL $what: got '$got', want '$want'"; failed=1; fi; }
 
 start=$(date +%s)
+t1=$(date +%s); rigctl -m 2 -r 127.0.0.1:$PORT -vvvvv f 2>&1 | grep -E "TX [0-9]+ bytes|RX [0-9]+ char|elapsed|timeout" | head -40 > /tmp/hamlib-ours.trace; echo "one traced call to BierWave took $(( $(date +%s) - t1 )) s"
+if [ "${HAMLIB_TRACE:-0}" = 1 ]; then echo "--- trace: real rigctld"; cat /tmp/hamlib-real.trace 2>/dev/null; echo "--- trace: BierWave"; cat /tmp/hamlib-ours.trace; fi
 check "get_freq" "$(out f)" 14074000
 out F 7074000 >/dev/null; sleep 0.3
 check "set_freq" "$(out f)" 7074000
