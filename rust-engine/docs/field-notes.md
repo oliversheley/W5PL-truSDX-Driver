@@ -151,3 +151,23 @@ tone 1500 Hz, clipping 0.00 %, underrun 55 bytes (lead-in only), 33 790 bytes se
 
 Notes: WSJT-X 3.0 has its own ~90 s Tune timeout, shorter than our 150 s default. After Xcode Run, a second
 idle BierWave copy sometimes appeared (two menu-bar items); quit the one that says "Engine stopped".
+
+## Modes and the Tuner tab (2026-12-09, radio on battery, dummy load)
+
+- nG over CAT: `MD1;` LSB, `MD2;` USB and `MD3;` CW are set and read back. `MD4;` (FM) and `MD5;` (AM) are
+  ignored: the radio keeps its mode. The Tuner strikes those buttons through after the first try and hears
+  AM broadcast in USB on the carrier.
+- The radio was found in **LSB at 14.074 MHz**: the band had been changed to 80 m on the front panel (80 m
+  and 40 m default to LSB) and BierWave tuned back by frequency only. Transmissions after that went out on
+  LSB (into the dummy load). Fixes: the engine now reads the mode (`MD;`) on connect and sets USB if needed,
+  asks `MD;` with the dial before every key-up, and refuses to key unless the radio reports USB.
+- Each retune pauses the radio's audio briefly. Counted as a slow clock, a band sweep read -0.5 % and the
+  firmware check fell to "unknown (7764.7 Hz)"; the 7805 Hz reading after a band change was the same effect.
+  A retune now starts a new sample-rate window.
+- Tuner tab checks on the radio: open → `TUNER on`, three WSJT-X Tunes refused ("the Tuner tab has the
+  radio") and WSJT-X halted each time, WSJT-X input silent. Leave → USB set and confirmed, back to 14.074 MHz,
+  WSJT-X audio back, a Tune then transmitted normally (1500 Hz, 0 % clip). 20 m sweep: 117 steps in ~90 s.
+  Range scan 14.150-14.350 in 5 kHz steps ran at ~0.75 s a stop; on the dummy load it stopped once (+16 dB,
+  likely an internal spur).
+- The live signal meter compares a 40 Hz average with the median; the raw strongest bin sat 14-17 dB above
+  the median on noise alone. Default squelch 15 dB.
