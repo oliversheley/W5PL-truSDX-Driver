@@ -193,20 +193,24 @@ pub fn unkey_bytes(ua:&[u8])->Vec<u8> {
 // ---------------------------------------------------------------------------------------------------------------
 // TCI transmit frames
 
-/// TCI 2.1 TX_CHRONO (type 3) header asking the client for `frames` stereo frames at 48 kHz. WSJT-X reads only
-/// the header and answers with a TX_AUDIO_STREAM of that length.
+/// TCI 2.1 TX_CHRONO (type 3) header asking the client for `frames` stereo frames at 48 kHz. `length` counts
+/// float samples over both channels (TCI 2.1), so it is 2 x frames. WSJT-X and JTDX fill exactly `length` floats
+/// and allocate twice that, leaving the rest of the packet uninitialised (TCITransceiver::readAudioData with
+/// bytesPerFrame = 2), so asking for `frames` here would return only half the audio followed by junk.
 pub fn tx_chrono_frame(frames:u32,count:u32)->Vec<u8> {
-    let fields=[0u32,48000,3,0,0,frames,3,2,count,0,0,0,0,0,0,0];
+    let fields=[0u32,48000,3,0,0,2*frames,3,2,count,0,0,0,0,0,0,0];
     fields.iter().flat_map(|f|f.to_le_bytes()).collect()
 }
-/// Left channel of a TCI TX_AUDIO_STREAM (type 2) packet: 64-byte header, float32 stereo at 48 kHz. The frame
-/// count comes from the payload size, so it does not matter whether the sender put frames or floats in `length`.
+/// Left channel of a TCI TX_AUDIO_STREAM (type 2) packet: 64-byte header, float32 stereo at 48 kHz. Only the
+/// first `length` floats (both channels) are audio: WSJT-X sends a buffer twice that size whose second half is
+/// uninitialised memory (stale audio or NaN), so the payload size must not set the frame count.
 pub fn parse_tx_audio(msg:&[u8])->Result<Vec<f32>,&'static str> {
     if msg.len()<64 || !(msg.len()-64).is_multiple_of(8) { return Err("bad length"); }
     let word=|i:usize|u32::from_le_bytes(msg[4*i..4*i+4].try_into().unwrap());
     if word(6)!=2 { return Err("not a TX audio stream"); }
     if word(1)!=48000 || word(2)!=3 { return Err("not 48 kHz float32"); }
-    let frames=(msg.len()-64)/8;
+    let floats=(word(5) as usize).min((msg.len()-64)/4);
+    let frames=floats/2;
     if frames>8192 { return Err("too long"); }
     let mut left=Vec::with_capacity(frames);
     for f in 0..frames {
@@ -342,9 +346,9 @@ mod tests {
     #[test] fn tci_tx_frames() {
         let c=tx_chrono_frame(960,5);
         let w=|i:usize|u32::from_le_bytes(c[4*i..4*i+4].try_into().unwrap());
-        assert_eq!(c.len(),64); assert_eq!((w(1),w(2),w(5),w(6),w(7),w(8)),(48000,3,960,3,2,5));
+        assert_eq!(c.len(),64); assert_eq!((w(1),w(2),w(5),w(6),w(7),w(8)),(48000,3,1920,3,2,5));
         let mut pkt=Vec::new();
-        for f in [0u32,48000,3,0,0,960,2,0,0,0,0,0,0,0,0,0] { pkt.extend(f.to_le_bytes()); }
+        for f in [0u32,48000,3,0,0,1920,2,0,0,0,0,0,0,0,0,0] { pkt.extend(f.to_le_bytes()); }
         for i in 0..960 { pkt.extend((i as f32/1000.0).to_le_bytes()); pkt.extend((-1.0f32).to_le_bytes()); }
         let left=parse_tx_audio(&pkt).unwrap();
         assert_eq!(left.len(),960); assert_eq!(left[500],0.5);
@@ -352,5 +356,18 @@ mod tests {
         let mut rate=pkt.clone(); rate[4..8].copy_from_slice(&12000u32.to_le_bytes()); assert!(parse_tx_audio(&rate).is_err());
         let mut nan=pkt; nan[64..68].copy_from_slice(&f32::NAN.to_le_bytes()); assert!(parse_tx_audio(&nan).is_err());
         assert!(parse_tx_audio(&[0;70]).is_err());
+    }
+    /// What WSJT-X 3.0 actually sends for a chrono asking `length` = L floats: L floats of audio (L/2 frames),
+    /// then another L floats of uninitialised buffer. Seen on the radio as "non-finite sample" and as clipping.
+    #[test] fn wsjtx_tx_audio_with_junk_tail() {
+        let c=tx_chrono_frame(960,0);
+        let len=u32::from_le_bytes(c[20..24].try_into().unwrap());
+        let mut pkt=Vec::new();
+        for f in [0u32,48000,3,0,0,len,2,0,0,0,0,0,0,0,0,0] { pkt.extend(f.to_le_bytes()); }
+        for i in 0..len/2 { let v=i as f32/2000.0; pkt.extend(v.to_le_bytes()); pkt.extend(v.to_le_bytes()); }
+        for i in 0..len { pkt.extend((if i%3==0 {f32::NAN} else {7.5e3}).to_le_bytes()); }
+        let left=parse_tx_audio(&pkt).unwrap();
+        assert_eq!(left.len(),960);                    // exactly the 20 ms asked for
+        assert_eq!(left[959],959.0/2000.0);            // and none of the junk
     }
 }
