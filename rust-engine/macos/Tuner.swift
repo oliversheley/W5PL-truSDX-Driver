@@ -71,6 +71,8 @@ final class Tuner {
     // Tuning
     var step: UInt64 = 1_000
     var wantMode = "USB"
+    /// Modes the radio ignored when asked over USB (nG keeps its mode for MD4 and MD5: no FM or AM from the Mac).
+    var refused: Set<String> = []
     var entry = ""
     var entering = false
 
@@ -178,6 +180,15 @@ final class Tuner {
         guard e.running else { e.flash("Start the engine first"); return }
         wantMode = m
         e.send("MODE \(m.lowercased())")
+        // The engine reads the mode back; if the radio kept another, say so and mark the button.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self = self, let e = self.e, self.active, self.wantMode == m, let now = e.status?.radioMode else { return }
+            if now != m {
+                self.refused.insert(m); self.wantMode = now
+                e.flash("The radio stayed in \(now): it does not accept \(m) over USB. Choose \(m) on the radio itself.")
+                e.note("Radio ignored the change to \(m) (still \(now))", .warning)
+            } else { self.refused.remove(m) }
+        }
     }
     func applyEntry() {
         entering = false
@@ -202,7 +213,12 @@ final class Tuner {
         tune((b.lowHz + b.highHz) / 2 / 5_000 * 5_000)
         setModeIfRunning(b.mode)
     }
-    private func setModeIfRunning(_ m: String) { if e?.running == true { setMode(m) } }
+    /// AM the radio will not take over USB is still heard in USB with the dial on the carrier.
+    private func setModeIfRunning(_ m: String) {
+        guard e?.running == true else { return }
+        let use = refused.contains(m) ? (m == "AM" ? "USB" : nil) : m
+        if let u = use, u != currentMode { setMode(u) }
+    }
     /// Click on the live spectrum: put that audio offset where the mode is heard best.
     func clickTune(offsetHz: Double) {
         guard let e = e else { return }
@@ -377,7 +393,7 @@ final class Tuner {
     }
     func recall(_ m: TunerMemory) {
         tune(m.hz)
-        if m.mode != currentMode { setModeIfRunning(m.mode) }
+        setModeIfRunning(m.mode)
     }
     var currentMode: String { e?.status?.radioMode ?? wantMode }
 
@@ -545,16 +561,22 @@ struct TunerModes: View {
             HStack(spacing: 5) {
                 ForEach(Tuner.modes, id: \.self) { m in
                     let on = t.currentMode == m
+                    let no = t.refused.contains(m)
                     Button { t.setMode(m) } label: {
-                        Text(m).font(.system(size: 12.5, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                            .foregroundStyle(on ? Color.white : Theme.text2)
+                        Text(m).font(.system(size: 12.5, weight: .semibold)).strikethrough(no).frame(maxWidth: .infinity).padding(.vertical, 7)
+                            .foregroundStyle(on ? Color.white : (no ? Theme.text3 : Theme.text2))
                             .background(RoundedRectangle(cornerRadius: 7).fill(on ? Theme.blue : Theme.inset))
                             .overlay(RoundedRectangle(cornerRadius: 7).stroke(on ? Theme.blue : Theme.border))
                     }
                     .buttonStyle(.plain)
+                    .help(no ? "The radio did not accept \(m) over USB; select it on the radio. Click to try again." : "Set \(m) on the radio")
                 }
             }
             .disabled(!e.running)
+            if !t.refused.isEmpty {
+                Text("Not accepted over USB by this firmware: \(t.refused.sorted().joined(separator: ", ")). Select them on the radio's own menu.")
+                    .font(.system(size: 10.5)).foregroundStyle(Theme.amber).fixedSize(horizontal: false, vertical: true)
+            }
             Text(e.status?.modeUnconfirmed == true ? "Waiting for the radio to confirm the mode…" : "Set on the radio over USB and read back. Leaving the Tuner sets USB again.")
                 .font(.system(size: 10.5)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true)
         }

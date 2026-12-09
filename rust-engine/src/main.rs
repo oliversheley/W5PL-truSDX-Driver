@@ -382,6 +382,7 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
     // While keyed: when TX0; went out, bytes received since, and that count when the grace period ended.
     let mut keyed_at:Option<(Instant,Option<u64>)>=None;
     let mut keyed_bytes=0u64;
+    let mut last_md=Instant::now();
     while !stopped(stop) {
         match port.read(&mut buf) {
             Ok(0)=>thread::sleep(Duration::from_millis(1)),
@@ -393,7 +394,15 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
                 match event {
                     Event::Audio(a)=>push_audio(shared,&mut resample,&a),
                     Event::Cat(c) if md_mode(&c).is_some()=>{
-                        let mut rx=shared.lock().unwrap(); rx.radio_mode=md_mode(&c); rx.mode_unconfirmed=false;
+                        let mut rx=shared.lock().unwrap(); let m=md_mode(&c);
+                        // The first answer after connecting: a mode left on the front panel (80 m and 40 m default to
+                        // LSB) would block transmit or put FT8 on the wrong sideband, so the engine sets USB, unless
+                        // the Tuner has the radio.
+                        if rx.radio_mode.is_none() && m!=Some(2) && !rx.tuner && !rx.mode_unconfirmed {
+                            eprintln!("The radio was in {}; setting USB for the digital modes",mode_name(m.unwrap_or(0)));
+                            rx.cat_out.extend(b";MD2;MD;"); rx.mode_unconfirmed=true;
+                        } else { rx.mode_unconfirmed=false; }
+                        rx.radio_mode=m;
                     },
                     Event::Cat(c)=>if let Some(hz)=fa_hz(&c) {
                         let mut rx=shared.lock().unwrap();
@@ -451,6 +460,8 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
         if pacer.is_some() { continue; }   // no tuning or stream restarts while transmitting
         let cat=std::mem::take(&mut shared.lock().unwrap().cat_out);
         if !cat.is_empty() { port.write_all(&cat)?; }
+        // While the Tuner has the radio, keep its mode current (the operator may also change it on the radio).
+        if shared.lock().unwrap().tuner && last_md.elapsed()>Duration::from_secs(2) { port.write_all(b";MD;")?; last_md=Instant::now(); }
         // Tuning requests from the TCI client come through Rx.
         let tune=shared.lock().unwrap().tune.take();
         if let Some(hz)=tune { port.write_all(&tune_command(hz))?; shared.lock().unwrap().fa_pending+=1; }
@@ -1846,8 +1857,10 @@ mod tx_end_to_end {
         st.ws().send(Message::Text("vfo:0,0,7074000;".into())).unwrap();
         assert!(app_command("MODE am",&st.shared,None,&peer).contains("\"ok\":true"));
         assert!(st.wait(|s|s.log().mode==5 && s.shared.lock().unwrap().radio_mode==Some(5),2.0),"AM set and read back");
+        st.radio.front_panel_mode(3);                                // the operator picks CW on the radio
+        assert!(st.wait(|s|s.shared.lock().unwrap().radio_mode==Some(3),4.0),"the Tuner polls the mode");
         assert_eq!(st.radio.log().hz,14_074_000,"a TCI tune was ignored while the Tuner had the radio");
-        assert!(status_json(&st.shared.lock().unwrap(),&meta(),Duration::ZERO).contains("\"radio_mode\":\"AM\",\"mode_unconfirmed\":false,\"tuner\":true"));
+        assert!(status_json(&st.shared.lock().unwrap(),&meta(),Duration::ZERO).contains("\"radio_mode\":\"CW\",\"mode_unconfirmed\":false,\"tuner\":true"));
         // Leaving: USB again, and transmit works once the radio confirms it.
         assert!(app_command("TUNER off",&st.shared,None,&peer).contains("\"ok\":true"));
         assert!(st.wait(|s|{ let rx=s.shared.lock().unwrap(); rx.radio_mode==Some(2) && !rx.mode_unconfirmed },2.0));
@@ -1876,6 +1889,20 @@ mod tx_end_to_end {
         let radio=st.radio.clone();
         let (_,r)=st.finish(); r.unwrap();
         assert_eq!(radio.log().mode,2,"engine stop restores USB: {:?}",radio.log().commands);
+    }
+    #[test] fn a_front_panel_lsb_is_set_to_usb_on_connect() {
+        // Seen on the radio: after the band was changed on the front panel to 80 m (LSB), BierWave tuned back to
+        // 20 m by frequency only, and the radio stayed in LSB.
+        let radio=SimRadio::new(14_074_000); radio.front_panel_mode(1);
+        let shared=Arc::new(Mutex::new(Rx::with_tx(None,Duration::from_secs(150))));
+        let stop=Arc::new(AtomicBool::new(false));
+        let (sh,sp,mut port)=(shared.clone(),stop.clone(),radio.clone());
+        let cfg=WorkerCfg{rate:7812,framing:Framing::Strict,capture:None,engine_start:Instant::now()};
+        let worker=thread::spawn(move||radio_loop(&mut port,cfg,&sh,&sp));
+        let t=Instant::now();
+        while t.elapsed()<Duration::from_secs(3) && !(radio.log().mode==2 && shared.lock().unwrap().radio_mode==Some(2)) { thread::sleep(Duration::from_millis(20)); }
+        assert_eq!((radio.log().mode,shared.lock().unwrap().radio_mode),(2,Some(2)),"{:?}",radio.log().commands);
+        stop.store(true,Ordering::SeqCst); worker.join().unwrap().unwrap();
     }
     #[test] fn md_replies_parse_strictly() {
         assert_eq!(md_mode(b"MD2;"),Some(2)); assert_eq!(md_mode(b"MD5;"),Some(5));
