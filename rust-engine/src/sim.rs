@@ -23,6 +23,8 @@ pub struct SimLog {
     pub starved_s:f64,
     pub keyed:bool,
     pub hz:u64,
+    /// Operating mode as the radio's MD code (1 LSB, 2 USB, 3 CW, 4 FM, 5 AM); 0 until set (reported as USB).
+    pub mode:u8,
 }
 
 struct State {
@@ -48,6 +50,8 @@ impl SimRadio {
     pub fn log(&self)->SimLog { self.0.lock().unwrap().log.clone() }
     /// Change the dial as an operator turning the knob would: nothing is sent to the engine.
     pub fn front_panel_tune(&self,hz:u64) { self.0.lock().unwrap().log.hz=hz; }
+    /// Change the mode on the front panel (MD code): nothing is sent to the engine.
+    pub fn front_panel_mode(&self,m:u8) { self.0.lock().unwrap().log.mode=m; }
     /// Pull the USB cable: every later read and write fails, as a vanished serial device does.
     pub fn unplug(&self) { self.0.lock().unwrap().unplugged=true; }
     /// The receive stream stops (as reported after TX on some radios) and stays stopped until `UA0;` resets it.
@@ -73,10 +77,12 @@ impl State {
             "UA1"|"UA2"=>{ self.reply(format!("{c};").as_bytes()); if !self.streaming { self.streaming=true; self.need_marker=true; self.rx_start=Instant::now(); self.rx_emitted=0; } },
             "UA0"=>{ self.streaming=false; self.stalled=false; },
             "FA"=>{ let r=format!("FA{:011};",self.log.hz); self.reply(r.as_bytes()); },
+            "MD"=>{ let r=format!("MD{};",if self.log.mode==0 {2} else {self.log.mode}); self.reply(r.as_bytes()); },
             "TX0"|"TX" if self.refuse_tx=>{},
             "TX0"|"TX"=>{ self.keyed=true; self.log.keyed=true; self.log.transmissions.push(Vec::new()); self.tx_first=None; self.tx_bytes=0; },
             "RX"=>{ self.keyed=false; self.log.keyed=false; self.tx_audio=false; if self.streaming { self.need_marker=true; self.rx_start=Instant::now(); self.rx_emitted=0; } },
-            _=>if let Some(d)=c.strip_prefix("FA") { if let Ok(hz)=d.parse() { if d.len()==11 { self.log.hz=hz; } } },
+            _=>if let Some(d)=c.strip_prefix("FA") { if let Ok(hz)=d.parse() { if d.len()==11 { self.log.hz=hz; } } }
+               else if let Some(d)=c.strip_prefix("MD") { if let Ok(m)=d.parse::<u8>() { if (1..=5).contains(&m) && !self.keyed { self.log.mode=m; } } },
         }
     }
     fn tx_byte(&mut self,b:u8,now:Instant) {

@@ -56,6 +56,11 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
     tci_loops:u64, tci_text:u64, tci_binary:u64,
     /// Radio commands from the app or Hamlib clients, written by the worker when not transmitting.
     cat_out:Vec<u8>,
+    /// The radio's mode as its MD code (1 LSB, 2 USB, 3 CW, 4 FM, 5 AM) from the last MD reply; whether a mode change
+    /// this session is still waiting for that reply; and whether the app's Tuner tab has the radio (receive only).
+    radio_mode:Option<u8>, mode_unconfirmed:bool, tuner:bool,
+    /// The engine set a mode other than USB this session (so it sets USB again when it stops).
+    mode_touched:bool,
     /// Receive-stream restarts by the stall watchdog; firmware family (latched once measured); when the port was
     /// opened (which resets the radio, so it is also when the radio powered up).
     rx_restarts:u64, firmware:Firmware, radio_up:Option<Instant>,
@@ -75,7 +80,7 @@ impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
     fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
-        cat_out:Vec::new(),rx_restarts:0,firmware:Firmware::Unknown,radio_up:None,tune_target:None,drift:DriftTracker::new(),port_name:None,driver_warning:None,volume:None,agc:None,rigctl_clients:0,fa_pending:0,fw_samples:0,fw_secs:0.0} }
+        cat_out:Vec::new(),radio_mode:None,mode_unconfirmed:false,tuner:false,mode_touched:false,rx_restarts:0,firmware:Firmware::Unknown,radio_up:None,tune_target:None,drift:DriftTracker::new(),port_name:None,driver_warning:None,volume:None,agc:None,rigctl_clients:0,fa_pending:0,fw_samples:0,fw_secs:0.0} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
     }
@@ -156,6 +161,15 @@ fn fa_hz(reply:&[u8])->Option<u64> {
     std::str::from_utf8(digits).ok()?.parse().ok()
 }
 /// Set-and-query command for a tuning request: the radio does not answer FAn; the FA; query confirms the result.
+/// Mode from an MD reply ("MD2;"), if it is one: the radio's code 1-5.
+fn md_mode(reply:&[u8])->Option<u8> {
+    match reply { [b'M',b'D',d,b';'] if (b'1'..=b'5').contains(d) => Some(d-b'0'), _=>None }
+}
+/// The radio's MD code for a mode name, and the name for a code.
+fn mode_code(name:&str)->Option<u8> {
+    match name.to_ascii_lowercase().as_str() { "lsb"=>Some(1), "usb"=>Some(2), "cw"=>Some(3), "fm"=>Some(4), "am"=>Some(5), _=>None }
+}
+fn mode_name(code:u8)->&'static str { match code { 1=>"LSB", 2=>"USB", 3=>"CW", 4=>"FM", 5=>"AM", _=>"?" } }
 fn tune_command(hz:u64)->Vec<u8> { format!(";FA{hz:011};FA;").into_bytes() }
 /// FA; queries (each gets one FA reply) in bytes about to be written. Tuning writes are counted where they are sent.
 fn fa_queries(bytes:&[u8])->u32 { bytes.windows(4).filter(|w|*w==b";FA;").count() as u32 }
@@ -243,7 +257,7 @@ impl rigctl::Rig for HamlibRig<'_> {
     fn freq(&self)->Option<u64> { let rx=self.0.lock().unwrap(); rx.radio_hz.or(rx.tune_target) }
     fn tune(&mut self,hz:u64)->std::result::Result<(),i32> {
         let mut rx=self.0.lock().unwrap();
-        if rx.tx.keyed || rx.tx.key_req==Some(true) { return Err(rigctl::RIG_ENAVAIL); }
+        if rx.tx.keyed || rx.tx.key_req==Some(true) || rx.tuner { return Err(rigctl::RIG_ENAVAIL); }
         if !rx.connected { return Err(rigctl::RIG_EIO); }
         rx.tune=Some(hz); rx.radio_hz=None; rx.tune_target=Some(hz); Ok(())
     }
@@ -333,7 +347,7 @@ fn supervise<P:Read+Write>(mut open:impl FnMut(bool,&AtomicBool)->Result<P>,cfg:
         drop(port);
         {
             let mut rx=shared.lock().unwrap();
-            rx.connected=false; rx.queue.clear(); rx.last=None; rx.radio_hz=None; rx.tune=None; rx.tune_target=None; rx.cat_out.clear(); rx.fa_pending=0;
+            rx.connected=false; rx.queue.clear(); rx.last=None; rx.radio_hz=None; rx.tune=None; rx.tune_target=None; rx.cat_out.clear(); rx.fa_pending=0; rx.radio_mode=None;
             if rx.tx.keyed && result.is_err() { rx.tx.safety.fault(Fault::Transport); eprintln!("WARNING: radio connection lost while transmitting; transmit locked out. Check the radio is receiving."); }
             rx.tx.keyed=false; rx.tx.key_req=None; rx.tx.queue.clear(); rx.tx.dial_asked=None;
             rx.tx.safety.disconnected();
@@ -358,7 +372,7 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
     let mut capture=match &cfg.capture { Some(p)=>Some(Capture::new(std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(p)?),MAX_CAPTURE)),None=>None };
     let mut pacer:Option<TxPacer>=None;
     let operation=(|| -> Result<()> {
-    port.write_all(b";UA2;FA;")?;   // start streaming; read the actual dial
+    port.write_all(b";UA2;FA;MD;")?;   // start streaming; read the actual dial and mode
     { let mut rx=shared.lock().unwrap(); rx.connected=true; rx.tx.safety.connected(); rx.radio_up=Some(Instant::now()); rx.firmware=Firmware::Unknown; rx.fw_samples=0; rx.fw_secs=0.0; rx.fa_pending=1; }
     let mut parser=Parser::new(cfg.framing);
     let mut resample=Resampler::new(cfg.rate,48000).ok_or("invalid RX rate")?;
@@ -378,6 +392,9 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
               for event in parser.feed(&buf[..n],pacer.is_some()) {
                 match event {
                     Event::Audio(a)=>push_audio(shared,&mut resample,&a),
+                    Event::Cat(c) if md_mode(&c).is_some()=>{
+                        let mut rx=shared.lock().unwrap(); rx.radio_mode=md_mode(&c); rx.mode_unconfirmed=false;
+                    },
                     Event::Cat(c)=>if let Some(hz)=fa_hz(&c) {
                         let mut rx=shared.lock().unwrap();
                         rx.radio_hz=Some(hz); rx.dial_at=Some(Instant::now()); rx.fa_pending=rx.fa_pending.saturating_sub(1);
@@ -459,7 +476,9 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
             Err(e)=>eprintln!("WARNING: un-key failed ({e}); the radio may still be transmitting. Check it and switch it off if necessary."),
         }
     }
-    let cleanup=port.write_all(b";UA0;");
+    // A mode the Tuner set must not outlive the engine: the next program to key the radio expects USB.
+    let restore_usb=shared.lock().map(|rx|rx.mode_touched || rx.tuner).unwrap_or(true);
+    let cleanup=port.write_all(if restore_usb {b";UA0;MD2;".as_slice()} else {b";UA0;".as_slice()});
     if let Err(ref e)=cleanup { eprintln!("RX stream stop failed: {e}"); }
     let capture_result=if let Some(c)=capture {
         let count=c.len(); let result=c.into_inner().flush(); println!("Captured {count} raw bytes"); result
@@ -489,7 +508,8 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
         // moved): ask, and key only on an FA reply that arrived after the question.
         if matches!(rx.tx.policy,Some(TxPolicy::Segments(_))) {
             match rx.tx.dial_asked {
-                None=>{ rx.tx.dial_asked=Some(Instant::now()); rx.tx.key_req=Some(true); return (b";FA;".to_vec(),None); },
+                // MD; goes first: the radio answers in order, so the mode is current by the time the FA reply is.
+                None=>{ rx.tx.dial_asked=Some(Instant::now()); rx.tx.key_req=Some(true); return (b";MD;FA;".to_vec(),None); },
                 // Only an answer newer than the question, with no other question outstanding, is the current dial.
                 Some(asked) if !(rx.dial_at.is_some_and(|t|t>asked) && rx.fa_pending==0 && rx.tune.is_none())=>{
                     if asked.elapsed()<DIAL_CONFIRM_TIMEOUT { rx.tx.key_req=Some(true); return (Vec::new(),None); }
@@ -503,7 +523,10 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
         let reason=match rx.tx.policy {
             None=>Some("transmit is disabled (start with --tx)".to_string()),
             Some(p)=>p.check(rx.radio_hz).err(),
-        }.or_else(||rx.firmware.tx_block()).or_else(|| match rx.tx.safety.state {
+        }.or_else(||rx.tuner.then(||"the Tuner tab has the radio: transmit is locked until you go back to Operate".to_string()))
+        .or_else(||rx.mode_unconfirmed.then(||"the radio has not confirmed USB after a mode change".to_string()))
+        .or_else(||rx.radio_mode.filter(|m|*m!=2).map(|m|format!("the radio is in {}, not USB",mode_name(m))))
+        .or_else(||rx.firmware.tx_block()).or_else(|| match rx.tx.safety.state {
             RadioState::Receiving=>None,
             RadioState::LockedOut|RadioState::TxUncertain=>Some("transmit is locked out after a safety trip: check the radio, then restart the engine".to_string()),
             _=>Some("the radio is not streaming receive audio".to_string()),
@@ -655,8 +678,9 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner
                     pending_ptt=Some((want,Instant::now()));
                 }
                 if let Some(want)=s.tune_request.take() {
-                    let mut rx=shared.lock().unwrap(); rx.tune=Some(want); rx.radio_hz=None;   // stale until FA reply
-                    pending_tune=Some((want,Instant::now()));
+                    let mut rx=shared.lock().unwrap();
+                    if rx.tuner { eprintln!("TCI tune to {want} Hz ignored: the Tuner tab has the radio"); }
+                    else { rx.tune=Some(want); rx.radio_hz=None; pending_tune=Some((want,Instant::now())); }   // stale until FA reply
                 }
                 // Commit the stream state before acknowledging it to the client.
                 for reply in replies { ws.send(Message::Text(reply.into()))?; }
@@ -697,7 +721,8 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner
                 ws.send(Message::Text(format!("dds:0,{hz};").into()))?;
             }
         }
-        if pending_tune.is_none() {
+        let tuner=shared.lock().unwrap().tuner;
+        if pending_tune.is_none() && !tuner {   // while the Tuner scans, the client keeps its own dial
             let reported=shared.lock().unwrap().radio_hz;
             if let Some(hz)=reported.filter(|h|*h!=s.hz) {   // tuned by the app or the front panel
                 s.hz=hz;
@@ -730,7 +755,11 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner
             if s.transmitting {
                 // TCI transmit: ask the client for the next 20 ms; it answers with TX_AUDIO_STREAM.
                 ws.send(Message::Binary(tx::tx_chrono_frame(TX_CHRONO_FRAMES,chrono).into()))?; chrono=chrono.wrapping_add(1);
-            } else if s.streaming { let frame=shared.lock().unwrap().frame(); ws.send(Message::Binary(frame.into()))?; }
+            } else if s.streaming {
+                // Keep the queue draining while the Tuner has the radio, but send the client nothing to decode.
+                let frame=shared.lock().unwrap().frame();
+                if !tuner { ws.send(Message::Binary(frame.into()))?; }
+            }
             else { shared.lock().unwrap().queue.clear(); }
             deadline+=Duration::from_millis(20);
             if deadline<now { deadline=now+Duration::from_millis(20); shared.lock().unwrap().primed=false; }
@@ -764,7 +793,8 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         "\"reconnects\":{},\"reconnecting\":{},\"monitor\":{},\"tci_loops\":{},\"tci_text\":{},\"tci_binary\":{},",
         "\"firmware\":{},\"firmware_tx_block\":{},\"rx_restarts\":{},\"radio_up_s\":{},\"warming_up\":{},\"drift_hz_min\":{},\"drift_n\":{},",
         "\"tx_pitch_hz\":{},\"tx_pitch_max_hz\":{},\"tx_clip_pct\":{},\"tx_warnings\":{},\"radio_refused\":{},",
-        "\"port\":{},\"driver_warning\":{},\"volume\":{},\"agc\":{},\"rigctld_port\":{},\"rigctld_clients\":{}}}"),
+        "\"port\":{},\"driver_warning\":{},\"volume\":{},\"agc\":{},\"rigctld_port\":{},\"rigctld_clients\":{},",
+        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{}}}"),
         uptime.as_secs_f64(),m.simulate,m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
         rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,
         json_str(&policy),m.max_tx,json_str(&format!("{:?}",rx.tx.safety.state)),rx.tx.keyed,json_opt(rx.tx.safety.last_fault.map(|f|json_str(&format!("{f:?}")))),
@@ -781,7 +811,8 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         format!("[{}]",tone.map(ToneMeter::warnings).unwrap_or_default().iter().map(|w|json_str(w)).collect::<Vec<_>>().join(",")),
         json_opt(rx.tx.radio_refused.as_deref().map(json_str)),
         json_opt(rx.port_name.as_deref().map(json_str)),json_opt(rx.driver_warning.as_deref().map(json_str)),json_opt(rx.volume),json_opt(rx.agc),
-        json_opt(m.rigctld),rx.rigctl_clients)
+        json_opt(m.rigctld),rx.rigctl_clients,
+        json_opt(rx.radio_mode.map(|c|json_str(mode_name(c)))),rx.mode_unconfirmed,rx.tuner)
 }
 /// The WSJT-X instance last heard on UDP: where to send replies, its id, and when it was heard.
 type WsjtxPeer=(SocketAddr,String,Instant);
@@ -854,6 +885,35 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
             ack(cmd,true,if keyed {"un-keying"} else {"not transmitting"})
         },
         "WSJTX_HALT"=>to_wsjtx(wsjtx::halt_tx(&id(),false)),
+        // Expert receive: the Tuner tab takes the radio. Transmit is refused, TCI clients get no audio or dial
+        // changes, and Hamlib cannot tune. Leaving sets USB again, and transmit stays refused until the radio
+        // confirms it.
+        "TUNER"=>{
+            let mut rx=shared.lock().unwrap();
+            match rest.trim() {
+                "on"=>{
+                    if rx.tx.keyed || rx.tx.key_req==Some(true) { return ack(cmd,false,"not while transmitting"); }
+                    rx.tuner=true; rx.tx.key_req=None;
+                    ack(cmd,true,"Tuner has the radio: transmit locked")
+                },
+                "off"=>{
+                    rx.tuner=false;
+                    if rx.connected { rx.cat_out.extend(b";MD2;MD;"); rx.mode_unconfirmed=true; }
+                    ack(cmd,true,"Tuner released the radio: setting USB")
+                },
+                _=>ack(cmd,false,"expected on or off"),
+            }
+        },
+        "MODE"=>{
+            let Some(m)=mode_code(rest.trim()) else { return ack(cmd,false,"expected usb, lsb, cw, am or fm") };
+            let mut rx=shared.lock().unwrap();
+            if !rx.connected { return ack(cmd,false,"radio not connected"); }
+            if rx.tx.keyed || rx.tx.key_req==Some(true) { return ack(cmd,false,"not while transmitting"); }
+            if m!=2 && !rx.tuner { return ack(cmd,false,"modes other than USB only from the Tuner tab"); }
+            rx.cat_out.extend(format!(";MD{m};MD;").bytes()); rx.mode_unconfirmed=true;
+            if m!=2 { rx.mode_touched=true; }
+            ack(cmd,true,&format!("mode {}",mode_name(m)))
+        },
         // nG receive controls. The radio does not answer either command; the last value sent is reported.
         "AGC"=>{
             let v=match rest.trim() { "off"=>0u8, "on"=>1, "digi"=>2, _=>return ack(cmd,false,"expected off, on or digi") };
@@ -1745,13 +1805,13 @@ mod tx_end_to_end {
         let shared=Mutex::new(Rx::with_tx(Some(TxPolicy::Segments(License::Extra)),Duration::from_secs(150)));
         let mut pacer=None; let t=Duration::from_secs(1);
         { let mut rx=shared.lock().unwrap(); rx.radio_hz=Some(14_074_000); rx.firmware=Firmware::Ng; rx.tx.safety.connected(); rx.tx.safety.received_audio(); rx.tx.key_req=Some(true); }
-        let (w,e)=transmit_step(&shared,&mut pacer,t); assert_eq!(w,b";FA;"); assert!(e.is_none());
+        let (w,e)=transmit_step(&shared,&mut pacer,t); assert_eq!(w,b";MD;FA;"); assert!(e.is_none());
         shared.lock().unwrap().tx.key_req=None;                                   // HALT
         let (w,_)=transmit_step(&shared,&mut pacer,t); assert!(w.is_empty());
         assert!(shared.lock().unwrap().tx.dial_asked.is_none(),"cancel forgets the question");
         { let mut rx=shared.lock().unwrap(); rx.dial_at=Some(Instant::now()); rx.fa_pending=0; rx.tx.key_req=Some(true); }  // old answer, then a new request
         let (w,e)=transmit_step(&shared,&mut pacer,t);
-        assert_eq!(w,b";FA;","asks again"); assert!(e.is_none() && pacer.is_none(),"did not key on the old answer");
+        assert_eq!(w,b";MD;FA;","asks again"); assert!(e.is_none() && pacer.is_none(),"did not key on the old answer");
     }
     #[test] fn classic_firmware_never_keys() {
         let mut st=Station::start(14_074_000,Some(License::Extra),Duration::from_secs(150));
@@ -1771,6 +1831,56 @@ mod tx_end_to_end {
         let line=status_json(&st.shared.lock().unwrap(),&meta(),Duration::ZERO);
         assert!(line.contains("roll-off") && line.contains("\"tx_pitch_max_hz\":23"),"{line}");
         let (_,r)=st.finish(); r.unwrap();
+    }
+    #[test] fn tuner_modes_lock_transmit_until_usb_is_confirmed() {
+        let mut st=Station::start(14_074_000,Some(License::Extra),Duration::from_secs(150));
+        let peer=Mutex::new(None);
+        assert!(st.wait(|s|s.shared.lock().unwrap().radio_mode==Some(2),2.0),"startup reads the mode");
+        // Away from USB only from the Tuner tab.
+        assert!(app_command("MODE am",&st.shared,None,&peer).contains("only from the Tuner"));
+        assert!(app_command("TUNER on",&st.shared,None,&peer).contains("\"ok\":true"));
+        st.ws().send(Message::Text("trx:0,true;".into())).unwrap();
+        assert_eq!(st.text(1.0).as_deref(),Some("trx:0,false;"),"the Tuner locks transmit");
+        assert!(st.radio.log().transmissions.is_empty());
+        // TCI clients cannot move the dial under the Tuner.
+        st.ws().send(Message::Text("vfo:0,0,7074000;".into())).unwrap();
+        assert!(app_command("MODE am",&st.shared,None,&peer).contains("\"ok\":true"));
+        assert!(st.wait(|s|s.log().mode==5 && s.shared.lock().unwrap().radio_mode==Some(5),2.0),"AM set and read back");
+        assert_eq!(st.radio.log().hz,14_074_000,"a TCI tune was ignored while the Tuner had the radio");
+        assert!(status_json(&st.shared.lock().unwrap(),&meta(),Duration::ZERO).contains("\"radio_mode\":\"AM\",\"mode_unconfirmed\":false,\"tuner\":true"));
+        // Leaving: USB again, and transmit works once the radio confirms it.
+        assert!(app_command("TUNER off",&st.shared,None,&peer).contains("\"ok\":true"));
+        assert!(st.wait(|s|{ let rx=s.shared.lock().unwrap(); rx.radio_mode==Some(2) && !rx.mode_unconfirmed },2.0));
+        assert_eq!(st.radio.log().mode,2);
+        st.ws().send(Message::Text("trx:0,true;".into())).unwrap();
+        assert_eq!(st.text(1.0).as_deref(),Some("trx:0,true;"));
+        st.ws().send(Message::Text("trx:0,false;".into())).unwrap();
+        assert!(st.wait(|s|!s.shared.lock().unwrap().tx.keyed,2.0));
+        let (_,r)=st.finish(); r.unwrap();
+    }
+    #[test] fn front_panel_mode_change_is_caught_before_keying() {
+        let mut st=Station::start(14_074_000,Some(License::Extra),Duration::from_secs(150));
+        assert!(st.wait(|s|s.shared.lock().unwrap().radio_mode==Some(2),2.0));
+        st.radio.front_panel_mode(5);                               // the engine still believes USB
+        st.ws().send(Message::Text("trx:0,true;".into())).unwrap();
+        assert_eq!(st.text(1.0).as_deref(),Some("trx:0,false;"));
+        assert!(st.radio.log().transmissions.is_empty(),"never keyed in AM");
+        let (_,r)=st.finish(); r.unwrap();
+    }
+    #[test] fn stopping_after_the_tuner_sets_usb_again() {
+        let st=Station::start(7_074_000,None,Duration::from_secs(150));
+        let peer=Mutex::new(None);
+        assert!(app_command("TUNER on",&st.shared,None,&peer).contains("\"ok\":true"));
+        assert!(app_command("MODE lsb",&st.shared,None,&peer).contains("\"ok\":true"));
+        assert!(st.wait(|s|s.log().mode==1,2.0));
+        let radio=st.radio.clone();
+        let (_,r)=st.finish(); r.unwrap();
+        assert_eq!(radio.log().mode,2,"engine stop restores USB: {:?}",radio.log().commands);
+    }
+    #[test] fn md_replies_parse_strictly() {
+        assert_eq!(md_mode(b"MD2;"),Some(2)); assert_eq!(md_mode(b"MD5;"),Some(5));
+        for bad in [&b"MD0;"[..],b"MD6;",b"MD;",b"MD22;",b"FA00014074000;"] { assert_eq!(md_mode(bad),None); }
+        assert_eq!((mode_code("USB"),mode_code("am"),mode_code("rtty")),(Some(2),Some(5),None));
     }
     #[test] fn agc_and_volume_reach_the_radio() {
         let st=Station::start(14_074_000,None,Duration::from_secs(150));
