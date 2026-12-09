@@ -486,7 +486,7 @@ final class Engine {
         func i(_ k: String, _ v: Int) -> Int { d.object(forKey: k) as? Int ?? v }
         func f(_ k: String, _ v: Double) -> Double { d.object(forKey: k) as? Double ?? v }
         simulate = b("simulate", true); port = { let p = d.string(forKey: "port") ?? ""; return p.isEmpty ? "auto" : p }()
-        dialHz = i("dialHz", 14_074_000); rxRate = i("rxRate", 7812); strict = true;   // nG only: strict US framing listenPort = i("listenPort", 50001)
+        dialHz = i("dialHz", 14_074_000); rxRate = i("rxRate", 7812); strict = true; listenPort = i("listenPort", 50001)
         txEnabled = b("txEnabled", false); txMode = TxMode(rawValue: d.string(forKey: "txMode") ?? "") ?? .segments; license = LicenseClass(rawValue: d.string(forKey: "license") ?? "") ?? .extra; maxTx = i("maxTx", 150)
         wsjtxEnabled = b("wsjtxEnabled", true); wsjtxPort = i("wsjtxPort", 2237)
         myCall = d.string(forKey: "myCall") ?? ""; myGrid = d.string(forKey: "myGrid") ?? ""
