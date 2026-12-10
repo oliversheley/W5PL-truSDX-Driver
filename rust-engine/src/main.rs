@@ -3,7 +3,7 @@ use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}
 use std::collections::VecDeque;
 use std::net::{SocketAddr,UdpSocket};
 use bierwave_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
-    safety::{Safety,RadioState,Fault},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,sntp,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ},
+    safety::{Safety,RadioState,Fault},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,sntp,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ,phone_allowed},
     health::{self,Firmware,ToneMeter,DriftTracker},rigctl,ports};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
 /// Log lines go to stderr in one write each, so they can never split a line on stdout when both share a pipe.
@@ -36,11 +36,19 @@ struct TxShared {
     tone:ToneMeter, last_tone:Option<ToneMeter>,
     /// The radio kept receiving after TX0; (it refused to transmit: SWR, ID or supply protection).
     radio_refused:Option<String>,
+    /// Voice from the app's Tuner tab: armed (PHONE on), this request or over is push-to-talk (not TCI), when the
+    /// last microphone block arrived, and the converter for it.
+    phone:bool, phone_req:bool, voice_at:Option<Instant>, voice_down:Downsampler,
 }
+/// Safety-watchdog owner for push-to-talk overs (TCI sessions count up from 1).
+const PHONE_OWNER:u64=u64::MAX;
+/// Push-to-talk un-keys when microphone audio stops arriving for this long (app hung or mic lost).
+const VOICE_STALL:Duration=Duration::from_millis(700);
 impl TxShared {
     fn new(policy:Option<TxPolicy>,max_tx:Duration)->Self {
         Self{policy,safety:Safety::new(policy.is_none(),max_tx),key_req:None,keyed:false,refused:None,
-            queue:VecDeque::new(),client:None,underrun_bytes:0,dropped_bytes:0,transmissions:0,dial_asked:None,sent_bytes:0,level:None,tone:ToneMeter::new(),last_tone:None,radio_refused:None}
+            queue:VecDeque::new(),client:None,underrun_bytes:0,dropped_bytes:0,transmissions:0,dial_asked:None,sent_bytes:0,level:None,tone:ToneMeter::new(),last_tone:None,radio_refused:None,
+            phone:false,phone_req:false,voice_at:None,voice_down:Downsampler::new()}
     }
 }
 struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64, primed:bool, epoch:u64, source_epoch:u64, rate_start:Option<Instant>, rate_samples:u64, resample_clips:u64, rate_ppm:i32, queue_error:f64, frames:u32,
@@ -541,18 +549,26 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
                 Some(_)=>{ rx.tx.dial_asked=None; },
             }
         }
-        let reason=match rx.tx.policy {
-            None=>Some("transmit is disabled (start with --tx)".to_string()),
-            Some(p)=>p.check(rx.radio_hz).err(),
-        }.or_else(||rx.tuner.then(||"the Tuner tab has the radio: transmit is locked until you go back to Operate".to_string()))
-        .or_else(||rx.mode_unconfirmed.then(||"the radio has not confirmed USB after a mode change".to_string()))
-        .or_else(||rx.radio_mode.filter(|m|*m!=2).map(|m|format!("the radio is in {}, not USB",mode_name(m))))
+        let phone=rx.tx.phone_req;
+        let reason=if phone {
+            // Push-to-talk from the Tuner: phone segments for the licence, the whole sideband inside, USB or LSB.
+            (!rx.tx.phone).then(||"voice is not armed in the Tuner tab".to_string())
+            .or_else(||rx.mode_unconfirmed.then(||"the radio has not confirmed its mode yet".to_string()))
+            .or_else(||phone_allowed(rx.tx.policy,rx.radio_hz,rx.radio_mode).err())
+        } else {
+            match rx.tx.policy {
+                None=>Some("transmit is disabled (start with --tx)".to_string()),
+                Some(p)=>p.check(rx.radio_hz).err(),
+            }.or_else(||rx.tuner.then(||"the Tuner tab has the radio: transmit is locked until you go back to Operate".to_string()))
+            .or_else(||rx.mode_unconfirmed.then(||"the radio has not confirmed USB after a mode change".to_string()))
+            .or_else(||rx.radio_mode.filter(|m|*m!=2).map(|m|format!("the radio is in {}, not USB",mode_name(m))))
+        }
         .or_else(||rx.firmware.tx_block()).or_else(|| match rx.tx.safety.state {
             RadioState::Receiving=>None,
             RadioState::LockedOut|RadioState::TxUncertain=>Some("transmit is locked out after a safety trip: check the radio, then restart the engine".to_string()),
             _=>Some("the radio is not streaming receive audio".to_string()),
         });
-        let client=rx.tx.client;
+        let client=if phone {Some(PHONE_OWNER)} else {rx.tx.client};
         if reason.is_none() && rx.tx.safety.request_tx(now,client.unwrap_or(0)) {
             if rx.tx.policy==Some(TxPolicy::AnyFrequency) {   // every such transmission is on record
                 eprintln!("NOTICE: transmitting at {} with frequency checks disabled (--allow-any-frequency): the control operator is responsible",
@@ -562,29 +578,37 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
             *pacer=Some(p);
             rx.tx.safety.key_write_completed();
             rx.tx.keyed=true; rx.tx.transmissions+=1; rx.tx.tone=ToneMeter::new(); rx.tx.radio_refused=None;
+            if phone { rx.tx.voice_at=Some(Instant::now()); eprintln!("Voice: transmitting at {} Hz {}",rx.radio_hz.unwrap_or(0),mode_name(rx.radio_mode.unwrap_or(0))); }
             let streaming=rx.streaming; rx.set_streaming(streaming);   // drop queued receive audio: none while keyed
             return (bytes,Some(TxEvent::Keyed));
         }
         let why=reason.unwrap_or_else(||"refused by the safety state".to_string());
         eprintln!("TX refused: {why}");
-        rx.tx.refused=Some(why);
+        rx.tx.refused=Some(why); rx.tx.phone_req=false;
         return (Vec::new(),None);
     }
-    let client=rx.tx.client;
+    let phone=rx.tx.phone_req;
+    let client=if phone {Some(PHONE_OWNER)} else {rx.tx.client};
     let fault=rx.tx.safety.watchdog(now,client);
+    let stalled=phone && !pacer.as_ref().is_some_and(|p|p.unkeying()) && rx.tx.voice_at.is_none_or(|t|t.elapsed()>VOICE_STALL);
+    if stalled { eprintln!("Voice: microphone audio stopped; un-keying"); }
     let p=pacer.as_mut().unwrap();
     // The watchdog keeps reporting the fault until the tail is out; say so once.
     if let (Some(f),false)=(fault,p.unkeying()) {
         eprintln!("WARNING: transmit stopped ({f:?}). TX is locked out until the engine is restarted; check the radio is receiving.");
     }
-    if fault.is_some() || request==Some(false) { p.begin_unkey(); rx.tx.queue.clear(); }
+    if fault.is_some() || request==Some(false) || stalled { p.begin_unkey(); rx.tx.queue.clear(); }
     let bytes=p.pump(now,&mut rx.tx.queue);
     if p.finished() {
         // The paced 60 ms tail and ;RX;;UA2; are in this write.
         rx.tx.underrun_bytes+=p.underrun_bytes;
         rx.tx.keyed=false; rx.tx.queue.clear();
         let tone=std::mem::take(&mut rx.tx.tone);
-        for w in tone.warnings() { eprintln!("TX check: {w}"); }
+        if phone {
+            // Pitch limits are for WSJT-X tones; for a voice, only drive matters.
+            if tone.clip_fraction()>0.01 { eprintln!("TX check: microphone audio clipped on {:.1}% of samples: lower Mic gain",tone.clip_fraction()*100.0); }
+            rx.tx.phone_req=false; rx.tx.voice_at=None;
+        } else { for w in tone.warnings() { eprintln!("TX check: {w}"); } }
         rx.tx.last_tone=Some(tone);
         *pacer=None;
         return (bytes,Some(TxEvent::Unkeyed));
@@ -695,7 +719,12 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner
                     deadline=Instant::now();
                 }
                 if let Some(want)=s.ptt_request.take() {
-                    let mut rx=shared.lock().unwrap(); rx.tx.key_req=Some(want); rx.tx.refused=None;
+                    let mut rx=shared.lock().unwrap();
+                    if rx.tx.phone_req && (rx.tx.keyed || rx.tx.key_req.is_some()) {
+                        // Push-to-talk owns this over: a TCI request neither keys nor un-keys it.
+                        eprintln!("TCI PTT ignored: push-to-talk is on the air");
+                        if want { rx.tx.refused=Some("push-to-talk is on the air".into()); }
+                    } else { rx.tx.key_req=Some(want); rx.tx.refused=None; rx.tx.phone_req=false; }
                     pending_ptt=Some((want,Instant::now()));
                 }
                 if let Some(want)=s.tune_request.take() {
@@ -752,7 +781,8 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner
             }
         }
         // PTT: confirm only what the radio worker actually did.
-        let (keyed,refused)={ let mut rx=shared.lock().unwrap(); (rx.tx.keyed,rx.tx.refused.take()) };
+        // A push-to-talk over is not this client's: it is never reported as keyed to TCI (WSJT-X would send audio).
+        let (keyed,refused)={ let mut rx=shared.lock().unwrap(); (rx.tx.keyed && !rx.tx.phone_req,rx.tx.refused.take()) };
         if let Some((want,since))=pending_ptt {
             let done=if want { keyed || refused.is_some() } else { !keyed };
             let expired=since.elapsed()>TX_CONFIRM_TIMEOUT;
@@ -761,7 +791,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner
                     // Too slow: cancel the request unless the worker keyed meanwhile (checked under the lock).
                     let mut rx=shared.lock().unwrap(); if !rx.tx.keyed { rx.tx.key_req=None; }
                 }
-                let state=shared.lock().unwrap().tx.keyed;
+                let state={ let rx=shared.lock().unwrap(); rx.tx.keyed && !rx.tx.phone_req };
                 pending_ptt=None;
                 if state && !s.transmitting { down=Downsampler::new(); chrono=0; }
                 s.transmitting=state;
@@ -815,7 +845,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         "\"firmware\":{},\"firmware_tx_block\":{},\"rx_restarts\":{},\"radio_up_s\":{},\"warming_up\":{},\"drift_hz_min\":{},\"drift_n\":{},",
         "\"tx_pitch_hz\":{},\"tx_pitch_max_hz\":{},\"tx_clip_pct\":{},\"tx_warnings\":{},\"radio_refused\":{},",
         "\"port\":{},\"driver_warning\":{},\"volume\":{},\"agc\":{},\"rigctld_port\":{},\"rigctld_clients\":{},",
-        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{}}}"),
+        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{},\"phone\":{},\"phone_keyed\":{},\"phone_block\":{}}}"),
         uptime.as_secs_f64(),m.simulate,m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
         rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,
         json_str(&policy),m.max_tx,json_str(&format!("{:?}",rx.tx.safety.state)),rx.tx.keyed,json_opt(rx.tx.safety.last_fault.map(|f|json_str(&format!("{f:?}")))),
@@ -833,7 +863,8 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         json_opt(rx.tx.radio_refused.as_deref().map(json_str)),
         json_opt(rx.port_name.as_deref().map(json_str)),json_opt(rx.driver_warning.as_deref().map(json_str)),json_opt(rx.volume),json_opt(rx.agc),
         json_opt(m.rigctld),rx.rigctl_clients,
-        json_opt(rx.radio_mode.map(|c|json_str(mode_name(c)))),rx.mode_unconfirmed,rx.tuner)
+        json_opt(rx.radio_mode.map(|c|json_str(mode_name(c)))),rx.mode_unconfirmed,rx.tuner,
+        rx.tx.phone,rx.tx.phone_req && rx.tx.keyed,json_opt(phone_allowed(rx.tx.policy,rx.radio_hz,rx.radio_mode).err().map(|e|json_str(&e))))
 }
 /// The WSJT-X instance last heard on UDP: where to send replies, its id, and when it was heard.
 type WsjtxPeer=(SocketAddr,String,Instant);
@@ -863,7 +894,8 @@ fn emit(lines:&[String])->io::Result<()> {
 fn command_loop(input:impl io::BufRead,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Option<WsjtxPeer>>,stop:&AtomicBool) {
     for line in input.lines() {
         let Ok(line)=line else { break };
-        if emit(&[format!("TRUSDX_ACK {}",app_command(line.trim_end(),shared,udp,peer))]).is_err() { break; }
+        let reply=app_command(line.trim_end(),shared,udp,peer);
+        if !reply.is_empty() && emit(&[format!("TRUSDX_ACK {reply}")]).is_err() { break; }
     }
     if !stopped(stop) { eprintln!("App closed; stopping the engine (radio returns to receive)"); }
     stop.store(true,Ordering::Relaxed);
@@ -876,6 +908,16 @@ fn base64(data:&[u8])->String {
         for i in 0..4 { out.push(if i<=c.len() { A[(n>>(18-6*i)&63) as usize] as char } else { '=' }); }
     }
     out
+}
+/// Standard base64 (with or without padding); None on any other character.
+fn base64_decode(text:&str)->Option<Vec<u8>> {
+    let mut out=Vec::with_capacity(text.len()*3/4); let (mut acc,mut bits)=(0u32,0);
+    for c in text.bytes() {
+        let v=match c { b'A'..=b'Z'=>c-b'A', b'a'..=b'z'=>c-b'a'+26, b'0'..=b'9'=>c-b'0'+52, b'+'=>62, b'/'=>63, b'='=>break, _=>return None };
+        acc=(acc<<6)|u32::from(v); bits+=6;
+        if bits>=8 { bits-=8; out.push((acc>>bits) as u8); }
+    }
+    Some(out)
 }
 fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Option<WsjtxPeer>>)->String {
     let ack=|cmd:&str,ok:bool,why:&str|format!("{{\"cmd\":{},\"ok\":{ok},\"detail\":{}}}",json_str(cmd),json_str(why));
@@ -918,12 +960,59 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
                     ack(cmd,true,"Tuner has the radio: transmit locked")
                 },
                 "off"=>{
-                    rx.tuner=false;
+                    rx.tuner=false; rx.tx.phone=false;
+                    if rx.tx.phone_req { rx.tx.key_req=Some(false); }
                     if rx.connected { rx.cat_out.extend(b";MD2;MD;"); rx.mode_unconfirmed=true; }
                     ack(cmd,true,"Tuner released the radio: setting USB")
                 },
                 _=>ack(cmd,false,"expected on or off"),
             }
+        },
+        // Voice from the Tuner tab. PHONE arms it (Tuner only), PTT keys and un-keys, VOICE carries microphone audio:
+        // base64 float32 little-endian mono at 48 kHz, ~20 ms a line, no acknowledgement.
+        "PHONE"=>{
+            let mut rx=shared.lock().unwrap();
+            match rest.trim() {
+                "on"=>{
+                    if !rx.tuner { return ack(cmd,false,"voice is only from the Tuner tab"); }
+                    if rx.tx.policy.is_none() { return ack(cmd,false,"transmit is disabled (start with --tx)"); }
+                    rx.tx.phone=true; ack(cmd,true,"voice armed")
+                },
+                "off"=>{ rx.tx.phone=false; if rx.tx.phone_req { rx.tx.key_req=Some(false); } ack(cmd,true,"voice off") },
+                _=>ack(cmd,false,"expected on or off"),
+            }
+        },
+        "PTT"=>{
+            let mut rx=shared.lock().unwrap();
+            match rest.trim() {
+                "on"=>{
+                    if !rx.tx.phone { return ack(cmd,false,"voice is not armed"); }
+                    if rx.tx.keyed && !rx.tx.phone_req { return ack(cmd,false,"another transmission is on the air"); }
+                    rx.tx.phone_req=true; rx.tx.key_req=Some(true); rx.tx.refused=None;
+                    rx.tx.voice_at=Some(Instant::now()); rx.tx.voice_down=Downsampler::new();
+                    ack(cmd,true,"keying")
+                },
+                "off"=>{ if rx.tx.phone_req { rx.tx.key_req=Some(false); } ack(cmd,true,"un-keying") },
+                _=>ack(cmd,false,"expected on or off"),
+            }
+        },
+        "VOICE"=>{
+            let Some(bytes)=base64_decode(rest.trim()) else { return String::new() };
+            let samples:Vec<f32>=bytes.chunks_exact(4).map(|b|f32::from_le_bytes([b[0],b[1],b[2],b[3]])).collect();
+            if samples.is_empty() || samples.len()>9600 || samples.iter().any(|v|!v.is_finite()) { return String::new(); }
+            let mut rx=shared.lock().unwrap();
+            if !(rx.tx.phone_req && (rx.tx.keyed || rx.tx.key_req==Some(true))) { return String::new(); }
+            rx.tx.voice_at=Some(Instant::now());
+            if !rx.tx.keyed { return String::new(); }   // still asking the radio for its dial and mode
+            let peak=samples.iter().fold(0.0f32,|m,v|m.max(v.abs()));
+            let mut out=Vec::with_capacity(samples.len()/9+2);
+            rx.tx.voice_down.push(&samples,|v|out.push(tx::encode(v)));
+            rx.tx.level=Some((peak,Instant::now()));
+            rx.tx.tone.push(&samples);
+            rx.tx.queue.extend(out);
+            let max=(NG_TX_HZ*tx::MAX_QUEUED_MS as f64/1000.0) as usize;
+            while rx.tx.queue.len()>max { rx.tx.queue.pop_front(); rx.tx.dropped_bytes+=1; }
+            String::new()
         },
         "MODE"=>{
             let Some(m)=mode_code(rest.trim()) else { return ack(cmd,false,"expected usb, lsb, cw, am or fm") };
@@ -1913,6 +2002,85 @@ mod tx_end_to_end {
         while t.elapsed()<Duration::from_secs(3) && !(radio.log().mode==2 && shared.lock().unwrap().radio_mode==Some(2)) { thread::sleep(Duration::from_millis(20)); }
         assert_eq!((radio.log().mode,shared.lock().unwrap().radio_mode),(2,Some(2)),"{:?}",radio.log().commands);
         stop.store(true,Ordering::SeqCst); worker.join().unwrap().unwrap();
+    }
+    /// 20 ms of a 1 kHz tone at 48 kHz as a VOICE line.
+    fn voice_line(n:u32)->String {
+        let mut b=Vec::new();
+        for i in 0..960u32 { let t=(n*960+i) as f32/48000.0; b.extend((0.3*(2.0*std::f32::consts::PI*1000.0*t).sin()).to_le_bytes()); }
+        format!("VOICE {}",base64(&b))
+    }
+    #[test] fn base64_round_trip() {
+        for len in 0..40 { let d:Vec<u8>=(0..len).map(|i|(i*37+5) as u8).collect(); assert_eq!(base64_decode(&base64(&d)),Some(d)); }
+        assert_eq!(base64_decode("A!"),None);
+    }
+    #[test] fn push_to_talk_from_the_tuner_on_a_phone_frequency() {
+        let st=Station::start(14_200_000,Some(License::Extra),Duration::from_secs(150));
+        let peer=Mutex::new(None);
+        assert!(st.wait(|s|s.shared.lock().unwrap().radio_mode==Some(2),2.0));
+        assert!(app_command("PHONE on",&st.shared,None,&peer).contains("only from the Tuner"));
+        assert!(app_command("PTT on",&st.shared,None,&peer).contains("not armed"));
+        assert!(app_command("TUNER on",&st.shared,None,&peer).contains("\"ok\":true"));
+        assert!(app_command("PHONE on",&st.shared,None,&peer).contains("\"ok\":true"));
+        assert!(app_command("PTT on",&st.shared,None,&peer).contains("\"ok\":true"));
+        // The app streams the microphone every 20 ms.
+        let t=Instant::now(); let mut n=0;
+        while t.elapsed()<Duration::from_millis(1500) {
+            assert_eq!(app_command(&voice_line(n),&st.shared,None,&peer),"","VOICE is not acknowledged");
+            n+=1; thread::sleep(Duration::from_millis(20));
+        }
+        assert!(st.shared.lock().unwrap().tx.keyed,"keyed on 14.200 USB as Extra");
+        assert!(status_json(&st.shared.lock().unwrap(),&meta(),Duration::ZERO).contains("\"phone\":true,\"phone_keyed\":true,\"phone_block\":null"));
+        assert!(app_command("PTT off",&st.shared,None,&peer).contains("\"ok\":true"));
+        assert!(st.wait(|s|!s.shared.lock().unwrap().tx.keyed,2.0));
+        let log=st.radio.log();
+        assert_eq!(log.transmissions.len(),1);
+        assert!(log.transmissions[0].len()>4000,"about a second of voice reached the radio: {} bytes",log.transmissions[0].len());
+        let (_,r)=st.finish(); r.unwrap();
+    }
+    #[test] fn push_to_talk_stops_when_the_microphone_stops() {
+        let st=Station::start(14_200_000,Some(License::Extra),Duration::from_secs(150));
+        let peer=Mutex::new(None);
+        assert!(st.wait(|s|s.shared.lock().unwrap().radio_mode==Some(2),2.0));
+        app_command("TUNER on",&st.shared,None,&peer); app_command("PHONE on",&st.shared,None,&peer);
+        app_command("PTT on",&st.shared,None,&peer);
+        for n in 0..25 { app_command(&voice_line(n),&st.shared,None,&peer); thread::sleep(Duration::from_millis(20)); }
+        assert!(st.shared.lock().unwrap().tx.keyed);
+        // No more VOICE lines and no PTT off (the app hung): un-keyed within the stall limit plus the tail.
+        assert!(st.wait(|s|!s.shared.lock().unwrap().tx.keyed,1.5),"a silent microphone un-keys");
+        assert!(!st.shared.lock().unwrap().tx.phone_req);
+        let (_,r)=st.finish(); r.unwrap();
+    }
+    #[test] fn push_to_talk_refused_outside_phone_privileges() {
+        let st=Station::start(14_074_000,Some(License::Extra),Duration::from_secs(150));
+        let peer=Mutex::new(None);
+        assert!(st.wait(|s|s.shared.lock().unwrap().radio_mode==Some(2),2.0));
+        app_command("TUNER on",&st.shared,None,&peer); app_command("PHONE on",&st.shared,None,&peer);
+        app_command("PTT on",&st.shared,None,&peer);
+        for n in 0..20 { app_command(&voice_line(n),&st.shared,None,&peer); thread::sleep(Duration::from_millis(20)); }
+        // Refused (the TCI session takes the message): the request is dropped and the status says why.
+        assert!(st.wait(|s|{ let rx=s.shared.lock().unwrap(); !rx.tx.phone_req && rx.tx.key_req.is_none() },1.0));
+        assert!(status_json(&st.shared.lock().unwrap(),&meta(),Duration::ZERO).contains("is not inside a phone segment authorised for Extra"));
+        assert!(st.radio.log().transmissions.is_empty(),"never keyed in the FT8 data segment");
+        let (_,r)=st.finish(); r.unwrap();
+    }
+    #[test] fn tci_cannot_ride_or_end_a_push_to_talk_over() {
+        let mut st=Station::start(14_200_000,Some(License::Extra),Duration::from_secs(150));
+        let peer=Mutex::new(None);
+        assert!(st.wait(|s|s.shared.lock().unwrap().radio_mode==Some(2),2.0));
+        app_command("TUNER on",&st.shared,None,&peer); app_command("PHONE on",&st.shared,None,&peer);
+        app_command("PTT on",&st.shared,None,&peer);
+        let mut n=0;
+        while !st.shared.lock().unwrap().tx.keyed && n<60 { app_command(&voice_line(n),&st.shared,None,&peer); n+=1; thread::sleep(Duration::from_millis(20)); }
+        assert!(st.shared.lock().unwrap().tx.keyed);
+        st.ws().send(Message::Text("trx:0,true;".into())).unwrap();
+        for _ in 0..10 { app_command(&voice_line(n),&st.shared,None,&peer); n+=1; thread::sleep(Duration::from_millis(20)); }
+        assert_eq!(st.text(1.0).as_deref(),Some("trx:0,false;"),"WSJT-X is never told it is transmitting");
+        st.ws().send(Message::Text("trx:0,false;".into())).unwrap();
+        for _ in 0..15 { app_command(&voice_line(n),&st.shared,None,&peer); n+=1; thread::sleep(Duration::from_millis(20)); }
+        assert!(st.shared.lock().unwrap().tx.keyed,"a TCI un-key does not end the voice over");
+        app_command("TUNER off",&st.shared,None,&peer);
+        assert!(st.wait(|s|!s.shared.lock().unwrap().tx.keyed,2.0),"leaving the Tuner ends it");
+        let (_,r)=st.finish(); r.unwrap();
     }
     #[test] fn md_replies_parse_strictly() {
         assert_eq!(md_mode(b"MD2;"),Some(2)); assert_eq!(md_mode(b"MD5;"),Some(5));

@@ -73,6 +73,47 @@ pub fn tx_allowed(license:License,dial_hz:u64)->Result<(),String> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Phone (SSB voice) from the Tuner tab
+
+/// Where phone emissions are authorised in ITU Region 2 (47 CFR 97.301 and 97.305; ARRL band chart). 60 m is left
+/// out on purpose: its rules are in transition (five channels vs 5.3515-5.3665 MHz), so the engine does not guess.
+pub const EXTRA_PHONE_SEGMENTS:[(u64,u64);8]=[
+    (1_800_000,2_000_000),(3_600_000,4_000_000),(7_125_000,7_300_000),(14_150_000,14_350_000),
+    (18_110_000,18_168_000),(21_200_000,21_450_000),(24_930_000,24_990_000),(28_300_000,29_700_000)];
+pub const GENERAL_PHONE_SEGMENTS:[(u64,u64);8]=[
+    (1_800_000,2_000_000),(3_800_000,4_000_000),(7_175_000,7_300_000),(14_225_000,14_350_000),
+    (18_110_000,18_168_000),(21_275_000,21_450_000),(24_930_000,24_990_000),(28_300_000,29_700_000)];
+pub const TECHNICIAN_PHONE_SEGMENTS:[(u64,u64);1]=[(28_300_000,28_500_000)];
+/// Lowest and highest audio the radio passes on transmit: the nG CAT audio runs at 4807.69 Hz, so voice is
+/// band-limited to ~2.4 kHz; 100 Hz below is the low edge of SSB speech.
+pub const PHONE_LOW_HZ:u64=100;
+impl License {
+    pub fn phone_segments(self)->&'static [(u64,u64)] {
+        match self { Self::Technician=>&TECHNICIAN_PHONE_SEGMENTS, Self::General=>&GENERAL_PHONE_SEGMENTS, Self::Extra=>&EXTRA_PHONE_SEGMENTS }
+    }
+}
+/// Can SSB voice on this dial and sideband (radio MD code 1 LSB, 2 USB) stay inside a phone segment? The whole
+/// occupied band (dial-2404..dial-100 for LSB, dial+100..dial+2404 for USB) must fit.
+pub fn phone_allowed(policy:Option<TxPolicy>,dial_hz:Option<u64>,mode:Option<u8>)->Result<(),String> {
+    let (lo,hi)=match (mode,dial_hz) {
+        (Some(1),Some(d))=>(d.saturating_sub(NG_MAX_AUDIO_HZ),d.saturating_sub(PHONE_LOW_HZ)),
+        (Some(2),Some(d))=>(d+PHONE_LOW_HZ,d+NG_MAX_AUDIO_HZ),
+        (Some(m),_) if m!=1 && m!=2=>return Err("voice needs USB or LSB".into()),
+        (None,_)=>return Err("the radio has not reported its mode".into()),
+        (_,None)=>return Err("the radio has not reported its dial frequency".into()),
+        _=>unreachable!(),
+    };
+    match policy {
+        None=>Err("transmit is disabled (start with --tx)".into()),
+        Some(TxPolicy::AnyFrequency)=>Ok(()),
+        Some(TxPolicy::Segments(l))=>{
+            if l.phone_segments().iter().any(|&(a,b)|lo>=a && hi<=b) { Ok(()) }
+            else { Err(format!("{lo}-{hi} Hz is not inside a phone segment authorised for {l:?}")) }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // 48 kHz -> 4807.69 Hz conversion
 
 const HALF:usize=480;           // taps either side: 961-tap Blackman-windowed sinc
@@ -366,6 +407,23 @@ mod tests {
     }
     /// What WSJT-X 3.0 actually sends for a chrono asking `length` = L floats: L floats of audio (L/2 frames),
     /// then another L floats of uninitialised buffer. Seen on the radio as "non-finite sample" and as clipping.
+    #[test] fn phone_segments_follow_license_and_sideband() {
+        let x=Some(TxPolicy::Segments(License::Extra)); let g=Some(TxPolicy::Segments(License::General));
+        assert!(phone_allowed(x,Some(14_200_000),Some(2)).is_ok());
+        assert!(phone_allowed(g,Some(14_200_000),Some(2)).is_err(),"General phone starts at 14.225");
+        assert!(phone_allowed(x,Some(14_150_000),Some(2)).is_ok());
+        assert!(phone_allowed(x,Some(14_150_000),Some(1)).is_err(),"LSB at the edge spills into the data segment");
+        assert!(phone_allowed(x,Some(14_349_000),Some(2)).is_err(),"USB at the top edge spills out of the band");
+        assert!(phone_allowed(x,Some(7_200_000),Some(1)).is_ok());
+        assert!(phone_allowed(x,Some(7_126_000),Some(1)).is_err());
+        assert!(phone_allowed(x,Some(3_850_000),Some(1)).is_ok() && phone_allowed(g,Some(3_750_000),Some(1)).is_err());
+        assert!(phone_allowed(x,Some(5_357_000),Some(2)).is_err(),"60 m phone is not offered");
+        assert!(phone_allowed(x,Some(14_074_000),Some(2)).is_err(),"FT8 is in the data segment");
+        assert!(phone_allowed(x,Some(14_200_000),Some(3)).is_err(),"CW mode is not voice");
+        assert!(phone_allowed(x,Some(14_200_000),None).is_err() && phone_allowed(x,None,Some(2)).is_err());
+        assert!(phone_allowed(None,Some(14_200_000),Some(2)).is_err());
+        assert!(phone_allowed(Some(TxPolicy::Segments(License::Technician)),Some(28_400_000),Some(2)).is_ok());
+    }
     #[test] fn wsjtx_tx_audio_with_junk_tail() {
         let c=tx_chrono_frame(960,0);
         let len=u32::from_le_bytes(c[20..24].try_into().unwrap());
