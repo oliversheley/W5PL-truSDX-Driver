@@ -79,6 +79,7 @@
 				DAF6AA633395B1B76148E35B /* Frameworks */,
 				943E4BBD9B51C81965501BA3 /* Resources */,
 				A9698C251AAF4CDDA1E6A2CD /* Build Rust engine */,
+				B7C1D2E3F4A5B6C7D8E9F0A1 /* Install to Applications */,
 			);
 			buildRules = (
 			);
@@ -147,6 +148,26 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
 			shellScript = "set -e\n# Build the Rust engine and put it next to the app executable (Contents/MacOS/bierwave-engine).\nif [ -f \"$HOME/.cargo/env\" ]; then . \"$HOME/.cargo/env\"; fi\ncd \"$SRCROOT/..\"\ncargo build --locked --release\nmkdir -p \"$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH\"\ncp target/release/bierwave-engine \"$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/bierwave-engine\"\n";
+			showEnvVarsInLog = 0;
+		};
+		B7C1D2E3F4A5B6C7D8E9F0A1 /* Install to Applications */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Install to Applications";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -e\n# Keep the newest build in /Applications so BierWave opens from Launchpad and Finder.\nAPP=\"$TARGET_BUILD_DIR/$WRAPPER_NAME\"\nDEST=\"/Applications/$WRAPPER_NAME\"\nif [ ! -w /Applications ]; then\n    echo \"warning: /Applications is not writable; $WRAPPER_NAME was not installed there\"\n    exit 0\nfi\nrm -rf \"$DEST.new\"\nditto \"$APP\" \"$DEST.new\"\ncodesign --force --deep --sign - \"$DEST.new\"\nrm -rf \"$DEST\"\nmv \"$DEST.new\" \"$DEST\"\necho \"Installed $DEST\"\n";
 			showEnvVarsInLog = 0;
 		};
 /* End PBXShellScriptBuildPhase section */
