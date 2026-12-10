@@ -70,6 +70,10 @@ struct EngineStatus: Decodable {
     var radioMode: String?
     var modeUnconfirmed: Bool?
     var tuner: Bool?
+    // Voice from the Tuner (engine 0.6): armed, on the air, and why voice would be refused on this dial/mode.
+    var phone: Bool?
+    var phoneKeyed: Bool?
+    var phoneBlock: String?
 }
 
 struct ClockMsg: Decodable { var server: String; var ok: Bool; var offsetMs: Double?; var rttMs: Double?; var error: String?; var answered: Int?; var asked: Int? }

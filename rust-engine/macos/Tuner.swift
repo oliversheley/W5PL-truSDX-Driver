@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import AVFoundation
 
 // MARK: - Tuner (expert receive): manual tuning, modes, band sweep and scanner
 //
@@ -62,6 +63,9 @@ final class Tuner {
         TunerMemory(name: "60 m channel 1", hz: 5_330_500, mode: "USB"),
         TunerMemory(name: "40 m SSB", hz: 7_200_000, mode: "LSB"),
         TunerMemory(name: "20 m SSB", hz: 14_230_000, mode: "USB"),
+        TunerMemory(name: "Maritime Mobile Net", hz: 14_300_000, mode: "USB"),
+        TunerMemory(name: "Hurricane Watch Net", hz: 14_325_000, mode: "USB"),
+        TunerMemory(name: "75 m SSB", hz: 3_900_000, mode: "LSB"),
     ]
 
     // Ownership
@@ -108,6 +112,15 @@ final class Tuner {
     var memoryName = ""
     var naming = false
     @ObservationIgnored private var task: Task<Void, Never>?
+
+    // Voice (push-to-talk)
+    var voiceArmed = false
+    var talking = false
+    var latch = false
+    var micGain: Double = UserDefaults.standard.object(forKey: "micGain") as? Double ?? 1.0 { didSet { UserDefaults.standard.set(micGain, forKey: "micGain"); voice.gain = Float(micGain) } }
+    var micLevel: Float = 0
+    var talkSince: Date?
+    @ObservationIgnored let voice = VoiceCapture()
     @ObservationIgnored private var skipRequested = false
 
     init() {
@@ -144,6 +157,7 @@ final class Tuner {
 
     func exit() {
         guard let e = e, active else { return }
+        disarmVoice()
         stopAll()
         active = false
         wantMode = "USB"
@@ -162,6 +176,52 @@ final class Tuner {
         stoppedOn = nil; scanStatus = ""
         collectAfter = nil; collected = []
     }
+
+    // MARK: Voice
+
+    /// The sideband by convention: LSB below 10 MHz, USB above (60 m is USB but voice there is not offered).
+    static func conventionalSideband(_ hz: UInt64) -> String { hz < 10_000_000 ? "LSB" : "USB" }
+
+    func armVoice() {
+        guard let e = e else { return }
+        guard e.running else { e.flash("Start the engine first"); return }
+        guard e.txEnabled else { e.flash("Turn on Enable TX on the Operate tab (stop the engine first), then arm voice"); return }
+        VoiceCapture.authorize { [weak self] ok in
+            guard let self = self, let e = self.e else { return }
+            guard ok else { e.flash("BierWave has no microphone access: allow it in System Settings › Privacy & Security › Microphone"); return }
+            self.voice.gain = Float(self.micGain)
+            self.voice.onLevel = { [weak self] p in DispatchQueue.main.async { self?.micLevel = p } }
+            self.voice.onBlock = { [weak self] b in
+                let line = VoiceCapture.line(b)
+                DispatchQueue.main.async { self?.e?.send(line) }
+            }
+            do { try self.voice.start() } catch { e.flash(error.localizedDescription); return }
+            e.send("PHONE on")
+            let sb = Tuner.conventionalSideband(e.dial)
+            if self.currentMode != sb { self.setMode(sb) }
+            self.voiceArmed = true
+            e.note("Voice armed: push to talk from the Tuner (WSJT-X stays locked out)", .app)
+        }
+    }
+    func disarmVoice() {
+        guard voiceArmed else { return }
+        talk(false)
+        voice.stop()
+        voiceArmed = false; micLevel = 0
+        if e?.running == true { e?.send("PHONE off") }
+    }
+    /// Push-to-talk. The engine checks the licence's phone segments, the sideband and the radio's mode before keying.
+    func talk(_ on: Bool) {
+        guard let e = e, voiceArmed, on != talking else { return }
+        talking = on
+        voice.sending = on
+        e.send(on ? "PTT on" : "PTT off")
+        talkSince = on ? Date() : nil
+        if !on { voice.sending = false }
+    }
+    /// Why voice would be refused here, from the engine (nil: the dial and sideband are inside your phone privileges).
+    var voiceBlock: String? { e?.status?.phoneBlock }
+    var onAir: Bool { e?.status?.phoneKeyed == true }
 
     // MARK: Tuning
 
@@ -200,9 +260,9 @@ final class Tuner {
     func band(_ b: Band) {
         if let m = Modes.dials["FT8"]?[b.name], b.name != "60m" {
             // The phone end is where voices are; near the digital spots otherwise.
-            let voice: [String: UInt64] = ["160m": 1_900_000, "80m": 3_850_000, "40m": 7_200_000, "20m": 14_230_000,
+            let phone: [String: UInt64] = ["160m": 1_900_000, "80m": 3_850_000, "40m": 7_200_000, "20m": 14_230_000,
                                            "17m": 18_140_000, "15m": 21_300_000, "12m": 24_960_000, "10m": 28_400_000]
-            tune(voice[b.name] ?? m)
+            tune(phone[b.name] ?? m)
             setModeIfRunning(b.lowHz < 10_000_000 ? "LSB" : "USB")
         } else {
             tune(b.lowHz)
@@ -239,6 +299,11 @@ final class Tuner {
     /// Every spectrum while the Tuner is open (512 bins over 0-3.9 kHz of audio, in dB).
     func spectrum(_ db: [Double]) {
         snr = Tuner.signal(db)
+        // Push-to-talk that the engine refused or ended (time limit, stalled mic, out of privileges): stop sending.
+        if talking, !onAir, let since = talkSince, Date().timeIntervalSince(since) > 2.5 {
+            if let why = e?.status?.txRefused ?? voiceBlock { e?.flash("Not transmitted: \(why)") }
+            talk(false)
+        }
         if let after = collectAfter, Date() >= after { collected.append(db) }
     }
     /// Strongest signal above the median (the noise floor) between 300 and 2700 Hz of audio. Bins are ~7.6 Hz
@@ -405,6 +470,95 @@ final class Tuner {
     static func mhz(_ hz: UInt64) -> String { String(format: "%.4f", Double(hz) / 1e6) }
 }
 
+// MARK: - Microphone
+
+/// Captures the Mac's microphone as 48 kHz mono float, applies the operator's gain and a soft limiter, and hands
+/// 20 ms blocks (960 samples) to `onBlock` while `sending` is on. Runs while voice is armed, so pressing
+/// push-to-talk starts audio at once; the input meter works whether or not it is sending.
+final class VoiceCapture {
+    private let engine = AVAudioEngine()
+    private var converter: AVAudioConverter?
+    private let out = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
+    private var pending: [Float] = []
+    private let lock = NSLock()
+    private var _sending = false
+    private var _gain: Float = 1
+    var onBlock: (([Float]) -> Void)?
+    var onLevel: ((Float) -> Void)?
+    var sending: Bool { get { lock.withLock { _sending } } set { lock.withLock { _sending = newValue; if !newValue { pending.removeAll() } } } }
+    var gain: Float { get { lock.withLock { _gain } } set { lock.withLock { _gain = newValue } } }
+    private(set) var running = false
+
+    static func authorize(_ done: @escaping (Bool) -> Void) {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: done(true)
+        case .notDetermined: AVCaptureDevice.requestAccess(for: .audio) { ok in DispatchQueue.main.async { done(ok) } }
+        default: done(false)
+        }
+    }
+
+    func start() throws {
+        guard !running else { return }
+        let input = engine.inputNode
+        let inFormat = input.outputFormat(forBus: 0)
+        guard inFormat.sampleRate > 0, let conv = AVAudioConverter(from: inFormat, to: out) else {
+            throw NSError(domain: "BierWave", code: 1, userInfo: [NSLocalizedDescriptionKey: "No microphone input is available"])
+        }
+        converter = conv
+        input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] buffer, _ in self?.process(buffer) }
+        engine.prepare()
+        try engine.start()
+        running = true
+    }
+    func stop() {
+        guard running else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        running = false
+        sending = false
+    }
+
+    private func process(_ buffer: AVAudioPCMBuffer) {
+        guard let conv = converter else { return }
+        let ratio = out.sampleRate / buffer.format.sampleRate
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64)
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: out, frameCapacity: capacity) else { return }
+        var given = false
+        var err: NSError?
+        conv.convert(to: outBuf, error: &err) { _, status in
+            if given { status.pointee = .noDataNow; return nil }
+            given = true; status.pointee = .haveData; return buffer
+        }
+        guard err == nil, let ch = outBuf.floatChannelData?[0] else { return }
+        let n = Int(outBuf.frameLength)
+        let g = gain
+        var peak: Float = 0
+        var samples = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            // Soft limiter: linear to 0.7, then a tanh knee towards 0.95 so peaks never hard-clip the radio.
+            var v = ch[i] * g
+            let a = abs(v)
+            if a > 0.7 { v = (v < 0 ? -1 : 1) * (0.7 + 0.25 * tanhf((a - 0.7) / 0.25)) }
+            samples[i] = v
+            peak = max(peak, abs(v))
+        }
+        onLevel?(peak)
+        lock.lock()
+        guard _sending else { lock.unlock(); return }
+        pending.append(contentsOf: samples)
+        var blocks: [[Float]] = []
+        while pending.count >= 960 { blocks.append(Array(pending.prefix(960))); pending.removeFirst(960) }
+        lock.unlock()
+        for b in blocks { onBlock?(b) }
+    }
+
+    static func line(_ samples: [Float]) -> String {
+        var data = Data(capacity: samples.count * 4)
+        for v in samples { var le = v.bitPattern.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+        return "VOICE " + data.base64EncodedString()
+    }
+}
+
 // MARK: - View
 
 struct TunerTab: View {
@@ -419,6 +573,7 @@ struct TunerTab: View {
                         TunerDial(e: e, t: t)
                         TunerBands(e: e, t: t)
                         TunerModes(e: e, t: t)
+                        TunerTalk(e: e, t: t)
                     }
                 }
                 .scrollIndicators(.never)
@@ -443,7 +598,10 @@ struct TunerTab: View {
     var banner: some View {
         HStack(spacing: 10) {
             Image(systemName: "dial.medium").foregroundStyle(Theme.amber)
-            if e.running {
+            if e.running && t.voiceArmed {
+                Text("Tuner has the radio, voice armed.").fontWeight(.semibold)
+                + Text(" Only push-to-talk can transmit, inside your phone privileges. WSJT-X stays locked out; another tab disarms voice, sets USB and tunes back.")
+            } else if e.running {
                 Text("Tuner has the radio.").fontWeight(.semibold)
                 + Text(" Transmit is locked and WSJT-X gets no audio. Its frequency is saved (\(Tuner.mhz(t.savedHz ?? e.dial)) MHz); another tab sets USB and tunes back.")
             } else {
@@ -839,5 +997,72 @@ struct TunerMemories: View {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct TunerTalk: View {
+    @Bindable var e: Engine
+    @Bindable var t: Tuner
+    var body: some View {
+        Panel(title: "Talk", icon: "mic.fill", iconColor: t.onAir ? Theme.red : Theme.cyan) {
+            if !t.voiceArmed {
+                Text("Push-to-talk from the Mac's microphone, on SSB inside your licence's phone segments. Needs Enable TX (Operate tab).")
+                    .font(.system(size: 11)).foregroundStyle(Theme.text2).fixedSize(horizontal: false, vertical: true)
+                Button { t.armVoice() } label: { Label("Arm voice", systemImage: "mic.badge.plus").frame(maxWidth: .infinity) }
+                    .buttonStyle(.bordered).disabled(!e.running)
+            } else {
+                status
+                pttButton
+                Toggle("Latch: click to start, click to stop", isOn: $t.latch).toggleStyle(.checkbox).font(.system(size: 11))
+                    .disabled(t.talking)
+                HStack(spacing: 8) {
+                    Text("Mic").font(.system(size: 11)).foregroundStyle(Theme.text2)
+                    LevelMeter(dbfs: t.micLevel > 0 ? Double(20 * log10(t.micLevel)) : nil).frame(height: 8)
+                }
+                LabeledSlider(label: "Gain", value: $t.micGain, range: 0.25...4, step: 0.05) { String(format: "%+.0f dB", 20 * log10($0)) }
+                Text("Speak at a normal level: the meter should reach the yellow on peaks. The limiter stops hard clipping.")
+                    .font(.system(size: 10.5)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true)
+                Button("Disarm voice") { t.disarmVoice() }.buttonStyle(.link).font(.system(size: 11))
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    @ViewBuilder var status: some View {
+        if t.onAir {
+            TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                let s = Int(Date().timeIntervalSince(t.talkSince ?? Date()))
+                Label("ON AIR \(s / 60):\(String(format: "%02d", s % 60)) · limit \(e.maxTx) s", systemImage: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 12, weight: .bold).monospacedDigit()).foregroundStyle(Theme.red)
+            }
+        } else if t.talking {
+            Label("Keying… (checking dial and mode)", systemImage: "hourglass").font(.system(size: 11.5)).foregroundStyle(Theme.amber)
+        } else if let why = t.voiceBlock {
+            Label("Not here: \(why)", systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 11)).foregroundStyle(Theme.amber).fixedSize(horizontal: false, vertical: true)
+        } else {
+            Label("Inside your phone privileges (\(t.currentMode))", systemImage: "checkmark.circle.fill")
+                .font(.system(size: 11)).foregroundStyle(Theme.green)
+        }
+    }
+    var pttButton: some View {
+        let blocked = t.voiceBlock != nil && !t.talking
+        return Text(t.talking ? (t.latch ? "TALKING · click to stop" : "TALKING") : (t.latch ? "Click to talk" : "Hold to talk"))
+            .font(.system(size: 15, weight: .bold))
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .foregroundStyle(blocked ? Theme.text3 : Color.white)
+            .background(RoundedRectangle(cornerRadius: 10).fill(t.talking ? Theme.red : (blocked ? Theme.inset : Theme.blue)))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(t.talking ? Color.white.opacity(0.6) : Theme.border))
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { _ in if !t.latch && !t.talking && !blocked { t.talk(true) } }
+                .onEnded { _ in
+                    if t.latch { if t.talking { t.talk(false) } else if !blocked { t.talk(true) } }
+                    else { t.talk(false) }
+                })
+            .accessibilityElement()
+            .accessibilityLabel(t.talking ? "Stop talking" : "Push to talk")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { if t.talking { t.talk(false) } else if !blocked { t.talk(true) } }
+            .help(blocked ? (t.voiceBlock ?? "") : "Transmit your voice while held (or click on/off with Latch)")
     }
 }

@@ -425,7 +425,10 @@ struct TopBar: View {
             Spacer(minLength: 10)
             connection
             firmwarePill
-            if e.tuner.active && e.running { Pill(text: "RX only", color: Theme.amber).help("The Tuner tab has the radio: transmit is locked until you leave it") }
+            if e.tuner.active && e.running {
+                if e.tuner.voiceArmed { Pill(text: e.tuner.onAir ? "ON AIR" : "Voice armed", color: e.tuner.onAir ? Theme.red : Theme.amber).help("Push-to-talk from the Tuner tab; WSJT-X is locked out") }
+                else { Pill(text: "RX only", color: Theme.amber).help("The Tuner tab has the radio: transmit is locked until you leave it") }
+            }
             station
             Button { e.running ? e.stop() : e.start() } label: {
                 Label(e.running ? "Stop" : "Start", systemImage: e.running ? "stop.fill" : "play.fill").frame(width: 66)
