@@ -121,6 +121,10 @@ final class Tuner {
     var micLevel: Float = 0
     var talkSince: Date?
     @ObservationIgnored let voice = VoiceCapture()
+    @ObservationIgnored private var keyMonitor: Any?
+    @ObservationIgnored private var resignObserver: Any?
+    /// The push-to-talk key: ` (backtick, under Esc). keyCode 50 on ANSI and ISO keyboards.
+    static let pttKeyCode: UInt16 = 50
     @ObservationIgnored private var skipRequested = false
 
     init() {
@@ -200,11 +204,13 @@ final class Tuner {
             let sb = Tuner.conventionalSideband(e.dial)
             if self.currentMode != sb { self.setMode(sb) }
             self.voiceArmed = true
-            e.note("Voice armed: push to talk from the Tuner (WSJT-X stays locked out)", .app)
+            self.installKeyPTT()
+            e.note("Voice armed: push to talk from the Tuner, or hold the ` key (WSJT-X stays locked out)", .app)
         }
     }
     func disarmVoice() {
         guard voiceArmed else { return }
+        removeKeyPTT()
         talk(false)
         voice.stop()
         voiceArmed = false; micLevel = 0
@@ -219,6 +225,35 @@ final class Tuner {
         talkSince = on ? Date() : nil
         if !on { voice.sending = false }
     }
+    /// Hold ` to talk (or press to toggle with Latch). Only while BierWave is the active app and not typing in a
+    /// field; key repeat is ignored; switching away from the window releases it, so a key can never stay down.
+    private func installKeyPTT() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] ev in
+            guard let self = self, self.voiceArmed, ev.keyCode == Tuner.pttKeyCode,
+                  ev.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return ev }
+            if NSApp.keyWindow?.firstResponder is NSText { return ev }   // typing a frequency or a name
+            if ev.type == .keyDown {
+                if !ev.isARepeat {
+                    if self.latch { self.talk(!self.talking) }
+                    else if self.voiceBlock == nil || self.talking { self.talk(true) }
+                    else { self.e?.flash("Not here: \(self.voiceBlock ?? "")") }
+                }
+            } else if !self.latch {
+                self.talk(false)
+            }
+            return nil   // the key is push-to-talk, not a character
+        }
+        resignObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] _ in
+            if self?.latch == false { self?.talk(false) }
+        }
+    }
+    private func removeKeyPTT() {
+        if let m = keyMonitor { NSEvent.removeMonitor(m) }
+        if let o = resignObserver { NotificationCenter.default.removeObserver(o) }
+        keyMonitor = nil; resignObserver = nil
+    }
+
     /// Why voice would be refused here, from the engine (nil: the dial and sideband are inside your phone privileges).
     var voiceBlock: String? { e?.status?.phoneBlock }
     var onAir: Bool { e?.status?.phoneKeyed == true }
@@ -1020,7 +1055,7 @@ struct TunerTalk: View {
                     LevelMeter(dbfs: t.micLevel > 0 ? Double(20 * log10(t.micLevel)) : nil).frame(height: 8)
                 }
                 LabeledSlider(label: "Gain", value: $t.micGain, range: 0.25...4, step: 0.05) { String(format: "%+.0f dB", 20 * log10($0)) }
-                Text("Speak at a normal level: the meter should reach the yellow on peaks. The limiter stops hard clipping.")
+                Text("Hold the ` key (under Esc) to talk from the keyboard. Speak at a normal level: the meter should reach the yellow on peaks.")
                     .font(.system(size: 10.5)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true)
                 Button("Disarm voice") { t.disarmVoice() }.buttonStyle(.link).font(.system(size: 11))
             }
@@ -1028,7 +1063,13 @@ struct TunerTalk: View {
         .fixedSize(horizontal: false, vertical: true)
     }
     @ViewBuilder var status: some View {
-        if t.onAir {
+        if e.lockedOut {
+            HStack {
+                Label("Locked out after a safety trip", systemImage: "lock.fill").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.red)
+                Spacer()
+                Button("Re-arm") { e.rearm() }.buttonStyle(.borderedProminent).tint(Theme.red).controlSize(.small)
+            }
+        } else if t.onAir {
             TimelineView(.periodic(from: .now, by: 0.5)) { _ in
                 let s = Int(Date().timeIntervalSince(t.talkSince ?? Date()))
                 Label("ON AIR \(s / 60):\(String(format: "%02d", s % 60)) · limit \(e.maxTx) s", systemImage: "dot.radiowaves.left.and.right")
@@ -1066,6 +1107,6 @@ struct TunerTalk: View {
             .accessibilityLabel(t.talking ? "Stop talking" : "Push to talk")
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { if t.talking { t.talk(false) } else if !blocked { t.talk(true) } }
-            .help(blocked ? (t.voiceBlock ?? "") : "Transmit your voice while held (or click on/off with Latch)")
+            .help(blocked ? (t.voiceBlock ?? "") : "Transmit your voice while held, or hold the ` key (with Latch: click or press to start and stop)")
     }
 }

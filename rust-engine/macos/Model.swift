@@ -74,6 +74,9 @@ struct EngineStatus: Decodable {
     var phone: Bool?
     var phoneKeyed: Bool?
     var phoneBlock: String?
+    // Emergency fast start: the radio's USB serial, and whether nG is trusted from an earlier session (unconfirmed).
+    var portSerial: String?
+    var fwTrusted: Bool?
 }
 
 struct ClockMsg: Decodable { var server: String; var ok: Bool; var offsetMs: Double?; var rttMs: Double?; var error: String?; var answered: Int?; var asked: Int? }
@@ -611,6 +614,11 @@ final class Engine {
         if txEnabled {
             a.append("--tx")
             a += txMode == .anyFrequency ? ["--allow-any-frequency"] : ["--license", license.rawValue]
+            // In any-frequency (emergency) mode, the radio confirmed as nG before may transmit at once; the engine
+            // still measures it and blocks if it is not what was trusted.
+            if txMode == .anyFrequency, let serial = UserDefaults.standard.string(forKey: "confirmedNgSerial"), !serial.isEmpty {
+                a += ["--trust-ng", serial]
+            }
             a += ["--max-tx-seconds", String(maxTx)]
         }
         return a
@@ -687,6 +695,12 @@ final class Engine {
     }
 
     /// nG receive controls. Applied now if the engine runs, and again each time the radio connects (it forgets them on reset).
+    /// Clear a safety lockout without restarting, once the engine sees the radio receiving again.
+    func rearm() {
+        guard running else { return }
+        send("REARM")
+        note("Re-arm requested: transmit unlocks if the radio is receiving", .app)
+    }
     func setAGC(_ mode: Int) {
         agcMode = mode
         if running, mode >= 0 { send("AGC " + ["off", "on", "digi"][min(mode, 2)]) }
@@ -850,6 +864,10 @@ final class Engine {
                 noteChanges(from: status, to: s)
                 updateRates(s)
                 status = s; rawStatus = String(line.dropFirst(14)); lastStatus = ProcessInfo.processInfo.systemUptime; stale = false
+                if s.firmware == "nG", s.fwTrusted != true, let serial = s.portSerial, !serial.isEmpty,
+                   UserDefaults.standard.string(forKey: "confirmedNgSerial") != serial {
+                    UserDefaults.standard.set(serial, forKey: "confirmedNgSerial")   // measured, not trusted: remember it
+                }
                 if phase == .starting {
                     phase = .running; exitNote = s.simulated ? "Running · simulated radio" : "Running · physical radio"
                     applyMonitor(); applyFieldMode(); checkClock()

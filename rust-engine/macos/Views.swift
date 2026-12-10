@@ -469,6 +469,8 @@ struct TopBar: View {
     @ViewBuilder var firmwarePill: some View {
         if let f = e.firmware {
             switch f {
+            case "nG" where e.status?.fwTrusted == true:
+                Pill(text: "nG*", color: Theme.amber).help("Emergency fast start: this radio was confirmed as nG before, so transmit is allowed now. The receive-rate check is still running and blocks transmit if it disagrees.")
             case "nG": Pill(text: "nG", color: Theme.green).help("Firmware nG, measured from the radio's 7812.5 Hz receive rate")
             case "checking": Pill(text: "nG?", color: Theme.text2).help("Measuring the receive rate to confirm nG firmware: about a minute of receiving. Transmit waits until it is confirmed.")
             default: Pill(text: f, color: Theme.red).help(e.status?.firmwareTxBlock ?? "Not nG firmware: transmit is off")
@@ -500,6 +502,10 @@ struct AlertStrip: View {
                 Image(systemName: c.0)
                 Text(c.1).font(.system(size: 12, weight: .medium))
                 Spacer()
+                if e.lockedOut && e.phase == .running && !e.transmitting {
+                    Button("Re-arm transmit") { e.rearm() }.buttonStyle(.borderedProminent).tint(Theme.red).controlSize(.small)
+                        .help("Unlocks transmit without restarting, once the radio is streaming receive audio")
+                }
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
             .foregroundStyle(color)
@@ -511,7 +517,7 @@ struct AlertStrip: View {
         if e.phase == .running {
             if e.txState == "TxUncertain" { return ("exclamationmark.octagon.fill", "Transmit state uncertain. Check the radio now and switch it off if it is still transmitting.", Theme.red) }
             if e.transmitting { return ("dot.radiowaves.up.forward", "TRANSMITTING at \(e.dial) Hz · HALT TX (Esc) stops it", Theme.red) }
-            if e.lockedOut { return ("lock.fill", "Transmit locked out after a safety trip (\(e.status?.txFault ?? "fault")). Check the radio, then restart the engine.", Theme.red) }
+            if e.lockedOut { return ("lock.fill", "Transmit locked out after a safety trip (\(e.status?.txFault ?? "fault")). Check the radio is receiving, then Re-arm.", Theme.red) }
             if e.status?.reconnecting == true { return ("cable.connector.slash", "Radio disconnected. Waiting for it to return; it will resume receiving only.", Theme.amber) }
             if e.stale { return ("questionmark.circle.fill", "No status from the engine for over 4 seconds. Check the radio.", Theme.amber) }
             if let b = e.status?.firmwareTxBlock, e.policy != "receive_only" { return ("cpu", "Transmit is off: \(b).", Theme.red) }
@@ -752,7 +758,7 @@ struct TransmitCard: View {
     var hot: Bool { e.transmitting || (e.wsjtxLive && (e.wsjtx?.txEnabled ?? false)) }
     var state: String {
         if e.transmitting { return "TRANSMITTING" }
-        if e.lockedOut { return "Locked out (restart engine)" }
+        if e.lockedOut { return "Locked out (Re-arm)" }
         switch e.policy { case "receive_only": return "Receive only"; case "any_frequency": return "Armed · any frequency"; default: return "Armed · data segments" }
     }
     var stateColor: Color { e.transmitting || e.lockedOut ? Theme.red : (e.policy == "receive_only" ? Theme.text2 : Theme.amber) }
