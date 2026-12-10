@@ -171,3 +171,11 @@ idle BierWave copy sometimes appeared (two menu-bar items); quit the one that sa
   likely an internal spur).
 - The live signal meter compares a 40 Hz average with the median; the raw strongest bin sat 14-17 dB above
   the median on noise alone. Default squelch 15 dB.
+
+## Emergency readiness (2026-12-09, dummy load)
+
+- Re-arm without restart: a 15 s limit tripped. Clicking Re-arm transmit cleared the lockout, and the next Tune keyed normally with the engine still running.
+- Fast start: with "Any frequency — I am responsible" on, the same radio (CH340 has no USB serial, so it is matched as vid:pid@port) showed nG* about 5 s after connect instead of waiting for the 60 s receive-rate check. The rate check still ran in the background and confirmed nG.
+- Keyboard push-to-talk: voice armed on 14.230 MHz USB. Holding the backtick key with the BierWave window in front keyed the radio (ON AIR, "Voice: transmitting at 14230000 Hz USB"). Releasing it un-keyed within one status tick. The key does nothing when the window is not in front, or while typing in a text field.
+- A rebuilt app can trigger the macOS microphone prompt again the first time voice is armed.
+- Afterwards: data segments for Amateur Extra, 150 s limit, Enable TX off, receive-only on 14.074 FT8, WSJT-X reconnected.
