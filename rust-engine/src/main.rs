@@ -287,7 +287,10 @@ fn resolve_port(spec:&str,shared:&Mutex<Rx>,first:&mut Option<ports::Port>)->Res
     let warn=(ports::wch_driver_in_use(&list) || name.contains("wchusbserial")).then(||ports::WCH_DRIVER_WARNING.to_string());
     if let Some(w)=&warn { eprintln!("WARNING: {w}"); }
     let mut rx=shared.lock().unwrap(); rx.driver_warning=warn; rx.port_name=Some(name.clone());
-    rx.port_serial=list.iter().find(|p|p.name==name).and_then(|p|p.serial.clone());
+    // The radio's identity for the emergency fast start: its USB serial, or (CH340 chips usually have none) its
+    // USB ids and port name, which on macOS encodes the physical USB socket.
+    rx.port_serial=list.iter().find(|p|p.name==name).and_then(|p| p.serial.clone().filter(|s|!s.is_empty())
+        .or_else(|| p.usb.map(|(v,pid)|format!("{v:04x}:{pid:04x}@{}",p.name))));
     Ok(name)
 }
 /// Hamlib's view of the engine: the dial, tuning through the radio worker, and the transmit state.
