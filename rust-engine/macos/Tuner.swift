@@ -1039,6 +1039,9 @@ struct TunerTalk: View {
         } else if let why = t.voiceBlock {
             Label("Not here: \(why)", systemImage: "exclamationmark.triangle.fill")
                 .font(.system(size: 11)).foregroundStyle(Theme.amber).fixedSize(horizontal: false, vertical: true)
+        } else if e.policy == "any_frequency" {
+            Label("Any frequency (\(t.currentMode)): no band checks. You are the control operator for every emission.", systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 11)).foregroundStyle(Theme.red).fixedSize(horizontal: false, vertical: true)
         } else {
             Label("Inside your phone privileges (\(t.currentMode))", systemImage: "checkmark.circle.fill")
                 .font(.system(size: 11)).foregroundStyle(Theme.green)
