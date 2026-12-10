@@ -39,6 +39,14 @@ struct TxShared {
     /// Voice from the app's Tuner tab: armed (PHONE on), this request or over is push-to-talk (not TCI), when the
     /// last microphone block arrived, and the converter for it.
     phone:bool, phone_req:bool, voice_at:Option<Instant>, voice_down:Downsampler,
+    /// The over in progress (or the last one) was voice: its checks are about drive, not WSJT-X tones.
+    voice_over:bool,
+}
+/// After a voice over: drive advice for the microphone, not WSJT-X's Pwr slider or tone offset.
+fn voice_warnings(t:&ToneMeter)->Vec<String> {
+    if t.clip_fraction()>0.01 { vec![format!("Voice clipped on {:.1}% of samples: lower Mic gain in the Talk panel",t.clip_fraction()*100.0)] }
+    else if t.samples>=48000 && t.peak>0.0 && t.peak<0.1 { vec!["Voice drive was low (below -20 dBFS): raise Mic gain or speak closer to the microphone".into()] }
+    else { Vec::new() }
 }
 /// Safety-watchdog owner for push-to-talk overs (TCI sessions count up from 1).
 const PHONE_OWNER:u64=u64::MAX;
@@ -48,7 +56,7 @@ impl TxShared {
     fn new(policy:Option<TxPolicy>,max_tx:Duration)->Self {
         Self{policy,safety:Safety::new(policy.is_none(),max_tx),key_req:None,keyed:false,refused:None,
             queue:VecDeque::new(),client:None,underrun_bytes:0,dropped_bytes:0,transmissions:0,dial_asked:None,sent_bytes:0,level:None,tone:ToneMeter::new(),last_tone:None,radio_refused:None,
-            phone:false,phone_req:false,voice_at:None,voice_down:Downsampler::new()}
+            phone:false,phone_req:false,voice_at:None,voice_down:Downsampler::new(),voice_over:false}
     }
 }
 struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64, primed:bool, epoch:u64, source_epoch:u64, rate_start:Option<Instant>, rate_samples:u64, resample_clips:u64, rate_ppm:i32, queue_error:f64, frames:u32,
@@ -582,7 +590,7 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
             let (p,bytes)=TxPacer::key(now);
             *pacer=Some(p);
             rx.tx.safety.key_write_completed();
-            rx.tx.keyed=true; rx.tx.transmissions+=1; rx.tx.tone=ToneMeter::new(); rx.tx.radio_refused=None;
+            rx.tx.keyed=true; rx.tx.transmissions+=1; rx.tx.tone=ToneMeter::new(); rx.tx.radio_refused=None; rx.tx.voice_over=phone;
             if phone { rx.tx.voice_at=Some(Instant::now()); eprintln!("Voice: transmitting at {} Hz {}",rx.radio_hz.unwrap_or(0),mode_name(rx.radio_mode.unwrap_or(0))); }
             let streaming=rx.streaming; rx.set_streaming(streaming);   // drop queued receive audio: none while keyed
             return (bytes,Some(TxEvent::Keyed));
@@ -611,7 +619,7 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
         let tone=std::mem::take(&mut rx.tx.tone);
         if phone {
             // Pitch limits are for WSJT-X tones; for a voice, only drive matters.
-            if tone.clip_fraction()>0.01 { eprintln!("TX check: microphone audio clipped on {:.1}% of samples: lower Mic gain",tone.clip_fraction()*100.0); }
+            for w in voice_warnings(&tone) { eprintln!("TX check: {w}"); }
             rx.tx.phone_req=false; rx.tx.voice_at=None;
         } else { for w in tone.warnings() { eprintln!("TX check: {w}"); } }
         rx.tx.last_tone=Some(tone);
@@ -864,7 +872,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         json_opt(rx.drift.estimate().map(|(r,_)|format!("{r:.2}"))),rx.drift.estimate().map_or(0,|(_,n)|n),
         json_opt(tone.and_then(|t|t.last_hz).map(|h|format!("{h:.0}"))),json_opt(tone.and_then(|t|t.max_hz).map(|h|format!("{h:.0}"))),
         tone.map_or("null".into(),|t|format!("{:.2}",t.clip_fraction()*100.0)),
-        format!("[{}]",tone.map(ToneMeter::warnings).unwrap_or_default().iter().map(|w|json_str(w)).collect::<Vec<_>>().join(",")),
+        format!("[{}]",tone.map(|t|if rx.tx.voice_over {voice_warnings(t)} else {t.warnings()}).unwrap_or_default().iter().map(|w|json_str(w)).collect::<Vec<_>>().join(",")),
         json_opt(rx.tx.radio_refused.as_deref().map(json_str)),
         json_opt(rx.port_name.as_deref().map(json_str)),json_opt(rx.driver_warning.as_deref().map(json_str)),json_opt(rx.volume),json_opt(rx.agc),
         json_opt(m.rigctld),rx.rigctl_clients,
@@ -2038,6 +2046,8 @@ mod tx_end_to_end {
         assert!(status_json(&st.shared.lock().unwrap(),&meta(),Duration::ZERO).contains("\"phone\":true,\"phone_keyed\":true,\"phone_block\":null"));
         assert!(app_command("PTT off",&st.shared,None,&peer).contains("\"ok\":true"));
         assert!(st.wait(|s|!s.shared.lock().unwrap().tx.keyed,2.0));
+        let status=status_json(&st.shared.lock().unwrap(),&meta(),Duration::ZERO);
+        assert!(!status.contains("WSJT-X"),"voice overs get microphone advice, not WSJT-X advice: {status}");
         let log=st.radio.log();
         assert_eq!(log.transmissions.len(),1);
         assert!(log.transmissions[0].len()>4000,"about a second of voice reached the radio: {} bytes",log.transmissions[0].len());
