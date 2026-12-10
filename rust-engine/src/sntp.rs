@@ -52,8 +52,50 @@ pub fn query(server:&str,timeout:Duration)->Result<Offset,String> {
     }
 }
 
+/// The volunteer NTP Pool (pool.ntp.org): open, free, and spread over thousands of servers.
+pub const DEFAULT_SERVER:&str="pool.ntp.org";
+
+/// "pool.ntp.org" (or any *.pool.ntp.org zone) becomes its four numbered sub-zones, so each check reaches
+/// different servers; a list ("a.example, b.example") is split; anything else is a single server.
+pub fn expand(spec:&str)->Vec<String> {
+    let list:Vec<String>=spec.split([',',' ']).map(str::trim).filter(|s|!s.is_empty()).map(String::from).collect();
+    if let [one]=list.as_slice() {
+        if one=="pool.ntp.org" || (one.ends_with(".pool.ntp.org") && !one.starts_with(|c:char|c.is_ascii_digit())) {
+            return (0..4).map(|i|format!("{i}.{one}")).collect();
+        }
+    }
+    list
+}
+
+/// Ask every server at once and keep the median offset, so one bad or slow server cannot skew the answer.
+/// Returns the chosen reply plus how many servers answered out of how many were asked.
+pub fn query_many(servers:&[String],timeout:Duration)->Result<(Offset,usize,usize),String> {
+    let handles:Vec<_>=servers.iter().cloned().map(|s|std::thread::spawn(move||query(&s,timeout))).collect();
+    let mut ok=Vec::new(); let mut last_err=String::from("no servers");
+    for h in handles { match h.join().unwrap_or_else(|_|Err("query thread failed".into())) { Ok(o)=>ok.push(o), Err(e)=>last_err=e } }
+    median(ok).map(|(o,n)|(o,n,servers.len())).ok_or(last_err)
+}
+fn median(mut v:Vec<Offset>)->Option<(Offset,usize)> {
+    if v.is_empty() { return None; }
+    v.sort_by(|a,b|a.offset_s.total_cmp(&b.offset_s));
+    let n=v.len(); Some((v[(n-1)/2],n))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test] fn the_pool_expands_and_lists_split() {
+        assert_eq!(expand("pool.ntp.org"),["0.pool.ntp.org","1.pool.ntp.org","2.pool.ntp.org","3.pool.ntp.org"]);
+        assert_eq!(expand("us.pool.ntp.org")[2],"2.us.pool.ntp.org");
+        assert_eq!(expand("2.pool.ntp.org"),["2.pool.ntp.org"]);
+        assert_eq!(expand("time.nist.gov, time.cloudflare.com"),["time.nist.gov","time.cloudflare.com"]);
+        assert_eq!(expand("ntp.local"),["ntp.local"]);
+    }
+    #[test] fn median_ignores_one_wild_server() {
+        let o=|ms:f64|Offset{offset_s:ms/1000.0,rtt_s:0.03,stratum:2};
+        let (m,n)=median(vec![o(12.0),o(9000.0),o(10.0),o(11.0)]).unwrap();
+        assert_eq!(n,4); assert!((m.offset_s-0.011).abs()<1e-9,"{m:?}");
+        assert!(median(vec![]).is_none());
+    }
     use super::*;
     fn reply_for(req:&[u8],t2:f64,t3:f64,stratum:u8)->Vec<u8> {
         let mut r=vec![0u8;48]; r[0]=0x24; r[1]=stratum;

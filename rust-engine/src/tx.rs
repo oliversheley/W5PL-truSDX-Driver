@@ -17,20 +17,38 @@ pub const NG_MAX_AUDIO_HZ:u64=2404;
 // ---------------------------------------------------------------------------------------------------------------
 // Band plan
 
-/// US licence class whose privileges are enforced. Only Amateur Extra is implemented: its data segments were
-/// checked against 47 CFR 97.301(b) and 97.305(c); other classes are refused rather than guessed.
+/// US licence class whose privileges are enforced, ITU Region 2. Segments checked against 47 CFR 97.301(b)-(e)
+/// and 97.305(c) (RTTY/data rows). Advanced has the same HF data segments as General and Novice the same as
+/// Technician, so the two legacy classes map onto those.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum License { Extra }
+pub enum License { Technician, General, Extra }
 impl License {
-    pub fn parse(s:&str)->Option<Self> { match s.to_ascii_lowercase().as_str() { "extra"=>Some(Self::Extra), _=>None } }
+    pub fn parse(s:&str)->Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "technician"|"tech"|"novice"=>Some(Self::Technician),
+            "general"|"advanced"=>Some(Self::General),
+            "extra"=>Some(Self::Extra),
+            _=>None,
+        }
+    }
+    pub fn segments(self)->&'static [(u64,u64)] {
+        match self { Self::Technician=>&TECHNICIAN_DATA_SEGMENTS, Self::General=>&GENERAL_DATA_SEGMENTS, Self::Extra=>&EXTRA_DATA_SEGMENTS }
+    }
 }
 /// Where RTTY/data emissions (FT8, FT4, WSPR, JS8) are authorised for Amateur Extra in ITU Region 2 (47 CFR
-/// 97.305(c) data rows intersected with 97.301(b)), in Hz. 60 m is deliberately absent: it is channelised with
-/// centre-frequency and power rules that this check does not model.
+/// 97.305(c) data rows intersected with 97.301(b)), in Hz. 60 m is deliberately absent everywhere: it is
+/// channelised with centre-frequency and power rules that this check does not model.
 pub const EXTRA_DATA_SEGMENTS:[(u64,u64);9]=[
     (1_800_000,2_000_000),(3_500_000,3_600_000),(7_000_000,7_125_000),(10_100_000,10_150_000),
     (14_000_000,14_150_000),(18_068_000,18_110_000),(21_000_000,21_200_000),(24_890_000,24_930_000),
     (28_000_000,28_300_000)];
+/// General (and Advanced): 97.301(d)/(c) — the bottom 25 kHz of 80, 40, 20 and 15 m are Extra-only.
+pub const GENERAL_DATA_SEGMENTS:[(u64,u64);9]=[
+    (1_800_000,2_000_000),(3_525_000,3_600_000),(7_025_000,7_125_000),(10_100_000,10_150_000),
+    (14_025_000,14_150_000),(18_068_000,18_110_000),(21_025_000,21_200_000),(24_890_000,24_930_000),
+    (28_000_000,28_300_000)];
+/// Technician (and Novice): 97.301(e) — on HF, data only on 10 m (80, 40 and 15 m are CW only). 200 W PEP limit.
+pub const TECHNICIAN_DATA_SEGMENTS:[(u64,u64);1]=[(28_000_000,28_300_000)];
 /// What the engine checks before keying. `Segments` keys only inside the licence's data segments.
 /// `AnyFrequency` (--allow-any-frequency) does no frequency check at all: the control operator takes
 /// responsibility, for example under the emergency provisions of 47 CFR 97.403. Every other safeguard stays.
@@ -48,10 +66,51 @@ impl TxPolicy {
 /// Can a USB data transmission on this dial stay inside an authorised data segment? The whole possible signal,
 /// dial to dial + 2404 Hz, must fit, so the audio offset WSJT-X picks can never put RF outside the segment.
 pub fn tx_allowed(license:License,dial_hz:u64)->Result<(),String> {
-    let segments:&[(u64,u64)]=match license { License::Extra=>&EXTRA_DATA_SEGMENTS };
+    let segments=license.segments();
     let top=dial_hz+NG_MAX_AUDIO_HZ;
     if segments.iter().any(|&(lo,hi)|dial_hz>=lo && top<=hi) { Ok(()) }
     else { Err(format!("dial {dial_hz} Hz: {dial_hz}-{top} Hz is not inside a data segment authorised for {license:?}")) }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phone (SSB voice) from the Tuner tab
+
+/// Where phone emissions are authorised in ITU Region 2 (47 CFR 97.301 and 97.305; ARRL band chart). 60 m is left
+/// out on purpose: its rules are in transition (five channels vs 5.3515-5.3665 MHz), so the engine does not guess.
+pub const EXTRA_PHONE_SEGMENTS:[(u64,u64);8]=[
+    (1_800_000,2_000_000),(3_600_000,4_000_000),(7_125_000,7_300_000),(14_150_000,14_350_000),
+    (18_110_000,18_168_000),(21_200_000,21_450_000),(24_930_000,24_990_000),(28_300_000,29_700_000)];
+pub const GENERAL_PHONE_SEGMENTS:[(u64,u64);8]=[
+    (1_800_000,2_000_000),(3_800_000,4_000_000),(7_175_000,7_300_000),(14_225_000,14_350_000),
+    (18_110_000,18_168_000),(21_275_000,21_450_000),(24_930_000,24_990_000),(28_300_000,29_700_000)];
+pub const TECHNICIAN_PHONE_SEGMENTS:[(u64,u64);1]=[(28_300_000,28_500_000)];
+/// Lowest and highest audio the radio passes on transmit: the nG CAT audio runs at 4807.69 Hz, so voice is
+/// band-limited to ~2.4 kHz; 100 Hz below is the low edge of SSB speech.
+pub const PHONE_LOW_HZ:u64=100;
+impl License {
+    pub fn phone_segments(self)->&'static [(u64,u64)] {
+        match self { Self::Technician=>&TECHNICIAN_PHONE_SEGMENTS, Self::General=>&GENERAL_PHONE_SEGMENTS, Self::Extra=>&EXTRA_PHONE_SEGMENTS }
+    }
+}
+/// Can SSB voice on this dial and sideband (radio MD code 1 LSB, 2 USB) stay inside a phone segment? The whole
+/// occupied band (dial-2404..dial-100 for LSB, dial+100..dial+2404 for USB) must fit.
+pub fn phone_allowed(policy:Option<TxPolicy>,dial_hz:Option<u64>,mode:Option<u8>)->Result<(),String> {
+    let (lo,hi)=match (mode,dial_hz) {
+        (Some(1),Some(d))=>(d.saturating_sub(NG_MAX_AUDIO_HZ),d.saturating_sub(PHONE_LOW_HZ)),
+        (Some(2),Some(d))=>(d+PHONE_LOW_HZ,d+NG_MAX_AUDIO_HZ),
+        (Some(m),_) if m!=1 && m!=2=>return Err("voice needs USB or LSB".into()),
+        (None,_)=>return Err("the radio has not reported its mode".into()),
+        (_,None)=>return Err("the radio has not reported its dial frequency".into()),
+        _=>unreachable!(),
+    };
+    match policy {
+        None=>Err("transmit is disabled (start with --tx)".into()),
+        Some(TxPolicy::AnyFrequency)=>Ok(()),
+        Some(TxPolicy::Segments(l))=>{
+            if l.phone_segments().iter().any(|&(a,b)|lo>=a && hi<=b) { Ok(()) }
+            else { Err(format!("{lo}-{hi} Hz is not inside a phone segment authorised for {l:?}")) }
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -136,6 +195,8 @@ impl TxPacer {
     /// buffer never holds more than the usual lead (it discards surplus, and the un-key command must not be lost),
     /// then `;RX;;UA2;`.
     pub fn begin_unkey(&mut self) { if self.end_at.is_none() { self.end_at=Some(self.written+bytes_for(TAIL_MS)); } }
+    /// True once un-keying has begun (the tail is being sent).
+    pub fn unkeying(&self)->bool { self.end_at.is_some() }
     /// True once the tail and the un-key command have been returned by pump.
     pub fn finished(&self)->bool { self.finished }
     pub fn pump(&mut self,now:Duration,queue:&mut VecDeque<u8>)->Vec<u8> {
@@ -175,20 +236,24 @@ pub fn unkey_bytes(ua:&[u8])->Vec<u8> {
 // ---------------------------------------------------------------------------------------------------------------
 // TCI transmit frames
 
-/// TCI 2.1 TX_CHRONO (type 3) header asking the client for `frames` stereo frames at 48 kHz. WSJT-X reads only
-/// the header and answers with a TX_AUDIO_STREAM of that length.
+/// TCI 2.1 TX_CHRONO (type 3) header asking the client for `frames` stereo frames at 48 kHz. `length` counts
+/// float samples over both channels (TCI 2.1), so it is 2 x frames. WSJT-X and JTDX fill exactly `length` floats
+/// and allocate twice that, leaving the rest of the packet uninitialised (TCITransceiver::readAudioData with
+/// bytesPerFrame = 2), so asking for `frames` here would return only half the audio followed by junk.
 pub fn tx_chrono_frame(frames:u32,count:u32)->Vec<u8> {
-    let fields=[0u32,48000,3,0,0,frames,3,2,count,0,0,0,0,0,0,0];
+    let fields=[0u32,48000,3,0,0,2*frames,3,2,count,0,0,0,0,0,0,0];
     fields.iter().flat_map(|f|f.to_le_bytes()).collect()
 }
-/// Left channel of a TCI TX_AUDIO_STREAM (type 2) packet: 64-byte header, float32 stereo at 48 kHz. The frame
-/// count comes from the payload size, so it does not matter whether the sender put frames or floats in `length`.
+/// Left channel of a TCI TX_AUDIO_STREAM (type 2) packet: 64-byte header, float32 stereo at 48 kHz. Only the
+/// first `length` floats (both channels) are audio: WSJT-X sends a buffer twice that size whose second half is
+/// uninitialised memory (stale audio or NaN), so the payload size must not set the frame count.
 pub fn parse_tx_audio(msg:&[u8])->Result<Vec<f32>,&'static str> {
     if msg.len()<64 || !(msg.len()-64).is_multiple_of(8) { return Err("bad length"); }
     let word=|i:usize|u32::from_le_bytes(msg[4*i..4*i+4].try_into().unwrap());
     if word(6)!=2 { return Err("not a TX audio stream"); }
     if word(1)!=48000 || word(2)!=3 { return Err("not 48 kHz float32"); }
-    let frames=(msg.len()-64)/8;
+    let floats=(word(5) as usize).min((msg.len()-64)/4);
+    let frames=floats/2;
     if frames>8192 { return Err("too long"); }
     let mut left=Vec::with_capacity(frames);
     for f in 0..frames {
@@ -214,7 +279,26 @@ mod tests {
             assert!(tx_allowed(License::Extra,bad).is_err(),"{bad}");
         }
         assert_eq!(License::parse("Extra"),Some(License::Extra));
-        assert_eq!(License::parse("general"),None);   // not implemented: refused, never guessed
+        assert_eq!(License::parse("ham"),None);   // unknown: refused, never guessed
+    }
+    #[test] fn general_class_keeps_out_of_the_extra_only_slices() {
+        for ok in [1_840_000,3_573_000,7_074_000,10_136_000,14_074_000,14_080_000,18_100_000,21_074_000,24_915_000,28_074_000] {
+            assert!(tx_allowed(License::General,ok).is_ok(),"{ok}");
+        }
+        // Extra-only bottom 25 kHz (e.g. FT8 DX expeditions below 14.025), a signal crossing 14.025, phone, 60 m
+        for bad in [3_510_000,7_010_000,14_010_000,14_023_000,21_010_000,7_150_000,14_200_000,5_357_000,28_299_000] {
+            assert!(tx_allowed(License::General,bad).is_err(),"{bad}");
+        }
+        assert_eq!(License::parse("General"),Some(License::General));
+        assert_eq!(License::parse("advanced"),Some(License::General));
+    }
+    #[test] fn technician_class_transmits_data_only_on_ten_metres() {
+        for ok in [28_074_000,28_180_000,28_000_000] { assert!(tx_allowed(License::Technician,ok).is_ok(),"{ok}"); }
+        for bad in [3_573_000,7_074_000,14_074_000,21_074_000,24_915_000,28_299_000,28_400_000,50_313_000] {
+            assert!(tx_allowed(License::Technician,bad).is_err(),"{bad}");
+        }
+        assert_eq!(License::parse("Technician"),Some(License::Technician));
+        assert_eq!(License::parse("novice"),Some(License::Technician));
     }
 
     fn tone_power(x:&[f32],f:f64,rate:f64)->f64 {
@@ -296,6 +380,11 @@ mod tests {
         assert_eq!(silence as u64,bytes_for(TAIL_MS));
         assert!(p.pump(ms(t+100),&mut q).is_empty());
     }
+    #[test] fn pacer_reports_unkeying_once_begun() {
+        let (mut p,_)=TxPacer::key(ms(0)); let mut q=VecDeque::new();
+        assert!(!p.unkeying()); p.pump(ms(10),&mut q);
+        p.begin_unkey(); assert!(p.unkeying()); p.begin_unkey(); assert!(p.unkeying());
+    }
     #[test] fn unkey_sequence() {
         let u=unkey_bytes(b"UA2;");
         let tail=bytes_for(60) as usize;
@@ -305,9 +394,9 @@ mod tests {
     #[test] fn tci_tx_frames() {
         let c=tx_chrono_frame(960,5);
         let w=|i:usize|u32::from_le_bytes(c[4*i..4*i+4].try_into().unwrap());
-        assert_eq!(c.len(),64); assert_eq!((w(1),w(2),w(5),w(6),w(7),w(8)),(48000,3,960,3,2,5));
+        assert_eq!(c.len(),64); assert_eq!((w(1),w(2),w(5),w(6),w(7),w(8)),(48000,3,1920,3,2,5));
         let mut pkt=Vec::new();
-        for f in [0u32,48000,3,0,0,960,2,0,0,0,0,0,0,0,0,0] { pkt.extend(f.to_le_bytes()); }
+        for f in [0u32,48000,3,0,0,1920,2,0,0,0,0,0,0,0,0,0] { pkt.extend(f.to_le_bytes()); }
         for i in 0..960 { pkt.extend((i as f32/1000.0).to_le_bytes()); pkt.extend((-1.0f32).to_le_bytes()); }
         let left=parse_tx_audio(&pkt).unwrap();
         assert_eq!(left.len(),960); assert_eq!(left[500],0.5);
@@ -315,5 +404,35 @@ mod tests {
         let mut rate=pkt.clone(); rate[4..8].copy_from_slice(&12000u32.to_le_bytes()); assert!(parse_tx_audio(&rate).is_err());
         let mut nan=pkt; nan[64..68].copy_from_slice(&f32::NAN.to_le_bytes()); assert!(parse_tx_audio(&nan).is_err());
         assert!(parse_tx_audio(&[0;70]).is_err());
+    }
+    /// What WSJT-X 3.0 actually sends for a chrono asking `length` = L floats: L floats of audio (L/2 frames),
+    /// then another L floats of uninitialised buffer. Seen on the radio as "non-finite sample" and as clipping.
+    #[test] fn phone_segments_follow_license_and_sideband() {
+        let x=Some(TxPolicy::Segments(License::Extra)); let g=Some(TxPolicy::Segments(License::General));
+        assert!(phone_allowed(x,Some(14_200_000),Some(2)).is_ok());
+        assert!(phone_allowed(g,Some(14_200_000),Some(2)).is_err(),"General phone starts at 14.225");
+        assert!(phone_allowed(x,Some(14_150_000),Some(2)).is_ok());
+        assert!(phone_allowed(x,Some(14_150_000),Some(1)).is_err(),"LSB at the edge spills into the data segment");
+        assert!(phone_allowed(x,Some(14_349_000),Some(2)).is_err(),"USB at the top edge spills out of the band");
+        assert!(phone_allowed(x,Some(7_200_000),Some(1)).is_ok());
+        assert!(phone_allowed(x,Some(7_126_000),Some(1)).is_err());
+        assert!(phone_allowed(x,Some(3_850_000),Some(1)).is_ok() && phone_allowed(g,Some(3_750_000),Some(1)).is_err());
+        assert!(phone_allowed(x,Some(5_357_000),Some(2)).is_err(),"60 m phone is not offered");
+        assert!(phone_allowed(x,Some(14_074_000),Some(2)).is_err(),"FT8 is in the data segment");
+        assert!(phone_allowed(x,Some(14_200_000),Some(3)).is_err(),"CW mode is not voice");
+        assert!(phone_allowed(x,Some(14_200_000),None).is_err() && phone_allowed(x,None,Some(2)).is_err());
+        assert!(phone_allowed(None,Some(14_200_000),Some(2)).is_err());
+        assert!(phone_allowed(Some(TxPolicy::Segments(License::Technician)),Some(28_400_000),Some(2)).is_ok());
+    }
+    #[test] fn wsjtx_tx_audio_with_junk_tail() {
+        let c=tx_chrono_frame(960,0);
+        let len=u32::from_le_bytes(c[20..24].try_into().unwrap());
+        let mut pkt=Vec::new();
+        for f in [0u32,48000,3,0,0,len,2,0,0,0,0,0,0,0,0,0] { pkt.extend(f.to_le_bytes()); }
+        for i in 0..len/2 { let v=i as f32/2000.0; pkt.extend(v.to_le_bytes()); pkt.extend(v.to_le_bytes()); }
+        for i in 0..len { pkt.extend((if i%3==0 {f32::NAN} else {7.5e3}).to_le_bytes()); }
+        let left=parse_tx_audio(&pkt).unwrap();
+        assert_eq!(left.len(),960);                    // exactly the 20 ms asked for
+        assert_eq!(left[959],959.0/2000.0);            // and none of the junk
     }
 }

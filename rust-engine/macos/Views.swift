@@ -143,9 +143,13 @@ struct SpectrumCanvas: View {
         let tags = e.signalLabels ? labels() : []
         let rx = e.wsjtxLive ? e.wsjtx?.rxDf : nil
         let tx = e.wsjtxLive ? e.wsjtx?.txDf : nil
+        let activity = inView()
+        GeometryReader { geo in
+        let placed = Self.place(tags, size: geo.size)
+        ZStack(alignment: .topLeading) {
         Canvas { ctx, size in
             let g = Scope.gutter
-            let w = size.width - g, h = size.height
+            let w = size.width - g - Scope.trailing, h = size.height
             let top: CGFloat = 22
             func x(_ hz: Double) -> CGFloat { g + w * hz / Engine.spanHz }
             func y(_ db: Double) -> CGFloat { top + (h - top) * (1 - (db - lv.lo) / max(1, lv.hi - lv.lo)) }
@@ -153,7 +157,7 @@ struct SpectrumCanvas: View {
             var db = ceil(lv.lo / 20) * 20
             while db <= lv.hi {
                 let yy = y(db)
-                ctx.stroke(Path { p in p.move(to: CGPoint(x: g, y: yy)); p.addLine(to: CGPoint(x: size.width, y: yy)) }, with: .color(.white.opacity(0.07)), lineWidth: 1)
+                ctx.stroke(Path { p in p.move(to: CGPoint(x: g, y: yy)); p.addLine(to: CGPoint(x: g + w, y: yy)) }, with: .color(.white.opacity(0.07)), lineWidth: 1)
                 if yy > top + 4 && yy < h - 7 {   // keep labels clear of the frequency axis
                     ctx.draw(Text(String(format: "%.0f dB", db)).font(.system(size: 10).monospacedDigit()).foregroundColor(.white.opacity(0.6)), at: CGPoint(x: g - 6, y: yy), anchor: .trailing)
                 }
@@ -163,6 +167,15 @@ struct SpectrumCanvas: View {
             while f < Engine.spanHz {
                 ctx.stroke(Path { p in p.move(to: CGPoint(x: x(f), y: top)); p.addLine(to: CGPoint(x: x(f), y: h)) }, with: .color(.white.opacity(0.05)), lineWidth: 1)
                 f += 500
+            }
+            // known activity inside this 3.9 kHz view, at its real offset (WSPR's 200 Hz window, beacons, PSK31)
+            for a in activity {
+                let x0 = x(a.lo), x1 = max(x0 + 2, x(a.hi))
+                guard x1 > g, x0 < g + w else { continue }
+                ctx.fill(Path(CGRect(x: x0, y: top, width: x1 - x0, height: h - top)), with: .color(a.color.opacity(0.10)))
+                ctx.stroke(Path { p in p.move(to: CGPoint(x: x0, y: top + 6)); p.addLine(to: CGPoint(x: x0, y: top)); p.addLine(to: CGPoint(x: x1, y: top)); p.addLine(to: CGPoint(x: x1, y: top + 6)) },
+                           with: .color(a.color), lineWidth: 1.5)
+                ctx.draw(Text(a.label).font(.system(size: 10, weight: .semibold)).foregroundColor(a.color), at: CGPoint(x: x1 + 4, y: top + 4), anchor: .leading)
             }
             // WSJT-X receive (green) and transmit (red) offsets, one FT8 signal wide
             if let rx = rx {
@@ -174,39 +187,74 @@ struct SpectrumCanvas: View {
             guard trace.count > 1 else { return }
             var line = Path()
             for (i, v) in trace.enumerated() {
-                let pt = CGPoint(x: g + w * Double(i) / Double(trace.count - 1), y: min(h, max(top, y(v))))
+                let pt = CGPoint(x: g + w * (Double(i) + 0.5) / Double(trace.count), y: min(h, max(top, y(v))))
                 if i == 0 { line.move(to: pt) } else { line.addLine(to: pt) }
             }
             var fill = line
-            fill.addLine(to: CGPoint(x: size.width, y: h)); fill.addLine(to: CGPoint(x: g, y: h)); fill.closeSubpath()
+            fill.addLine(to: CGPoint(x: g + w, y: h)); fill.addLine(to: CGPoint(x: g, y: h)); fill.closeSubpath()
             ctx.fill(fill, with: .linearGradient(Gradient(colors: [Theme.blue.opacity(0.55), Theme.blue.opacity(0.05)]), startPoint: CGPoint(x: 0, y: top), endPoint: CGPoint(x: 0, y: h)))
             ctx.stroke(line, with: .color(Color(red: 0.75, green: 0.9, blue: 1)), lineWidth: 1.1)
             if peak.count == trace.count {
                 var pk = Path()
                 for (i, v) in peak.enumerated() {
-                    let pt = CGPoint(x: g + w * Double(i) / Double(peak.count - 1), y: min(h, max(top, y(v))))
+                    let pt = CGPoint(x: g + w * (Double(i) + 0.5) / Double(peak.count), y: min(h, max(top, y(v))))
                     if i == 0 { pk.move(to: pt) } else { pk.addLine(to: pt) }
                 }
                 ctx.stroke(pk, with: .color(Theme.amber.opacity(0.7)), lineWidth: 0.8)
             }
-            // decode tags: callsign at the signal's audio offset
-            var used: [ClosedRange<CGFloat>] = []   // one row of labels keeps the trace readable
-            for t in tags {
-                let cx = x(Double(t.df) + 25)
-                guard cx > g, cx < size.width else { continue }
-                let width = CGFloat(t.text.count) * 6.6 + 12
-                let r = (cx - width / 2)...(cx + width / 2)
-                if used.contains(where: { $0.overlaps(r) }) { continue }
-                used.append(r)
-                let ty: CGFloat = 9
-                ctx.stroke(Path { p in p.move(to: CGPoint(x: cx, y: ty + 8)); p.addLine(to: CGPoint(x: cx, y: h)) }, with: .color(t.color.opacity(0.55)), lineWidth: 1)
-                let rect = CGRect(x: cx - width / 2, y: ty - 8, width: width, height: 16)
-                ctx.fill(Path(roundedRect: rect, cornerRadius: 4), with: .color(t.color.opacity(0.9)))
-                ctx.draw(Text(t.text).font(.system(size: 10.5, weight: .bold)).foregroundColor(.white), at: CGPoint(x: cx, y: ty))
+            // decode tags: callsign at the signal's audio offset (the blocks themselves are buttons, drawn below)
+            for t in placed {
+                ctx.stroke(Path { p in p.move(to: CGPoint(x: t.x, y: 17)); p.addLine(to: CGPoint(x: t.x, y: h)) }, with: .color(t.tag.color.opacity(0.55)), lineWidth: 1)
             }
         }
+        ForEach(placed, id: \.tag.id) { t in
+            Button { e.selected = t.tag.id } label: {
+                Text(t.tag.text).font(.system(size: 10.5, weight: .bold)).foregroundStyle(.white)
+                    .frame(width: t.width, height: 16)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(t.tag.color.opacity(e.selected == t.tag.id ? 1 : 0.9)))
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(e.selected == t.tag.id ? 0.9 : 0)))
+            }
+            .buttonStyle(.plain)
+            .help("\(t.tag.text) at \(t.tag.df) Hz — click for details, double-click a decode to answer")
+            .position(x: t.x, y: 9)
+        }
+        }
+        }
     }
-    struct Tag { let df: Int; let text: String; let color: Color }
+    struct Placed { let tag: Tag; let x: CGFloat; let width: CGFloat }
+    /// One row of tags keeps the trace readable: longer calls first, skip any that would overlap.
+    static func place(_ tags: [Tag], size: CGSize) -> [Placed] {
+        let g = Scope.gutter, w = size.width - g - Scope.trailing
+        var used: [ClosedRange<CGFloat>] = []; var out: [Placed] = []
+        for t in tags {
+            let cx: CGFloat = g + w * CGFloat((Double(t.df) + 25) / Engine.spanHz)
+            guard cx > g, cx < g + w else { continue }
+            let width = CGFloat(t.text.count) * 6.6 + 12
+            let r = (cx - width / 2)...(cx + width / 2)
+            if used.contains(where: { $0.overlaps(r) }) { continue }
+            used.append(r); out.append(Placed(tag: t, x: cx, width: width))
+        }
+        return out
+    }
+    struct Activity { let lo: Double; let hi: Double; let label: String; let color: Color }
+    /// Band-plan activity that falls inside the radio's passband, as audio offsets from the dial.
+    func inView() -> [Activity] {
+        guard let band = Band.of(e.dial) else { return [] }
+        let dial = Double(e.dial)
+        var out: [Activity] = []
+        for m in BandMarker.on(band) {
+            let off = Double(m.hz) - dial
+            if m.label == "WSPR" {
+                // WSPR signals sit 1400-1600 Hz above the WSPR dial frequency.
+                let lo = off + 1400, hi = off + 1600
+                if hi > 0 && lo < Engine.spanHz { out.append(Activity(lo: lo, hi: hi, label: "WSPR", color: BandMap.color(m.kind))) }
+            } else if m.mode == nil, off > 50, off < Engine.spanHz - 50 {
+                out.append(Activity(lo: off - 10, hi: off + 10, label: m.label, color: BandMap.color(m.kind)))
+            }
+        }
+        return out
+    }
+    struct Tag { let id: UUID; let df: Int; let text: String; let color: Color }
     func labels() -> [Tag] {
         let cutoff = Date().addingTimeInterval(-e.period * 2 - 3)
         var seen = Set<String>(); var out: [Tag] = []
@@ -214,7 +262,7 @@ struct SpectrumCanvas: View {
             guard let s = d.sender, !seen.contains(s.call) else { continue }
             seen.insert(s.call)
             let color = d.addressedTo(e.myCall) ? Theme.red : (d.isCQ ? Color(red: 0.1, green: 0.6, blue: 0.25) : Color(red: 0.2, green: 0.35, blue: 0.75))
-            out.append(Tag(df: d.df, text: s.call, color: color))
+            out.append(Tag(id: d.id, df: d.df, text: s.call, color: color))
         }
         return out.sorted { $0.text.count > $1.text.count }
     }
@@ -318,14 +366,42 @@ struct LogPanel: View {
 
 // MARK: - Top bar and status bar
 
+/// The BierWave mark ("Foam Peak"): a spectrum trace whose signal peak is a glass of beer with a head of foam.
+/// Drawn as vectors on a 100 x 100 grid, so it is sharp at any size; the app icon is the same drawing.
+struct BierWaveLogo: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let k = min(size.width, size.height) / 100
+            func p(_ x: Double, _ y: Double) -> CGPoint { CGPoint(x: x * k, y: y * k) }
+            let tile = Path(roundedRect: CGRect(x: 0, y: 0, width: 100 * k, height: 100 * k), cornerRadius: 22.5 * k, style: .continuous)
+            ctx.fill(tile, with: .linearGradient(Gradient(colors: [Color(red: 0.04, green: 0.07, blue: 0.19), Color(red: 0.11, green: 0.31, blue: 0.69)]),
+                                                 startPoint: p(50, 0), endPoint: p(50, 100)))
+            var trace = Path()
+            let pts: [(Double, Double)] = [(10, 76), (22, 76), (25, 72), (28, 76), (33, 74), (39, 40), (61, 40), (67, 74), (72, 76), (75, 71), (78, 76), (90, 76)]
+            trace.move(to: p(pts[0].0, pts[0].1)); for q in pts.dropFirst() { trace.addLine(to: p(q.0, q.1)) }
+            ctx.stroke(trace, with: .color(Theme.cyan), style: StrokeStyle(lineWidth: 3.5 * k, lineCap: .round, lineJoin: .round))
+            var glass = Path(); glass.move(to: p(39, 40)); glass.addLine(to: p(61, 40)); glass.addLine(to: p(67, 76)); glass.addLine(to: p(33, 76)); glass.closeSubpath()
+            ctx.fill(glass, with: .linearGradient(Gradient(colors: [Color(red: 1, green: 0.79, blue: 0.30), Color(red: 0.91, green: 0.51, blue: 0.05)]),
+                                                  startPoint: p(50, 40), endPoint: p(50, 76)))
+            let foam = Color(red: 1, green: 0.97, blue: 0.90)
+            for (x, y, r) in [(42.0, 38.0, 7.0), (50.5, 33.0, 8.5), (59.0, 38.0, 7.0)] {
+                ctx.fill(Path(ellipseIn: CGRect(x: (x - r) * k, y: (y - r) * k, width: 2 * r * k, height: 2 * r * k)), with: .color(foam))
+            }
+            ctx.fill(Path(roundedRect: CGRect(x: 36 * k, y: 37 * k, width: 28 * k, height: 7 * k), cornerRadius: 3.5 * k), with: .color(foam))
+        }
+        .accessibilityLabel("BierWave")
+    }
+}
+
 struct TopBar: View {
     @Bindable var e: Engine
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: 26, weight: .semibold))
-                .foregroundStyle(LinearGradient(colors: [Theme.cyan, Theme.blue], startPoint: .top, endPoint: .bottom))
+            BierWaveLogo().frame(width: 38, height: 38)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Airwave v\(String(Engine.version.prefix(3)))").font(.system(size: 17, weight: .bold))
+                (Text("Bier").foregroundColor(.white) + Text("Wave").foregroundColor(Theme.amber)
+                 + Text("  v\(String(Engine.version.prefix(3)))").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text2))
+                    .font(.system(size: 18, weight: .bold))
                 Text("for (tr)uSDX / nG  ·  FT8  ·  WSPR  ·  JS8Call  ·  TCI").font(.system(size: 11)).foregroundStyle(Theme.text2)
             }
             .fixedSize()
@@ -337,7 +413,7 @@ struct TopBar: View {
                             Image(systemName: t.icon).font(.system(size: 17))
                             Text(t.rawValue).font(.system(size: 12, weight: .medium))
                         }
-                        .frame(width: 92, height: 50)
+                        .frame(width: 82, height: 50)
                         .foregroundStyle(e.tab == t ? Color.white : Theme.text2)
                         .background(RoundedRectangle(cornerRadius: 9).fill(e.tab == t ? Theme.blue.opacity(0.3) : Color.clear))
                         .overlay(RoundedRectangle(cornerRadius: 9).stroke(e.tab == t ? Theme.blue.opacity(0.85) : Color.clear))
@@ -348,7 +424,12 @@ struct TopBar: View {
             }
             Spacer(minLength: 10)
             connection
-            Text("(tr)uSDX nG").font(.system(size: 12)).foregroundStyle(Theme.text2)
+            firmwarePill
+            if e.tuner.active && e.running {
+                if e.tuner.voiceArmed { Pill(text: e.tuner.onAir ? "ON AIR" : "Voice armed", color: e.tuner.onAir ? Theme.red : Theme.amber).help("Push-to-talk from the Tuner tab; WSJT-X is locked out") }
+                else { Pill(text: "RX only", color: Theme.amber).help("The Tuner tab has the radio: transmit is locked until you leave it") }
+            }
+            station
             Button { e.running ? e.stop() : e.start() } label: {
                 Label(e.running ? "Stop" : "Start", systemImage: e.running ? "stop.fill" : "play.fill").frame(width: 66)
             }
@@ -358,6 +439,43 @@ struct TopBar: View {
         }
         .padding(.leading, 84).padding(.trailing, 14)
         .frame(height: 66)
+    }
+    /// Your station at a glance; click to set callsign, grid and licence. Amber until a callsign is set.
+    var station: some View {
+        let call = e.myCall.trimmingCharacters(in: .whitespaces).uppercased()
+        let grid = e.myGrid.trimmingCharacters(in: .whitespaces)
+        return Button { e.stationEditing.toggle() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: call.isEmpty ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle")
+                if call.isEmpty { Text("Set callsign") }
+                else {
+                    Text(verbatim: call).font(.system(size: 12.5, weight: .semibold, design: .monospaced)).lineLimit(1).fixedSize()
+                    if !grid.isEmpty { Text(verbatim: String(grid.prefix(6)).uppercased()).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2) }
+                    Text(e.license.short).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Theme.text3).lineLimit(1).fixedSize()
+                }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(call.isEmpty ? Theme.amber : Color.white)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Capsule().fill(Color.white.opacity(0.05)))
+            .overlay(Capsule().stroke(call.isEmpty ? Theme.amber.opacity(0.7) : Theme.border))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("Your callsign, grid and licence class")
+        .popover(isPresented: $e.stationEditing, arrowEdge: .bottom) { StationEditor(e: e) }
+    }
+    /// Radio firmware measured from its receive sample rate (BierWave transmits on nG only).
+    @ViewBuilder var firmwarePill: some View {
+        if let f = e.firmware {
+            switch f {
+            case "nG" where e.status?.fwTrusted == true:
+                Pill(text: "nG*", color: Theme.amber).help("Emergency fast start: this radio was confirmed as nG before, so transmit is allowed now. The receive-rate check is still running and blocks transmit if it disagrees.")
+            case "nG": Pill(text: "nG", color: Theme.green).help("Firmware nG, measured from the radio's 7812.5 Hz receive rate")
+            case "checking": Pill(text: "nG?", color: Theme.text2).help("Measuring the receive rate to confirm nG firmware: about a minute of receiving. Transmit waits until it is confirmed.")
+            default: Pill(text: f, color: Theme.red).help(e.status?.firmwareTxBlock ?? "Not nG firmware: transmit is off")
+            }
+        }
     }
     @ViewBuilder var connection: some View {
         switch e.phase {
@@ -384,6 +502,10 @@ struct AlertStrip: View {
                 Image(systemName: c.0)
                 Text(c.1).font(.system(size: 12, weight: .medium))
                 Spacer()
+                if e.lockedOut && e.phase == .running && !e.transmitting {
+                    Button("Re-arm transmit") { e.rearm() }.buttonStyle(.borderedProminent).tint(Theme.red).controlSize(.small)
+                        .help("Unlocks transmit without restarting, once the radio is streaming receive audio")
+                }
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
             .foregroundStyle(color)
@@ -395,17 +517,60 @@ struct AlertStrip: View {
         if e.phase == .running {
             if e.txState == "TxUncertain" { return ("exclamationmark.octagon.fill", "Transmit state uncertain. Check the radio now and switch it off if it is still transmitting.", Theme.red) }
             if e.transmitting { return ("dot.radiowaves.up.forward", "TRANSMITTING at \(e.dial) Hz · HALT TX (Esc) stops it", Theme.red) }
-            if e.lockedOut { return ("lock.fill", "Transmit locked out after a safety trip (\(e.status?.txFault ?? "fault")). Check the radio, then restart the engine.", Theme.red) }
+            if e.lockedOut { return ("lock.fill", "Transmit locked out after a safety trip (\(e.status?.txFault ?? "fault")). Check the radio is receiving, then Re-arm.", Theme.red) }
             if e.status?.reconnecting == true { return ("cable.connector.slash", "Radio disconnected. Waiting for it to return; it will resume receiving only.", Theme.amber) }
             if e.stale { return ("questionmark.circle.fill", "No status from the engine for over 4 seconds. Check the radio.", Theme.amber) }
+            if let b = e.status?.firmwareTxBlock, e.policy != "receive_only" { return ("cpu", "Transmit is off: \(b).", Theme.red) }
+            if let r = e.status?.radioRefused { return ("exclamationmark.triangle.fill", "Last transmission: \(r)", Theme.amber) }
+            if let w = e.txWarnings.first { return ("waveform.badge.exclamationmark", "Last transmission: \(w)", Theme.amber) }
+            if let df = e.txOffsetTooHigh, e.policy != "receive_only" { return ("arrow.up.and.down.text.horizontal", "WSJT-X's TX offset is \(df) Hz. The nG filter rolls off above about 2100 Hz and passes nothing above 2404 Hz: set the TX offset to 2000 Hz or lower.", Theme.amber) }
+            if let w = e.status?.driverWarning { return ("cable.connector.slash", w, Theme.amber) }
         }
         if let o = e.clockOffsetMs, abs(o) > 1000 {
             return ("clock.badge.exclamationmark", String(format: "This Mac's clock is %.1f s off UTC. FT8 needs under 1 s: System Settings → General → Date & Time.", abs(o) / 1000), Theme.amber)
         }
         switch e.policy {
         case "any_frequency": return ("exclamationmark.triangle.fill", "Transmit enabled on ANY frequency: no band or segment checks. You are responsible for every emission. Limit \(e.maxTx) s.", Theme.red)
-        default: return nil
+        case "receive_only": return nil
+        default:
+            if e.myCall.trimmingCharacters(in: .whitespaces).isEmpty { return ("person.crop.circle.badge.exclamationmark", "Transmit is enabled but no callsign is set. Click “Set callsign” at the top right.", Theme.amber) }
+            return nil
         }
+    }
+}
+
+/// Callsign, grid and licence in one place, reachable from the top bar.
+struct StationEditor: View {
+    @Bindable var e: Engine
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Your station").font(.system(size: 14, weight: .semibold))
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
+                GridRow {
+                    Text("Callsign").foregroundStyle(Theme.text2)
+                    TextField("e.g. W5ABC", text: $e.myCall).frame(width: 140).font(.system(size: 13, design: .monospaced))
+                        .onSubmit { e.myCall = e.myCall.trimmingCharacters(in: .whitespaces).uppercased() }
+                }
+                GridRow {
+                    Text("Grid").foregroundStyle(Theme.text2)
+                    HStack {
+                        TextField("e.g. EM28", text: $e.myGrid).frame(width: 90).font(.system(size: 13, design: .monospaced))
+                        if !e.myGrid.isEmpty && !Maidenhead.valid(e.myGrid) { Text("not a grid").foregroundStyle(Theme.amber).font(.system(size: 11)) }
+                    }
+                }
+                GridRow {
+                    Text("Licence").foregroundStyle(Theme.text2)
+                    Picker("", selection: $e.license) { ForEach(LicenseClass.allCases) { Text($0.name).tag($0) } }
+                        .labelsHidden().frame(width: 160).disabled(e.running)
+                }
+            }
+            Text(e.running ? "Stop the engine to change the licence class." : "Transmit is limited to: \(e.license.segmentsText)")
+                .font(.system(size: 11)).foregroundStyle(Theme.text2).fixedSize(horizontal: false, vertical: true)
+            Text("Used for messages to you, macros, distances, the map, PSK Reporter and logging. WSJT-X needs the same callsign in its own Settings → General.")
+                .font(.system(size: 11)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true)
+            HStack { Spacer(); Button("Done") { e.myCall = e.myCall.trimmingCharacters(in: .whitespaces).uppercased(); e.stationEditing = false }.keyboardShortcut(.defaultAction) }
+        }
+        .padding(16).frame(width: 360)
     }
 }
 
@@ -418,7 +583,7 @@ struct StatusBar: View {
                 Text(radioText).font(.system(size: 12, weight: .semibold)).foregroundStyle(e.receiving ? Theme.green : Theme.text2)
             }
             sep
-            Label(e.simulate ? "simulated radio" : (e.port.isEmpty ? "no device" : e.port), systemImage: "cable.connector")
+            Label(e.simulate ? "simulated radio" : (e.status?.port ?? (e.port == "auto" ? "automatic" : (e.port.isEmpty ? "no device" : e.port))), systemImage: "cable.connector")
                 .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2).lineLimit(1)
             sep
             Label("SNR (avg): " + (avgSNR.map { String(format: "%+.0f dB", $0) } ?? "—"), systemImage: "chart.bar.fill").font(.system(size: 12))
@@ -432,6 +597,10 @@ struct StatusBar: View {
             sep
             Label("CPU " + (e.cpu.map { String(format: "%.1f%%", $0) } ?? "—"), systemImage: "cpu").font(.system(size: 12))
             if e.fieldActive { sep; Label("Field mode", systemImage: "leaf.fill").font(.system(size: 12)).foregroundStyle(Theme.green) }
+            if e.phase == .running, e.status?.warmingUp == true, e.status?.simulated == false, let up = e.status?.radioUpS {
+                sep; Label("Warming up · \(max(1, (900 - Int(up)) / 60)) min", systemImage: "thermometer.medium").font(.system(size: 12)).foregroundStyle(Theme.amber)
+                    .help("The radio was reset when the port opened. Its crystal drifts for about 15 minutes while it warms up; decodes may slide a few hertz.")
+            }
             Spacer()
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
                 Text(Self.utcTime.string(from: ctx.date) + " UTC").font(.system(size: 12.5, weight: .medium).monospacedDigit())
@@ -524,20 +693,18 @@ struct ModeCard: View {
         Panel(title: "Mode", icon: "waveform.path", iconColor: Theme.cyan) {
             HStack(spacing: 6) {
                 ForEach(Modes.plans, id: \.self) { m in
-                    Button {
-                        e.plan = m
-                        if let b = Band.of(e.dial), Modes.dials[m]?[b.name] != nil { e.tune(band: b) }
-                    } label: {
+                    let on = e.activePlan == m
+                    Button { e.selectMode(m) } label: {
                         Text(m).font(.system(size: 13, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                            .foregroundStyle(e.plan == m ? Color.white : Theme.text2)
-                            .background(RoundedRectangle(cornerRadius: 7).fill(e.plan == m ? Theme.blue : Theme.inset))
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(e.plan == m ? Theme.blue : Theme.border))
+                            .foregroundStyle(on ? Color.white : Theme.text2)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(on ? Theme.blue : Theme.inset))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(on ? Theme.blue : Theme.border))
                     }
                     .buttonStyle(.plain)
                     .disabled(e.transmitting)
                 }
             }
-            Text("Tunes to the \(e.plan) frequency on this band. Set the same mode in WSJT-X.").font(.system(size: 10.5)).foregroundStyle(Theme.text3)
+            Text(e.modeNote).font(.system(size: 10.5)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true)
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -575,8 +742,14 @@ struct TransmitCard: View {
             HStack {
                 Text("Frequencies").font(.system(size: 12))
                 Spacer()
-                Text(e.txMode == .anyFrequency ? "ANY (operator)" : "Extra data segments").font(.system(size: 12, weight: .medium))
+                Text(e.txMode == .anyFrequency ? "ANY (operator)" : "\(e.license.short) data segments").font(.system(size: 12, weight: .medium))
                     .foregroundStyle(e.txMode == .anyFrequency ? Theme.red : Theme.text2)
+            }
+            if let p = e.status?.txPitchMaxHz {
+                let clip = e.status?.txClipPct ?? 0
+                Text(String(format: "Last over: tone up to %.0f Hz · clipping %.1f%%", p, clip))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(p > 2050 || clip > 0.1 ? Theme.amber : Theme.text2)
             }
             if e.running { Text("Stop the engine to change transmit settings.").font(.system(size: 10.5)).foregroundStyle(Theme.text3) }
         }
@@ -585,7 +758,7 @@ struct TransmitCard: View {
     var hot: Bool { e.transmitting || (e.wsjtxLive && (e.wsjtx?.txEnabled ?? false)) }
     var state: String {
         if e.transmitting { return "TRANSMITTING" }
-        if e.lockedOut { return "Locked out (restart engine)" }
+        if e.lockedOut { return "Locked out (Re-arm)" }
         switch e.policy { case "receive_only": return "Receive only"; case "any_frequency": return "Armed · any frequency"; default: return "Armed · data segments" }
     }
     var stateColor: Color { e.transmitting || e.lockedOut ? Theme.red : (e.policy == "receive_only" ? Theme.text2 : Theme.amber) }
@@ -602,6 +775,20 @@ struct AudioCard: View {
                     .help("Play the radio's receive audio on this Mac")
                 Slider(value: $e.monitorVolume, in: 0...1).controlSize(.mini).disabled(!e.monitorOn)
             }
+            HStack(spacing: 8) {
+                Text("AGC").font(.system(size: 11)).foregroundStyle(Theme.text2).frame(width: 30, alignment: .leading)
+                Picker("", selection: Binding(get: { e.agcMode }, set: { e.setAGC($0) })) {
+                    Text("Radio").tag(-1); Text("Off").tag(0); Text("On").tag(1); Text("DIGI").tag(2)
+                }
+                .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+                .help("nG receive AGC (GT command). DIGI suits FT8 and WSPR. “Radio” leaves the radio's own setting.")
+            }
+            HStack(spacing: 8) {
+                Text("Vol").font(.system(size: 11)).foregroundStyle(Theme.text2).frame(width: 30, alignment: .leading)
+                Slider(value: Binding(get: { Double(max(e.rxVolume, 0)) }, set: { e.setVolume(Int($0.rounded())) }), in: 0...31, step: 1).controlSize(.mini)
+                Text(e.rxVolume < 0 ? "radio" : "\(e.rxVolume)").font(.system(size: 10.5).monospacedDigit()).foregroundStyle(Theme.text2).frame(width: 36, alignment: .trailing)
+            }
+            .help("Radio receive volume (AG0, 0 to 31). It sets the level of the audio the engine receives as well as the speaker.")
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -616,7 +803,117 @@ struct AudioCard: View {
 
 // MARK: - Operate: band scope
 
-enum Scope { static let gutter: CGFloat = 58 }
+/// Shared horizontal frame for everything stacked in the scope (band map, spectrum, frequency axis, waterfall):
+/// the plot runs from `gutter` to `width - trailing`, so a frequency sits at the same x in each of them.
+enum Scope {
+    static let gutter: CGFloat = 58
+    static let trailing: CGFloat = 16   // room for the waterfall's colour bar
+}
+
+/// Whole-band strip above the scope: your licence's data segments, label blocks for known activity, and a yellow
+/// bracket for what the radio is hearing now. Click a block to tune to it (and pick its mode); click the scale to
+/// put that frequency in the middle of the waterfall.
+struct BandMap: View {
+    @Bindable var e: Engine
+    static let rowH: CGFloat = 19, scaleH: CGFloat = 22
+    var body: some View {
+        if let band = Band.of(e.dial) {
+            let markers = BandMarker.on(band)
+            GeometryReader { g in
+                let w = g.size.width
+                let span = Double(band.highHz - band.lowHz)
+                let x: (UInt64) -> CGFloat = { hz in w * CGFloat(Double(Int64(hz) - Int64(band.lowHz)) / span) }
+                let placed = Self.layout(markers, x: x, width: w)
+                let rows = (placed.map(\.row).max() ?? 0) + 1
+                let blocksH = CGFloat(rows) * Self.rowH + 4
+                ZStack(alignment: .topLeading) {
+                    Canvas { ctx, size in
+                        let top = blocksH
+                        // band background and your licence's data segments
+                        ctx.fill(Path(CGRect(x: 0, y: top, width: size.width, height: Self.scaleH)), with: .color(Color.white.opacity(0.06)))
+                        for (lo, hi) in e.license.segments where hi > band.lowHz && lo < band.highHz {
+                            let a = max(0, x(max(lo, band.lowHz))), b = min(size.width, x(min(hi, band.highHz)))
+                            ctx.fill(Path(CGRect(x: a, y: top, width: b - a, height: 4)), with: .color(Theme.green.opacity(0.55)))
+                        }
+                        // ticks and labels
+                        let step = Self.tickStep(span)
+                        var t = (band.lowHz / step + 1) * step
+                        while t < band.highHz {
+                            let xx = x(t)
+                            ctx.stroke(Path { p in p.move(to: CGPoint(x: xx, y: top + 4)); p.addLine(to: CGPoint(x: xx, y: top + 10)) }, with: .color(.white.opacity(0.45)), lineWidth: 1)
+                            ctx.draw(Text(String(format: step >= 100_000 ? "%.1f" : "%.2f", Double(t) / 1e6)).font(.system(size: 10).monospacedDigit()).foregroundColor(.white.opacity(0.65)),
+                                     at: CGPoint(x: xx, y: top + 16))
+                            t += step
+                        }
+                        // stalks from each block down to the scale
+                        for p in placed {
+                            let y0 = CGFloat(p.row) * Self.rowH + Self.rowH - 2
+                            ctx.stroke(Path { q in q.move(to: CGPoint(x: p.x, y: y0)); q.addLine(to: CGPoint(x: p.x, y: top + 4)) }, with: .color(p.color.opacity(0.8)), lineWidth: 1)
+                        }
+                        // what the radio hears now: dial to dial + 3.9 kHz (at least a few pixels wide)
+                        let a = x(e.dial), b = max(a + 6, x(e.dial + UInt64(Engine.spanHz)))
+                        ctx.stroke(Path { q in q.move(to: CGPoint(x: a, y: top + 9)); q.addLine(to: CGPoint(x: a, y: top + 1)); q.addLine(to: CGPoint(x: b, y: top + 1)); q.addLine(to: CGPoint(x: b, y: top + 9)) },
+                                   with: .color(Theme.amber), lineWidth: 2.5)
+                        if let hv = e.bandMapHoverHz {
+                            let xx = x(hv)
+                            ctx.stroke(Path { q in q.move(to: CGPoint(x: xx, y: top)); q.addLine(to: CGPoint(x: xx, y: top + Self.scaleH)) }, with: .color(.white.opacity(0.6)), lineWidth: 1)
+                        }
+                    }
+                    // click the scale to tune
+                    Color.clear.contentShape(Rectangle())
+                        .frame(height: Self.scaleH).offset(y: blocksH)
+                        .onContinuousHover { phase in
+                            if case .active(let pt) = phase { e.bandMapHoverHz = band.lowHz + UInt64(max(0, min(span, Double(pt.x / w) * span))) } else { e.bandMapHoverHz = nil }
+                        }
+                        .onTapGesture { pt in
+                            let f = Double(band.lowHz) + Double(pt.x / w) * span
+                            let dial = UInt64(((f - Engine.spanHz / 2) / 100).rounded()) * 100   // clicked frequency lands mid-waterfall
+                            e.tune(max(band.lowHz, dial))
+                        }
+                        .help(e.bandMapHoverHz.map { String(format: "Click to listen around %.3f MHz", Double($0) / 1e6) } ?? "Click to tune")
+                    Color.clear.preference(key: RowsKey.self, value: rows)
+                    ForEach(placed, id: \.marker.id) { p in
+                        Button { e.tune(marker: p.marker) } label: {
+                            Text(p.marker.label).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Color.black.opacity(0.85))
+                                .padding(.horizontal, 5).frame(height: Self.rowH - 4)
+                                .background(RoundedRectangle(cornerRadius: 3).fill(p.color))
+                                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.black.opacity(0.35)))
+                        }
+                        .buttonStyle(.plain)
+                        .help(String(format: "%@ · %.4f MHz — click to tune", p.marker.label, Double(p.marker.hz) / 1e6))
+                        .position(x: p.x, y: CGFloat(p.row) * Self.rowH + Self.rowH / 2)
+                    }
+                }
+            }
+            .frame(height: CGFloat(e.bandMapRows) * Self.rowH + 4 + Self.scaleH)
+            .onPreferenceChange(RowsKey.self) { e.bandMapRows = max(1, $0) }
+        }
+    }
+    struct RowsKey: PreferenceKey { static let defaultValue = 1; static func reduce(value: inout Int, nextValue: () -> Int) { value = max(value, nextValue()) } }
+    struct Placed { let marker: BandMarker; let x: CGFloat; let row: Int; let color: Color }
+    static func color(_ k: BandMarker.Kind) -> Color {
+        switch k { case .digital: Color(red: 0.45, green: 0.95, blue: 0.80); case .beacon: Color(red: 1.0, green: 0.82, blue: 0.35); case .image: Color(red: 0.78, green: 0.66, blue: 1.0) }
+    }
+    /// Greedy rows so blocks never overlap; the bottom row is filled first, like a band map.
+    static func layout(_ ms: [BandMarker], x: (UInt64) -> CGFloat, width: CGFloat) -> [Placed] {
+        var ends: [CGFloat] = []; var out: [Placed] = []
+        for m in ms {
+            let cx = max(4, min(width - 4, x(m.hz)))
+            let half = (CGFloat(m.label.count) * 6.6 + 12) / 2
+            var row = 0
+            while row < ends.count && ends[row] > cx - half - 4 { row += 1 }
+            if row == ends.count { ends.append(0) }
+            ends[row] = cx + half
+            out.append(Placed(marker: m, x: min(max(cx, half), width - half), row: row, color: color(m.kind)))
+        }
+        let n = max(1, ends.count)
+        return out.map { Placed(marker: $0.marker, x: $0.x, row: n - 1 - $0.row, color: $0.color) }
+    }
+    static func tickStep(_ span: Double) -> UInt64 {
+        for s: UInt64 in [5_000, 10_000, 25_000, 50_000, 100_000, 250_000] where span / Double(s) <= 9 { return s }
+        return 500_000
+    }
+}
 
 struct BandScope: View {
     @Bindable var e: Engine
@@ -656,12 +953,22 @@ struct BandScope: View {
                 } label: { chip("Display", Engine.paletteNames[max(0, min(e.palette, Engine.paletteNames.count - 1))]) }
                 .menuStyle(.borderlessButton).fixedSize()
             }
+            HStack(alignment: .bottom, spacing: 0) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(Band.of(e.dial)?.name ?? "").font(.system(size: 12, weight: .semibold))
+                    Text("band").font(.system(size: 10)).foregroundStyle(Theme.text3)
+                }
+                .frame(width: Scope.gutter, alignment: .leading).padding(.bottom, 2)
+                BandMap(e: e).padding(.trailing, Scope.trailing)
+            }
+            .padding(.bottom, 6)
+            .overlay(alignment: .bottom) { Rectangle().fill(Theme.border).frame(height: 1) }
             GeometryReader { g in
                 let axis: CGFloat = 20
                 let h = g.size.height - axis
                 VStack(spacing: 0) {
                     if e.viewMode != 1 { SpectrumCanvas(e: e).frame(height: e.viewMode == 0 ? h : max(110, h * 0.36)) }
-                    FrequencyAxis(dial: e.dial).frame(height: axis).padding(.leading, Scope.gutter).padding(.trailing, 16)
+                    FrequencyAxis(dial: e.dial).frame(height: axis).padding(.leading, Scope.gutter).padding(.trailing, Scope.trailing)
                     if e.viewMode != 0 {
                         HStack(spacing: 0) {
                             TimeGutter(times: e.rowTimes).frame(width: Scope.gutter)
@@ -675,7 +982,7 @@ struct BandScope: View {
                             }
                             .clipShape(RoundedRectangle(cornerRadius: 4))
                             RoundedRectangle(cornerRadius: 3).fill(LinearGradient(gradient: Engine.gradient(e.palette), startPoint: .bottom, endPoint: .top))
-                                .frame(width: 8).padding(.leading, 8)
+                                .frame(width: Scope.trailing - 8).padding(.leading, 8)
                         }
                     }
                 }
@@ -1103,6 +1410,22 @@ struct PSKPanel: View {
                     stat("Stations", "\(Set(e.spots.map(\.receiver)).count)")
                     stat("Best DX", e.bestSpotKm.map { String(format: "%.0f km", $0) } ?? "—")
                 }
+                if !heardBy.isEmpty {
+                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
+                        GridRow { Text("Heard by"); Text("Distance"); Text("SNR"); Text("Band"); Text("Ago") }
+                            .font(.system(size: 10.5)).foregroundStyle(Theme.text3)
+                        ForEach(heardBy, id: \.receiver) { r in
+                            GridRow {
+                                Text(verbatim: r.receiver).font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                Text(Maidenhead.distanceKm(e.myGrid, String(r.locator.prefix(6))).map { String(format: "%.0f km", $0) } ?? r.locator)
+                                Text(r.snr.map { String(format: "%+d dB", $0) } ?? "—")
+                                Text(Band.of(r.frequency)?.name ?? String(format: "%.3f", Double(r.frequency) / 1e6))
+                                Text(ago(r.time))
+                            }
+                            .font(.system(size: 11.5).monospacedDigit())
+                        }
+                    }
+                }
                 if let err = e.spotsError { Text(err).font(.system(size: 11)).foregroundStyle(Theme.amber) }
                 Text("Updated " + (e.spotsUpdated.map { StatusBar.utcTime.string(from: $0) + " UTC" } ?? "—") + " · refreshes every 5 min").font(.system(size: 10.5)).foregroundStyle(Theme.text3)
             }
@@ -1110,6 +1433,17 @@ struct PSKPanel: View {
         .fixedSize(horizontal: false, vertical: true)
     }
     func stat(_ k: String, _ v: String) -> some View { VStack(alignment: .leading, spacing: 1) { Text(k).font(.system(size: 10.5)).foregroundStyle(Theme.text2); Text(v).font(.system(size: 16, weight: .semibold).monospacedDigit()) } }
+    /// The farthest stations that reported you (latest report from each), up to eight.
+    var heardBy: [Spot] {
+        var latest: [String: Spot] = [:]
+        for s in e.spots where (latest[s.receiver]?.time ?? .min) < s.time { latest[s.receiver] = s }
+        let km = { (s: Spot) in Maidenhead.distanceKm(e.myGrid, String(s.locator.prefix(6))) ?? -1 }
+        return Array(latest.values.sorted { km($0) > km($1) }.prefix(8))
+    }
+    func ago(_ t: Int) -> String {
+        let m = max(0, Int(Date().timeIntervalSince1970) - t) / 60
+        return m < 60 ? "\(m) min" : "\(m / 60) h"
+    }
 }
 
 // MARK: - Logbook
@@ -1215,12 +1549,19 @@ struct ToolsTab: View {
                             GridRow { kv("Reconnects", "\(s.reconnects)"); kv("TX state", s.txState) }
                             GridRow { kv("TX sent", "\(s.txSentBytes) B"); kv("Underrun / dropped", "\(s.txUnderrunBytes) / \(s.txDroppedBytes)") }
                             GridRow { kv("TCI loop passes", "\(s.tciLoops ?? 0)"); kv("TCI msgs text / binary", "\(s.tciText ?? 0) / \(s.tciBinary ?? 0)") }
+                            GridRow { kv("Firmware", s.firmware ?? "—"); kv("RX stream restarts", "\(s.rxRestarts ?? 0)") }
+                            GridRow { kv("Radio up", s.radioUpS.map { "\($0 / 60) min" + (s.warmingUp == true && !s.simulated ? " (warming)" : "") } ?? "—")
+                                      kv("Drift", s.driftHzMin.map { String(format: "%+.2f Hz/min (%ld)", $0, s.driftN ?? 0) } ?? "needs decodes") }
+                            GridRow { kv("TX tone (max)", s.txPitchMaxHz.map { String(format: "%.0f Hz", $0) } ?? "—"); kv("TX clipping", s.txClipPct.map { String(format: "%.2f%%", $0) } ?? "—") }
+                            GridRow { kv("Serial port", s.port ?? (s.simulated ? "simulated" : "—")); kv("Hamlib clients", s.rigctldPort.map { "\(s.rigctldClients ?? 0) on :\($0)" } ?? "off") }
+                            GridRow { kv("Radio AGC / volume", (s.agc.map { ["off", "on", "DIGI"][min($0, 2)] } ?? "radio") + " / " + (s.volume.map(String.init) ?? "radio")); kv("Refused by radio", s.radioRefused == nil ? "no" : "yes") }
+                            GridRow { kv("Engine CPU / memory", String(format: "%.1f%% / %.1f MB", e.cpu ?? 0, e.memMB ?? 0)); kv("App memory", String(format: "%.0f MB", e.appMemMB ?? 0)) }
                         }
                         .font(.system(size: 12).monospacedDigit())
                     } else { Text("Engine stopped").foregroundStyle(Theme.text2) }
                     HStack {
                         Button("Copy status JSON") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.rawStatus, forType: .string) }.disabled(e.rawStatus.isEmpty)
-                        Button("Copy engine command") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString((["airwave-engine"] + e.arguments()).joined(separator: " "), forType: .string) }
+                        Button("Copy engine command") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString((["bierwave-engine"] + e.arguments()).joined(separator: " "), forType: .string) }
                     }
                     .controlSize(.small)
                 }
@@ -1279,22 +1620,21 @@ struct SettingsTab: View {
                             GridRow {
                                 Text("Serial device").foregroundStyle(Theme.text2)
                                 HStack {
-                                    Picker("", selection: $e.port) { Text("Choose…").tag(""); ForEach(portChoices, id: \.self) { Text($0).tag($0) } }.labelsHidden()
+                                    Picker("", selection: $e.port) { Text("Automatic (find the (tr)uSDX)").tag("auto"); ForEach(portChoices, id: \.self) { Text($0).tag($0) } }.labelsHidden()
                                     Button { e.refreshPorts() } label: { Image(systemName: "arrow.clockwise") }.help("Rescan")
                                 }
                                 .disabled(e.simulate)
                             }
                             GridRow { Text("Start dial").foregroundStyle(Theme.text2); HStack { TextField("", value: $e.dialHz, format: .number.grouping(.never)).frame(width: 110); Text("Hz").foregroundStyle(Theme.text2) } }
                             GridRow { Text("RX sample rate").foregroundStyle(Theme.text2); HStack { TextField("", value: $e.rxRate, format: .number.grouping(.never)).frame(width: 70); Text("Hz (nG: 7812)").foregroundStyle(Theme.text2) } }
-                            GridRow { Text("Framing").foregroundStyle(Theme.text2); Toggle("Strict US framing", isOn: $e.strict).toggleStyle(.checkbox) }
                         }
                         .disabled(e.running)
-                        note("Opening the port resets the radio (DTR is wired to its reset). If the cable drops, the engine waits for the radio and resumes receiving only. If one CH340 shows two devices, use cu.wchusbserial.")
+                        note("Opening the port resets the radio (DTR is wired to its reset). If the cable drops, the engine waits for the radio and resumes receiving only. Automatic picks the radio's CH340 USB chip. Use Apple's built-in driver (port named usbserial); WCH's own driver (wchusbserial) is a known cause of dropped CAT and audio. BierWave supports nG firmware; it measures the firmware from the receive rate and keeps transmit off on anything else.")
                     }
                     Panel(title: "Transmit", icon: "dot.radiowaves.up.forward", iconColor: Theme.amber) {
                         VStack(alignment: .leading, spacing: 9) {
                             Toggle("Enable transmit (WSJT-X keys the radio through TCI)", isOn: $e.txEnabled)
-                            Picker("Licence", selection: .constant("extra")) { Text("Amateur Extra (US)").tag("extra") }.frame(maxWidth: 320)
+                            Picker("Licence", selection: $e.license) { ForEach(LicenseClass.allCases) { Text("\($0.name) (US)").tag($0) } }.frame(maxWidth: 320)
                             Picker("Allowed frequencies", selection: modeBinding) {
                                 Text("Data segments for my licence").tag(TxMode.segments)
                                 Text("Any frequency — I am responsible").tag(TxMode.anyFrequency)
@@ -1302,7 +1642,7 @@ struct SettingsTab: View {
                             .pickerStyle(.radioGroup)
                             Stepper("Maximum single transmission: \(e.maxTx) s", value: $e.maxTx, in: 1...300)
                             note(e.txMode == .segments
-                                 ? "Keys only inside: 160 m 1.800–2.000 · 80 m 3.500–3.600 · 40 m 7.000–7.125 · 30 m 10.100–10.150 · 20 m 14.000–14.150 · 17 m 18.068–18.110 · 15 m 21.000–21.200 · 12 m 24.890–24.930 · 10 m 28.000–28.300 MHz (60 m excluded). The dial is re-read from the radio before every transmission."
+                                 ? "Keys only inside: \(e.license.segmentsText) 60 m is excluded. The dial is re-read from the radio before every transmission."
                                  : "No band or segment check. Every emission is the control operator's responsibility. The time limit and safety lockout still apply.")
                         }
                         .disabled(e.running)
@@ -1326,9 +1666,17 @@ struct SettingsTab: View {
                                 }
                                 .disabled(e.running)
                             }
-                            GridRow { Text("Time server").foregroundStyle(Theme.text2); TextField("", text: $e.timeServer).frame(width: 200) }
+                            GridRow {
+                                Text("Hamlib (rigctld)").foregroundStyle(Theme.text2)
+                                HStack {
+                                    Toggle("Serve on 127.0.0.1 port", isOn: $e.rigctldEnabled).toggleStyle(.checkbox)
+                                    TextField("", value: $e.rigctldPort, format: .number.grouping(.never)).frame(width: 70)
+                                }
+                                .disabled(e.running)
+                            }
+                            GridRow { Text("Time server").foregroundStyle(Theme.text2); HStack { TextField("pool.ntp.org", text: $e.timeServer).frame(width: 200); Button("Default") { e.timeServer = "pool.ntp.org" }.disabled(e.timeServer == "pool.ntp.org") } }
                         }
-                        note("WSJT-X: Settings → Radio: Rig “TCI Client”, Network Server 127.0.0.1:\(e.status?.tciPort ?? e.listenPort). Settings → Reporting: UDP Server 127.0.0.1, port \(e.wsjtxPort), tick Accept UDP requests. Only one program can use the UDP port at a time.")
+                        note("WSJT-X: Settings → Radio: Rig “TCI Client”, Network Server 127.0.0.1:\(e.status?.tciPort ?? e.listenPort). Settings → Reporting: UDP Server 127.0.0.1, port \(e.wsjtxPort), tick Accept UDP requests. Only one program can use the UDP port at a time. Loggers, JS8Call and other Hamlib programs: Rig “Hamlib NET rigctl” (model 2) at 127.0.0.1:\(e.rigctldPort). They can read and set the frequency; keying stays with WSJT-X over TCI. Time: the open NTP Pool (four servers per check, median offset); a regional zone like us.pool.ntp.org or a list of servers also works.")
                     }
                 }
                 .frame(width: 600)
@@ -1386,7 +1734,7 @@ struct SettingsTab: View {
             Text("The engine will key the radio wherever it is tuned, with no band, segment or mode check. You accept responsibility, as control operator, for every emission.")
         }
     }
-    var portChoices: [String] { var p = e.ports; if !e.port.isEmpty && !p.contains(e.port) { p.insert(e.port, at: 0) }; return p }
+    var portChoices: [String] { var p = e.ports; if !e.port.isEmpty && e.port != "auto" && !p.contains(e.port) { p.insert(e.port, at: 0) }; return p }
     var modeBinding: Binding<TxMode> {
         Binding(get: { e.txMode }, set: { new in if new == .anyFrequency && e.txMode != .anyFrequency { e.confirmAnyFrequency = true } else { e.txMode = new } })
     }
@@ -1405,6 +1753,7 @@ struct ContentView: View {
                 Group {
                     switch e.tab {
                     case .operate: OperateTab(e: e)
+                    case .tuner: TunerTab(e: e)
                     case .logbook: LogbookTab(e: e)
                     case .map: MapTab(e: e)
                     case .tools: ToolsTab(e: e)

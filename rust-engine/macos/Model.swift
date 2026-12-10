@@ -46,9 +46,40 @@ struct EngineStatus: Decodable {
     var tciLoops: UInt64?
     var tciText: UInt64?
     var tciBinary: UInt64?
+    // nG health checks (engine 0.5)
+    var firmware: String?
+    var firmwareTxBlock: String?
+    var rxRestarts: UInt64?
+    var radioUpS: UInt64?
+    var warmingUp: Bool?
+    var driftHzMin: Double?
+    var driftN: Int?
+    var txPitchHz: Double?
+    var txPitchMaxHz: Double?
+    var txClipPct: Double?
+    var txWarnings: [String]?
+    var radioRefused: String?
+    var port: String?
+    var driverWarning: String?
+    var volume: Int?
+    var agc: Int?
+    var rigctldPort: Int?
+    var rigctldClients: Int?
+    // Tuner tab (engine 0.6): the radio's mode as reported (USB, LSB, CW, FM, AM), a mode change awaiting the
+    // radio's answer, and whether the Tuner has the radio (transmit locked).
+    var radioMode: String?
+    var modeUnconfirmed: Bool?
+    var tuner: Bool?
+    // Voice from the Tuner (engine 0.6): armed, on the air, and why voice would be refused on this dial/mode.
+    var phone: Bool?
+    var phoneKeyed: Bool?
+    var phoneBlock: String?
+    // Emergency fast start: the radio's USB serial, and whether nG is trusted from an earlier session (unconfirmed).
+    var portSerial: String?
+    var fwTrusted: Bool?
 }
 
-struct ClockMsg: Decodable { var server: String; var ok: Bool; var offsetMs: Double?; var rttMs: Double?; var error: String? }
+struct ClockMsg: Decodable { var server: String; var ok: Bool; var offsetMs: Double?; var rttMs: Double?; var error: String?; var answered: Int?; var asked: Int? }
 
 struct WsjtxStatus: Decodable {
     var id: String
@@ -255,14 +286,64 @@ enum Modes {
     }
 }
 
+/// Label blocks for the band map: well-known activity on each band. `dial` is the USB dial that puts the activity
+/// in the passband; `mode` is set when the block is one of the app's modes, so clicking it also selects that mode.
+struct BandMarker: Identifiable {
+    var id: String { label + String(hz) }
+    let label: String
+    let hz: UInt64        // where it is drawn
+    let dial: UInt64      // where clicking tunes
+    let mode: String?
+    let kind: Kind
+    enum Kind { case digital, beacon, image }
+    static func on(_ band: Band) -> [BandMarker] {
+        var out: [BandMarker] = []
+        for m in Modes.plans { if let hz = Modes.dials[m]?[band.name] { out.append(BandMarker(label: m, hz: hz, dial: hz, mode: m, kind: .digital)) } }
+        let psk: [String: UInt64] = ["80m": 3_580_000, "40m": 7_070_000, "30m": 10_142_000, "20m": 14_070_000, "17m": 18_100_000, "15m": 21_070_000, "12m": 24_920_000, "10m": 28_120_000]
+        if let hz = psk[band.name] { out.append(BandMarker(label: "PSK31", hz: hz, dial: hz, mode: nil, kind: .digital)) }
+        // NCDXF/IARU International Beacon Project: 18 stations take turns, 10 s each, on these five frequencies.
+        let ibp: [String: UInt64] = ["20m": 14_100_000, "17m": 18_110_000, "15m": 21_150_000, "12m": 24_930_000, "10m": 28_200_000]
+        if let hz = ibp[band.name] { out.append(BandMarker(label: "IBP beacons", hz: hz, dial: hz - 1_000, mode: nil, kind: .beacon)) }
+        let sstv: [String: UInt64] = ["80m": 3_845_000, "40m": 7_171_000, "20m": 14_230_000, "15m": 21_340_000, "10m": 28_680_000]
+        if let hz = sstv[band.name] { out.append(BandMarker(label: "SSTV", hz: hz, dial: hz, mode: nil, kind: .image)) }
+        return out.sorted { $0.hz < $1.hz }
+    }
+}
+
 enum Phase { case stopped, starting, running, stopping }
 enum TxMode: String { case segments, anyFrequency }
+/// US licence class; the engine enforces its HF data segments (47 CFR 97.301, 97.305(c), ITU Region 2).
+enum LicenseClass: String, CaseIterable, Identifiable {
+    case technician, general, extra
+    var id: String { rawValue }
+    var name: String { switch self { case .technician: "Technician"; case .general: "General"; case .extra: "Amateur Extra" } }
+    var short: String { switch self { case .technician: "Technician"; case .general: "General"; case .extra: "Extra" } }
+    /// HF data segments in Hz; mirrors the engine's tables in tx.rs (the engine is what actually enforces them).
+    var segments: [(UInt64, UInt64)] {
+        switch self {
+        case .extra: [(1_800_000, 2_000_000), (3_500_000, 3_600_000), (7_000_000, 7_125_000), (10_100_000, 10_150_000), (14_000_000, 14_150_000),
+                      (18_068_000, 18_110_000), (21_000_000, 21_200_000), (24_890_000, 24_930_000), (28_000_000, 28_300_000)]
+        case .general: [(1_800_000, 2_000_000), (3_525_000, 3_600_000), (7_025_000, 7_125_000), (10_100_000, 10_150_000), (14_025_000, 14_150_000),
+                        (18_068_000, 18_110_000), (21_025_000, 21_200_000), (24_890_000, 24_930_000), (28_000_000, 28_300_000)]
+        case .technician: [(28_000_000, 28_300_000)]
+        }
+    }
+    /// Where FT8/FT4/WSPR/JS8 may be sent, as shown to the operator. Must match the engine's tables in tx.rs.
+    var segmentsText: String {
+        switch self {
+        case .extra: "160 m 1.800–2.000 · 80 m 3.500–3.600 · 40 m 7.000–7.125 · 30 m 10.100–10.150 · 20 m 14.000–14.150 · 17 m 18.068–18.110 · 15 m 21.000–21.200 · 12 m 24.890–24.930 · 10 m 28.000–28.300 MHz."
+        case .general: "160 m 1.800–2.000 · 80 m 3.525–3.600 · 40 m 7.025–7.125 · 30 m 10.100–10.150 · 20 m 14.025–14.150 · 17 m 18.068–18.110 · 15 m 21.025–21.200 · 12 m 24.890–24.930 · 10 m 28.000–28.300 MHz. The bottom 25 kHz of 80, 40, 20 and 15 m are Extra only (DX expeditions often call there)."
+        case .technician: "10 m 28.000–28.300 MHz only. On HF, Technicians may send data only on 10 m (80, 40 and 15 m are CW only). Upgrading to General opens every HF band."
+        }
+    }
+}
 enum Tab: String, CaseIterable, Identifiable {
-    case operate = "Operate", logbook = "Logbook", map = "Map", tools = "Tools", settings = "Settings"
+    case operate = "Operate", tuner = "Tuner", logbook = "Logbook", map = "Map", tools = "Tools", settings = "Settings"
     var id: Tab { self }
     var icon: String {
         switch self {
         case .operate: return "antenna.radiowaves.left.and.right"
+        case .tuner: return "dial.medium"
         case .logbook: return "book.closed"
         case .map: return "globe.americas"
         case .tools: return "wrench.and.screwdriver"
@@ -287,7 +368,7 @@ final class Engine {
     static let bins = 512
     static let rowsShown = 300
     static let spanHz = 3906.25
-    static let version = "0.4.0"
+    static let version = "0.6.0"
 
     // Persisted settings
     var simulate: Bool { didSet { save() } }
@@ -298,6 +379,7 @@ final class Engine {
     var listenPort: Int { didSet { save() } }
     var txEnabled: Bool { didSet { save() } }
     var txMode: TxMode { didSet { save() } }
+    var license: LicenseClass { didSet { save() } }
     var maxTx: Int { didSet { save() } }
     var wsjtxEnabled: Bool { didSet { save() } }
     var wsjtxPort: Int { didSet { save() } }
@@ -327,9 +409,21 @@ final class Engine {
     var qrzAuto: Bool { didSet { save() } }
     var fieldMode: Int { didSet { save(); applyFieldMode() } }   // 0 auto (on battery), 1 on, 2 off
     var timeServer: String { didSet { save() } }
+    var rigctldEnabled: Bool { didSet { save() } }
+    var rigctldPort: Int { didSet { save() } }
+    /// Receive AGC (0 off, 1 on, 2 DIGI) and volume (0-31) chosen in the app; -1 leaves the radio's own setting.
+    var agcMode: Int { didSet { save() } }
+    var rxVolume: Int { didSet { save() } }
 
     // Session state
-    var tab: Tab = .operate
+    /// The expert Tuner tab takes the radio while it is open and hands it back when another tab is chosen.
+    var tab: Tab = .operate {
+        didSet {
+            guard tab != oldValue else { return }
+            if tab == .tuner { tuner.enter() } else if oldValue == .tuner { tuner.exit() }
+        }
+    }
+    @ObservationIgnored let tuner = Tuner()
     var phase: Phase = .stopped
     var status: EngineStatus?
     var stale = false
@@ -352,6 +446,7 @@ final class Engine {
     var qsos: [QSO] = []
     var cpu: Double?
     var memMB: Double?
+    var appMemMB: Double?
     var rxBps: Double = 0
     var txBps: Double = 0
     var queueHistory: [Double] = []
@@ -365,6 +460,9 @@ final class Engine {
     var freqEntry = ""
     var tuneStep: UInt64 = 100
     var activityTab = 0
+    var stationEditing = false
+    var bandMapHoverHz: UInt64?
+    var bandMapRows = 2
     var macroDraft = ""
     var qrzDraft = ""
     var confirmAnyFrequency = false
@@ -388,6 +486,7 @@ final class Engine {
     @ObservationIgnored private var process: Process?
     @ObservationIgnored private var input: Pipe?
     @ObservationIgnored private var pending = Data()
+    @ObservationIgnored private var pendingErr = Data()
     @ObservationIgnored private var lastStatus: TimeInterval?
     @ObservationIgnored private var prevCounters: (uptime: Double, input: UInt64, sent: UInt64)?
     @ObservationIgnored private var activity: NSObjectProtocol?
@@ -402,13 +501,14 @@ final class Engine {
     @ObservationIgnored private let defaults = UserDefaults.standard
 
     private init() {
+        Engine.migrateFromAirwave()
         let d = UserDefaults.standard
         func b(_ k: String, _ v: Bool) -> Bool { d.object(forKey: k) as? Bool ?? v }
         func i(_ k: String, _ v: Int) -> Int { d.object(forKey: k) as? Int ?? v }
         func f(_ k: String, _ v: Double) -> Double { d.object(forKey: k) as? Double ?? v }
-        simulate = b("simulate", true); port = d.string(forKey: "port") ?? ""
-        dialHz = i("dialHz", 14_074_000); rxRate = i("rxRate", 7812); strict = b("strict", true); listenPort = i("listenPort", 50001)
-        txEnabled = b("txEnabled", false); txMode = TxMode(rawValue: d.string(forKey: "txMode") ?? "") ?? .segments; maxTx = i("maxTx", 150)
+        simulate = b("simulate", true); port = { let p = d.string(forKey: "port") ?? ""; return p.isEmpty ? "auto" : p }()
+        dialHz = i("dialHz", 14_074_000); rxRate = i("rxRate", 7812); strict = true; listenPort = i("listenPort", 50001)
+        txEnabled = b("txEnabled", false); txMode = TxMode(rawValue: d.string(forKey: "txMode") ?? "") ?? .segments; license = LicenseClass(rawValue: d.string(forKey: "license") ?? "") ?? .extra; maxTx = i("maxTx", 150)
         wsjtxEnabled = b("wsjtxEnabled", true); wsjtxPort = i("wsjtxPort", 2237)
         myCall = d.string(forKey: "myCall") ?? ""; myGrid = d.string(forKey: "myGrid") ?? ""
         macros = d.stringArray(forKey: "macros") ?? ["CQ {MYCALL} {MYGRID}", "{DXCALL} {MYCALL} {MYGRID}", "{DXCALL} {MYCALL} RR73", "{DXCALL} {MYCALL} 73", "TNX 73 GL"]
@@ -419,7 +519,10 @@ final class Engine {
         viewMode = i("viewMode", 2); monitorOn = b("monitorOn", false); monitorVolume = f("monitorVolume", 0.6)
         notifyCalls = b("notifyCalls", true); pskEnabled = b("pskEnabled", true); solarEnabled = b("solarEnabled", true)
         lookupEnabled = b("lookupEnabled", true); qrzAuto = b("qrzAuto", false); fieldMode = i("fieldMode", 0)
-        timeServer = d.string(forKey: "timeServer") ?? "time.apple.com"
+        // Open NTP Pool by default; earlier builds defaulted to Apple's server, so move those over too.
+        timeServer = { let t = d.string(forKey: "timeServer") ?? ""; return t.isEmpty || t == "time.apple.com" ? "pool.ntp.org" : t }()
+        rigctldEnabled = b("rigctldEnabled", true); rigctldPort = i("rigctldPort", 4532)
+        agcMode = i("agcMode", -1); rxVolume = i("rxVolume", -1)
         loading = false
         onBattery = Power.onBattery
         loadQsos()
@@ -429,8 +532,10 @@ final class Engine {
         timers.append(Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in self?.refreshSolar() })
         timers.append(Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in self?.checkClock() })
         timers.append(Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.powerTick() })
+        timers.append(Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in self?.healthNote() })
         if notifyCalls { Notify.authorize() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refreshSolar(); self?.refreshSpots() }
+        tuner.e = self
     }
 
     private func save() {
@@ -438,7 +543,7 @@ final class Engine {
         let d = defaults
         d.set(simulate, forKey: "simulate"); d.set(port, forKey: "port"); d.set(dialHz, forKey: "dialHz"); d.set(rxRate, forKey: "rxRate")
         d.set(strict, forKey: "strict"); d.set(listenPort, forKey: "listenPort"); d.set(txEnabled, forKey: "txEnabled")
-        d.set(txMode.rawValue, forKey: "txMode"); d.set(maxTx, forKey: "maxTx"); d.set(wsjtxEnabled, forKey: "wsjtxEnabled")
+        d.set(txMode.rawValue, forKey: "txMode"); d.set(license.rawValue, forKey: "license"); d.set(maxTx, forKey: "maxTx"); d.set(wsjtxEnabled, forKey: "wsjtxEnabled")
         d.set(wsjtxPort, forKey: "wsjtxPort"); d.set(myCall, forKey: "myCall"); d.set(myGrid, forKey: "myGrid"); d.set(macros, forKey: "macros")
         d.set(specRange, forKey: "specRange"); d.set(specRef, forKey: "specRef"); d.set(autoScale, forKey: "autoScale")
         d.set(averaging, forKey: "averaging"); d.set(smoothing, forKey: "smoothing"); d.set(peakHold, forKey: "peakHold")
@@ -448,6 +553,7 @@ final class Engine {
         d.set(notifyCalls, forKey: "notifyCalls"); d.set(pskEnabled, forKey: "pskEnabled"); d.set(solarEnabled, forKey: "solarEnabled")
         d.set(lookupEnabled, forKey: "lookupEnabled"); d.set(qrzAuto, forKey: "qrzAuto"); d.set(fieldMode, forKey: "fieldMode")
         d.set(timeServer, forKey: "timeServer")
+        d.set(rigctldEnabled, forKey: "rigctldEnabled"); d.set(rigctldPort, forKey: "rigctldPort"); d.set(agcMode, forKey: "agcMode"); d.set(rxVolume, forKey: "rxVolume")
     }
 
     // MARK: derived state
@@ -462,7 +568,7 @@ final class Engine {
     var wsjtxLive: Bool { wsjtxHeard.map { Date().timeIntervalSince($0) < 20 } ?? false }
     var policy: String {
         if let s = status, phase == .running { return s.txPolicy }
-        return !txEnabled ? "receive_only" : (txMode == .anyFrequency ? "any_frequency" : "extra")
+        return !txEnabled ? "receive_only" : (txMode == .anyFrequency ? "any_frequency" : license.rawValue)
     }
     var period: Double {
         if let p = wsjtx?.trPeriodS, p > 0, wsjtxLive { return Double(p) }
@@ -475,13 +581,14 @@ final class Engine {
     }
     var menuTitle: String {
         switch phase {
-        case .stopped: return "Airwave · Off"
-        case .starting: return "Airwave · …"
-        case .stopping: return "Airwave · Stopping"
+        case .stopped: return "BierWave · Off"
+        case .starting: return "BierWave · …"
+        case .stopping: return "BierWave · Stopping"
         case .running:
-            if transmitting { return "Airwave · TX" }
-            if lockedOut { return "Airwave · LOCK" }
-            return receiving ? "Airwave · RX" : "Airwave · ?"
+            if transmitting { return "BierWave · TX" }
+            if lockedOut { return "BierWave · LOCK" }
+            if tuner.active { return receiving ? "BierWave · Tuner" : "BierWave · ?" }
+            return receiving ? "BierWave · RX" : "BierWave · ?"
         }
     }
     var validationError: String? {
@@ -490,22 +597,28 @@ final class Engine {
         if !(1...65535).contains(listenPort) { return "TCI port must be 1 to 65535" }
         if wsjtxEnabled && (!(1...65535).contains(wsjtxPort) || wsjtxPort == listenPort) { return "WSJT-X UDP port must be 1 to 65535 and differ from TCI" }
         if !simulate && port.isEmpty { return "Choose the radio's serial device in Settings" }
+        if rigctldEnabled && (!(1...65535).contains(rigctldPort) || rigctldPort == listenPort || (wsjtxEnabled && rigctldPort == wsjtxPort)) { return "Hamlib port must be 1 to 65535 and differ from the TCI and WSJT-X ports" }
         if txEnabled && !(1...300).contains(maxTx) { return "Maximum transmission must be 1 to 300 s" }
         if captureEnabled && simulate { return "Capture records a physical radio" }
         if captureEnabled && captureURL == nil { return "Choose where to save the capture" }
         return nil
     }
-    var engineURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/airwave-engine") }
+    var engineURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bierwave-engine") }
 
     func arguments() -> [String] {
         var a = ["--app", "--listen", String(listenPort), "--dial-hz", String(dialHz), "--rx-rate", String(rxRate)]
         if wsjtxEnabled { a += ["--wsjtx-udp", String(wsjtxPort)] }
         if simulate { a.append("--simulate") } else { a += ["--port", port] }
-        if !strict { a.append("--legacy") }
+        if rigctldEnabled { a += ["--rigctld", String(rigctldPort)] }
         if captureEnabled, !simulate, let url = captureURL { a += ["--capture", url.path] }
         if txEnabled {
             a.append("--tx")
-            a += txMode == .anyFrequency ? ["--allow-any-frequency"] : ["--license", "extra"]
+            a += txMode == .anyFrequency ? ["--allow-any-frequency"] : ["--license", license.rawValue]
+            // In any-frequency (emergency) mode, the radio confirmed as nG before may transmit at once; the engine
+            // still measures it and blocks if it is not what was trusted.
+            if txMode == .anyFrequency, let serial = UserDefaults.standard.string(forKey: "confirmedNgSerial"), !serial.isEmpty {
+                a += ["--trust-ng", serial]
+            }
             a += ["--max-tx-seconds", String(maxTx)]
         }
         return a
@@ -519,11 +632,12 @@ final class Engine {
         guard FileManager.default.isExecutableFile(atPath: engineURL.path) else {
             exitNote = "Bundled engine missing"; note("Bundled engine missing at \(engineURL.path)", .error); return
         }
-        let p = Process(); let out = Pipe(); let inp = Pipe()
+        // Separate pipes: the engine's machine lines (stdout) and its log (stderr) must never interleave mid-line.
+        let p = Process(); let out = Pipe(); let err = Pipe(); let inp = Pipe()
         p.executableURL = engineURL
         p.arguments = arguments()
-        p.standardOutput = out; p.standardError = out; p.standardInput = inp
-        pending.removeAll(); lastStatus = nil; status = nil; stale = false; rawStatus = ""; prevCounters = nil
+        p.standardOutput = out; p.standardError = err; p.standardInput = inp
+        pending.removeAll(); pendingErr.removeAll(); lastStatus = nil; status = nil; stale = false; rawStatus = ""; prevCounters = nil
         rows.removeAll(); rowTimes.removeAll(); waterfall = nil; wfContext = nil; trace = []; peak = []; avg = []; accum = []; accumCount = 0
         queueHistory = []; trimHistory = []; rxBps = 0; txBps = 0
         out.fileHandleForReading.readabilityHandler = { [weak self, weak p] handle in
@@ -531,10 +645,16 @@ final class Engine {
             if data.isEmpty { handle.readabilityHandler = nil; return }
             DispatchQueue.main.async { guard let self = self, let p = p, self.process === p else { return }; self.consume(data) }
         }
+        err.fileHandleForReading.readabilityHandler = { [weak self, weak p] handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            DispatchQueue.main.async { guard let self = self, let p = p, self.process === p else { return }; self.consume(data, stderr: true) }
+        }
         p.terminationHandler = { [weak self] finished in
             DispatchQueue.main.async {
                 guard let self = self, self.process === finished else { return }
                 if !self.pending.isEmpty { self.consume(Data([10])) }
+                if !self.pendingErr.isEmpty { self.consume(Data([10]), stderr: true) }
                 self.process = nil; self.input = nil; self.phase = .stopped; self.status = nil; self.stale = false
                 self.cpu = nil; self.memMB = nil; self.monitor.stop()
                 self.endActivity()
@@ -546,20 +666,20 @@ final class Engine {
             }
         }
         do {
-            note(txEnabled ? "Starting engine with transmit enabled (\(txMode == .anyFrequency ? "any frequency" : "Amateur Extra data segments"))..."
+            note(txEnabled ? "Starting engine with transmit enabled (\(txMode == .anyFrequency ? "any frequency" : "\(license.name) data segments"))..."
                  : "Starting receive engine (\(simulate ? "simulated radio" : port))...", .app)
             if wsjtxEnabled { note("WSJT-X UDP listener on 127.0.0.1:\(wsjtxPort)", .app) }
-            note(strict ? "Strict framing enabled" : "Legacy framing enabled", .app)
             try p.run()
             process = p; input = inp; phase = .starting; exitNote = "Starting"
             beginActivity()
         } catch {
-            out.fileHandleForReading.readabilityHandler = nil
+            out.fileHandleForReading.readabilityHandler = nil; err.fileHandleForReading.readabilityHandler = nil
             exitNote = "Launch failed: \(error.localizedDescription)"; note(exitNote, .error)
         }
     }
 
     func stop(then done: (() -> Void)? = nil) {
+        tuner.stopAll()   // no scan or sweep may keep tuning a stopped (or restarting) engine
         guard let p = process else { done?(); return }
         if let done = done { exitWaiters.append(done) }
         guard phase != .stopping else { return }
@@ -569,14 +689,69 @@ final class Engine {
 
     func restart() { stop { [weak self] in self?.start() } }
 
-    private func send(_ line: String) {
+    func send(_ line: String) {
         guard let h = input?.fileHandleForWriting else { flash("Start the engine first"); return }
         h.write(Data((line + "\n").utf8))
+    }
+
+    /// nG receive controls. Applied now if the engine runs, and again each time the radio connects (it forgets them on reset).
+    /// Clear a safety lockout without restarting, once the engine sees the radio receiving again.
+    func rearm() {
+        guard running else { return }
+        send("REARM")
+        note("Re-arm requested: transmit unlocks if the radio is receiving", .app)
+    }
+    func setAGC(_ mode: Int) {
+        agcMode = mode
+        if running, mode >= 0 { send("AGC " + ["off", "on", "digi"][min(mode, 2)]) }
+    }
+    func setVolume(_ v: Int) {
+        rxVolume = max(-1, min(31, v))
+        if running, rxVolume >= 0 { send("VOLUME \(rxVolume)") }
+    }
+    private func applyRadioControls() {
+        if tuner.active { send("TUNER on") }   // a reconnected or restarted engine starts without the Tuner
+        if agcMode >= 0 { send("AGC " + ["off", "on", "digi"][min(agcMode, 2)]) }
+        if rxVolume >= 0 { send("VOLUME \(rxVolume)") }
+    }
+    /// The radio's firmware as measured by the engine: nG, 2.00x, checking, or unknown.
+    var firmware: String? { phase == .running ? status?.firmware : nil }
+    /// Problems with the last (or current) transmission that the operator can fix.
+    var txWarnings: [String] { phase == .running ? (status?.txWarnings ?? []) : [] }
+    /// WSJT-X's TX offset is above what nG passes cleanly (about 2.1 kHz; FT8 is 50 Hz wide).
+    var txOffsetTooHigh: Int? {
+        guard wsjtxLive, let df = wsjtx?.txDf, df > 2000, ["FT8", "FT4", "JS8"].contains(wsjtx?.mode ?? "") else { return nil }
+        return df
     }
 
     func tune(_ hz: UInt64) {
         guard (100_000...60_000_000).contains(hz) else { flash("Frequency out of range"); return }
         if running { send("TUNE \(hz)") } else { dialHz = Int(hz) }
+    }
+    func tune(marker m: BandMarker) {
+        if let mode = m.mode { selectMode(mode, tuning: false) }
+        tune(m.dial)
+    }
+    /// Pick a mode: remember it, tune to its usual frequency on this band, and switch WSJT-X to it (JS8 runs in JS8Call).
+    func selectMode(_ m: String, tuning: Bool = true) {
+        plan = m
+        if tuning, let b = Band.of(dial), Modes.dials[m]?[b.name] != nil { tune(band: b) }
+        if wsjtxLive, m != "JS8" { send("WSJTX_MODE \(m)") }
+    }
+    /// The mode really in use. With WSJT-X connected that is WSJT-X's mode; otherwise the mode whose usual frequency
+    /// the radio is on. Nil when neither says (for example after tuning somewhere else).
+    var activePlan: String? {
+        if wsjtxLive, let m = wsjtx?.mode, Modes.plans.contains(m) { return m }
+        guard let b = Band.of(dial) else { return nil }
+        return Modes.plans.first { Modes.dials[$0]?[b.name] == dial }
+    }
+    /// Shown under the mode buttons when the radio is not on the usual frequency for the mode in use.
+    var modeNote: String {
+        guard let m = activePlan else { return "Not on a usual FT8, FT4, WSPR or JS8 frequency. Pick a mode to tune to it." }
+        if let b = Band.of(dial), let hz = Modes.dials[m]?[b.name], hz != dial {
+            return String(format: "%@ is usually on %.4f MHz on %@; the radio is on %.4f.", m, Double(hz) / 1e6, b.name, Double(dial) / 1e6)
+        }
+        return wsjtxLive ? "Mode follows WSJT-X. Picking one here switches WSJT-X too." : "Tunes to the \(m) frequency on this band."
     }
     func tune(band: Band) {
         if let hz = Modes.dials[plan]?[band.name] { tune(hz) } else { flash("No \(plan) frequency on \(band.name)") }
@@ -624,9 +799,25 @@ final class Engine {
         stale = lastStatus.map { ProcessInfo.processInfo.systemUptime - $0 > 4 } ?? false
     }
 
+    /// This app's own memory footprint (what Activity Monitor shows), for spotting growth in long runs.
+    static func appFootprintMB() -> Double? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) } }
+        return kr == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : nil
+    }
+
+    /// Every 10 minutes while running, one log line with the numbers that reveal a slow leak or drift on long runs.
+    private func healthNote() {
+        guard running, let s = status else { return }
+        let head = String(format: "Health: engine %.1f%% CPU, %.1f MB; app %.0f MB", cpu ?? 0, memMB ?? 0, appMemMB ?? 0)
+        let line = head + "; buffer \(s.queue / 48) ms; drops \(s.dropped), gaps \(s.missing); drift \(s.rateTrimPpm) ppm; reconnects \(s.reconnects); TCI text \(s.tciText ?? 0), binary \(s.tciBinary ?? 0)"
+        note(line, .app)
+    }
+
     private func sampleProcess() {
         guard let pid = process?.processIdentifier else { return }
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let p = Process(); let out = Pipe()
             p.executableURL = URL(fileURLWithPath: "/bin/ps"); p.arguments = ["-o", "%cpu=,rss=", "-p", String(pid)]
             p.standardOutput = out; p.standardError = Pipe()
@@ -635,21 +826,23 @@ final class Engine {
             let f = text.split(separator: " ").compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, f.count == 2, self.process?.processIdentifier == pid else { return }
-                self.cpu = f[0]; self.memMB = f[1] / 1024
+                self.cpu = f[0]; self.memMB = f[1] / 1024; self.appMemMB = Engine.appFootprintMB()
             }
         }
     }
 
     // MARK: engine output
 
-    private func consume(_ data: Data) {
-        pending.append(data)
-        while let end = pending.firstIndex(of: 10) {
-            let line = String(decoding: pending[pending.startIndex..<end], as: UTF8.self)
-            pending.removeSubrange(pending.startIndex...end)
+    private func consume(_ data: Data, stderr: Bool = false) {
+        var buf = stderr ? pendingErr : pending
+        buf.append(data)
+        while let end = buf.firstIndex(of: 10) {
+            let line = String(decoding: buf[buf.startIndex..<end], as: UTF8.self)
+            buf.removeSubrange(buf.startIndex...end)
             handle(line)
         }
-        if pending.count > 65536 { note(String(decoding: pending, as: UTF8.self), .info); pending.removeAll() }
+        if buf.count > 65536 { note(String(decoding: buf, as: UTF8.self), .info); buf.removeAll() }
+        if stderr { pendingErr = buf } else { pending = buf }
     }
 
     @ObservationIgnored private let decoder: JSONDecoder = { let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase; return d }()
@@ -658,6 +851,12 @@ final class Engine {
     }
 
     private func handle(_ line: String) {
+        // The engine refused or ended an over on its own (outside the licence segments, the dial moved while keyed,
+        // the time limit or another watchdog tripped, or the radio did not key). WSJT-X ignores a trx:false answer while it is in Tune or sending, so it would
+        // keep showing "Tx" with a running timer: stop it over UDP as HALT TX does.
+        if line.hasPrefix("TX refused:") || (line.hasPrefix("WARNING:") && (line.contains("un-keying") || line.contains("did not switch to transmit") || line.contains("transmit stopped"))) {
+            if wsjtxLive { send("WSJTX_HALT") }
+        }
         if line.hasPrefix("TRUSDX_SPECTRUM ") {
             if let bins = Engine.decodeHex(line.dropFirst(16)), bins.count == Engine.bins { addSpectrum(bins) }
         } else if line.hasPrefix("TRUSDX_STATUS ") {
@@ -665,6 +864,10 @@ final class Engine {
                 noteChanges(from: status, to: s)
                 updateRates(s)
                 status = s; rawStatus = String(line.dropFirst(14)); lastStatus = ProcessInfo.processInfo.systemUptime; stale = false
+                if s.firmware == "nG", s.fwTrusted != true, let serial = s.portSerial, !serial.isEmpty,
+                   UserDefaults.standard.string(forKey: "confirmedNgSerial") != serial {
+                    UserDefaults.standard.set(serial, forKey: "confirmedNgSerial")   // measured, not trusted: remember it
+                }
                 if phase == .starting {
                     phase = .running; exitNote = s.simulated ? "Running · simulated radio" : "Running · physical radio"
                     applyMonitor(); applyFieldMode(); checkClock()
@@ -677,7 +880,8 @@ final class Engine {
                 clockChecked = Date()
                 if c.ok, let o = c.offsetMs {
                     clockOffsetMs = o; clockError = nil
-                    note(String(format: "Clock vs %@: %+.0f ms (round trip %.0f ms)", c.server, o, c.rttMs ?? 0), abs(o) > 500 ? .warning : .app)
+                    let from = (c.asked ?? 1) > 1 ? "\(c.server) (median of \(c.answered ?? 0)/\(c.asked ?? 0) servers)" : c.server
+                    note(String(format: "Clock vs %@: %+.0f ms (round trip %.0f ms)", from, o, c.rttMs ?? 0), abs(o) > 500 ? .warning : .app)
                     if abs(o) > 1000 { flash(String(format: "This Mac's clock is %.1f s off; FT8 needs under 1 s. Sync it in System Settings → Date & Time.", abs(o) / 1000)) }
                 } else { clockError = c.error; note("Clock check failed: \(c.error ?? "?")", .warning) }
             }
@@ -739,6 +943,12 @@ final class Engine {
         if let r = s.txRefused, r != old?.txRefused { flash("TX refused: \(r)") }
         if old?.reconnecting != true && s.reconnecting { note("Radio connection lost; waiting for it to return", .warning); flash("Radio disconnected: waiting for it to return (receive only)") }
         if let o = old, s.reconnects > o.reconnects { note("Radio reconnected", .app); flash("Radio reconnected") }
+        // The radio forgets these on every reset (each port open); a reconnect can be quicker than one status line.
+        if (!(old?.connected ?? false) && s.connected) || s.reconnects > (old?.reconnects ?? s.reconnects) { applyRadioControls() }
+        if let r = s.radioRefused, r != old?.radioRefused { note("Radio refused to transmit: \(r)", .error); flash("The radio did not transmit: check SWR, ID and supply") }
+        if let w = s.driverWarning, w != old?.driverWarning { note(w, .warning) }
+        if let n = s.rxRestarts, n > (old?.rxRestarts ?? 0) { note("Receive audio stalled; the stream was restarted (\(n) so far)", .warning) }
+        if old?.txKeyed == true && !s.txKeyed { for w in s.txWarnings ?? [] { note("TX check: \(w)", .warning) }; if let w = s.txWarnings?.first { flash(w) } }
     }
 
     private func updateRates(_ s: EngineStatus) {
@@ -791,12 +1001,14 @@ final class Engine {
 
     // MARK: spectrum and waterfall
 
-    static let paletteNames = ["Classic", "Ocean", "Ember", "Gray"]
+    static let paletteNames = ["Deep Blue", "Ocean", "Ember", "Gray", "Rainbow"]
     private static let paletteStops: [[(Double, Double, Double)]] = [
-        [(0.02, 0.03, 0.14), (0.04, 0.10, 0.42), (0.05, 0.30, 0.85), (0.10, 0.78, 0.95), (0.35, 0.95, 0.40), (1.0, 0.92, 0.20), (1.0, 0.42, 0.10), (1, 1, 1)],
+        // Deep Blue (default): the noise floor sits in a lively blue, signals climb through cyan and green to yellow and red.
+        [(0.0, 0.0, 0.14), (0.02, 0.07, 0.48), (0.04, 0.17, 0.80), (0.05, 0.62, 0.95), (0.20, 0.92, 0.45), (0.98, 0.95, 0.15), (1.0, 0.40, 0.05), (0.92, 0.04, 0.06)],
         [(0.01, 0.02, 0.08), (0.05, 0.10, 0.35), (0.10, 0.30, 0.60), (0.15, 0.60, 0.70), (0.45, 0.85, 0.75), (0.90, 0.98, 0.85), (1, 1, 1)],
         [(0.02, 0.0, 0.02), (0.25, 0.02, 0.20), (0.55, 0.05, 0.15), (0.85, 0.25, 0.05), (1.0, 0.60, 0.10), (1.0, 0.92, 0.50), (1, 1, 1)],
         [(0, 0, 0), (1, 1, 1)],
+        [(0.02, 0.03, 0.14), (0.04, 0.10, 0.42), (0.05, 0.30, 0.85), (0.10, 0.78, 0.95), (0.35, 0.95, 0.40), (1.0, 0.92, 0.20), (1.0, 0.42, 0.10), (1, 1, 1)],
     ]
     private static let palettes: [[(UInt8, UInt8, UInt8)]] = paletteStops.map { stops in
         (0..<256).map { i in
@@ -813,6 +1025,7 @@ final class Engine {
 
     private func addSpectrum(_ bytes: [UInt8]) {
         let db = bytes.map { Double($0) / 2 - 120 }
+        if tuner.active { tuner.spectrum(db) }
         // Display trace: exponential average over time, then moving average across bins.
         if avg.count != db.count { avg = db } else { let a = max(0, min(0.95, averaging)); for i in 0..<db.count { avg[i] = avg[i] * a + db[i] * (1 - a) } }
         let w = max(1, Int(smoothing.rounded()))
@@ -901,7 +1114,8 @@ final class Engine {
     }
     /// Field mode: on battery (or forced), spectra every 600 ms instead of 200 ms and a slower waterfall.
     var fieldActive: Bool { fieldMode == 1 || (fieldMode == 0 && onBattery) }
-    private func applyFieldMode() { if running && phase == .running { send("SPECTRUM \(fieldActive ? 600 : 200)") } }
+    /// The Tuner measures signals from the spectra, so it always gets them every 200 ms.
+    func applyFieldMode() { if running && phase == .running { send("SPECTRUM \(fieldActive && !tuner.active ? 600 : 200)") } }
     private func powerTick() {
         let b = Power.onBattery
         if b != onBattery { onBattery = b; applyFieldMode(); note(b ? "On battery: field mode" : "On mains power", .app) }
@@ -988,7 +1202,7 @@ final class Engine {
 
     func refreshPorts() {
         let url = engineURL
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let p = Process(); let out = Pipe()
             p.executableURL = url; p.arguments = ["--list"]; p.standardOutput = out; p.standardError = Pipe()
             var found: [String] = []
@@ -1005,7 +1219,7 @@ final class Engine {
     func chooseCapture() {
         let panel = NSSavePanel()
         panel.title = "Capture raw RX stream"
-        panel.nameFieldStringValue = "airwave-capture-\(Int(Date().timeIntervalSince1970)).bin"
+        panel.nameFieldStringValue = "bierwave-capture-\(Int(Date().timeIntervalSince1970)).bin"
         panel.allowedContentTypes = [.data]
         if panel.runModal() == .OK, let url = panel.url {
             if FileManager.default.fileExists(atPath: url.path) { flash("That file exists; captures never overwrite"); return }
@@ -1048,8 +1262,25 @@ final class Engine {
 
     // MARK: logbook
 
+    /// The app was called Airwave, then BeerWave; bring their settings and logbook across once, on the first BierWave launch.
+    static let previousIDs = [("io.github.oliversheley.beerwave", "BeerWave"), ("io.github.oliversheley.airwave", "Airwave")]
+    static func migrateFromAirwave() {
+        let d = UserDefaults.standard
+        guard !d.bool(forKey: "migratedToBierWave") else { return }
+        let fm = FileManager.default, support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let newDir = support.appendingPathComponent("BierWave", isDirectory: true)
+        for (id, folder) in previousIDs {   // newest first: its values win
+            if let old = UserDefaults(suiteName: id)?.dictionaryRepresentation() {
+                for (k, v) in old where d.object(forKey: k) == nil && !k.hasPrefix("NS") && !k.hasPrefix("Apple") && !k.hasPrefix("com.apple") { d.set(v, forKey: k) }
+            }
+            let oldDir = support.appendingPathComponent(folder, isDirectory: true)
+            if fm.fileExists(atPath: oldDir.path) && !fm.fileExists(atPath: newDir.path) { try? fm.copyItem(at: oldDir, to: newDir) }
+        }
+        d.set(true, forKey: "migratedToBierWave")
+    }
+
     private var logbookURL: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Airwave", isDirectory: true)
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("BierWave", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent(snapshot ? "logbook-snapshot.json" : "logbook.json")
     }
@@ -1078,7 +1309,7 @@ final class Engine {
         func f(_ tag: String, _ v: String) -> String { v.isEmpty ? "" : "<\(tag):\(v.utf8.count)>\(v) " }
         let date = DateFormatter(); date.dateFormat = "yyyyMMdd"; date.timeZone = TimeZone(identifier: "UTC")
         let time = DateFormatter(); time.dateFormat = "HHmmss"; time.timeZone = TimeZone(identifier: "UTC")
-        var out = "Airwave \(Engine.version) logbook export\n<ADIF_VER:5>3.1.4 <PROGRAMID:7>Airwave <EOH>\n"
+        var out = "BierWave \(Engine.version) logbook export\n<ADIF_VER:5>3.1.4 <PROGRAMID:8>BierWave <EOH>\n"
         for q in list.reversed() {
             var mode = q.mode, sub = ""
             if ["FT4", "JS8", "FST4", "Q65"].contains(q.mode) { mode = "MFSK"; sub = q.mode }
@@ -1093,7 +1324,7 @@ final class Engine {
     }
     func exportAdif() {
         let panel = NSSavePanel()
-        panel.title = "Export ADIF"; panel.nameFieldStringValue = "airwave-log.adi"
+        panel.title = "Export ADIF"; panel.nameFieldStringValue = "bierwave-log.adi"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do { try adif().write(to: url, atomically: true, encoding: .utf8); flash("Exported \(qsos.count) QSOs") } catch { flash("Export failed: \(error.localizedDescription)") }
     }

@@ -2,8 +2,32 @@ import SwiftUI
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// One BierWave at a time: two copies would fight over the radio's serial port, the TCI port and the menu bar.
+    /// The newest launch wins (so Xcode's Run always gets the fresh build); older copies are asked to quit, which
+    /// stops their engines the normal way (the radio is left receiving).
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        guard ProcessInfo.processInfo.environment["TRUSDX_SNAPSHOT_DIR"] == nil, let id = Bundle.main.bundleIdentifier else { return }
+        let me = NSRunningApplication.current.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: id).filter { $0.processIdentifier != me && !$0.isTerminated }
+        guard !others.isEmpty else { return }
+        for app in others { app.terminate() }
+        let deadline = Date().addingTimeInterval(12)   // an engine stopping mid-transmission takes up to ~10 s
+        while others.contains(where: { !$0.isTerminated }) && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppDelegate.endOrphanedEngines()
         if let dir = ProcessInfo.processInfo.environment["TRUSDX_SNAPSHOT_DIR"] { Snapshot.run(URL(fileURLWithPath: dir)) }
+    }
+    /// An engine whose app was killed (for example by Xcode's Stop) is adopted by launchd (parent 1) and could keep the
+    /// TCI port and the radio. End only those orphans, under this and the app's earlier names; never a running app's own.
+    static func endOrphanedEngines() {
+        for name in ["bierwave-engine", "beerwave-engine", "airwave-engine"] {
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill"); p.arguments = ["-P", "1", "-x", name]
+            p.standardOutput = Pipe(); p.standardError = Pipe()
+            try? p.run(); p.waitUntilExit()
+        }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let engine = Engine.shared
@@ -29,7 +53,7 @@ struct TruSDXApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     let engine = Engine.shared
     var body: some Scene {
-        Window("Airwave", id: "main") {
+        Window("BierWave", id: "main") {
             ContentView(e: engine).frame(minWidth: 1280, minHeight: 800)
         }
         .windowStyle(.hiddenTitleBar)
@@ -49,11 +73,11 @@ struct MenuContent: View {
         Text(engine.exitNote)
         if let hz = engine.status?.radioDialHz { Text("Dial \(hz) Hz") }
         Divider()
-        Button("Show Airwave") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
+        Button("Show BierWave") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
         if engine.running { Button("Stop engine") { engine.stop() } } else { Button("Start engine") { engine.start() } }
         Button("HALT TX") { engine.halt() }.disabled(!engine.running)
         Divider()
-        Button("Quit Airwave") { NSApp.terminate(nil) }
+        Button("Quit BierWave") { NSApp.terminate(nil) }
     }
 }
 
