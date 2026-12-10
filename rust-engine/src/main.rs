@@ -479,7 +479,12 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
         let cat=std::mem::take(&mut shared.lock().unwrap().cat_out);
         if !cat.is_empty() { port.write_all(&cat)?; shared.lock().unwrap().rate_restart=true; }
         // While the Tuner has the radio, keep its mode current (the operator may also change it on the radio).
-        if shared.lock().unwrap().tuner && last_md.elapsed()>Duration::from_secs(2) { port.write_all(b";MD;")?; last_md=Instant::now(); }
+        // Each question pauses the radio's audio briefly, so it restarts the rate window, and polling waits until the
+        // firmware is confirmed (seen on the radio: polling from connect read 7803 Hz, "unknown firmware").
+        let poll={ let rx=shared.lock().unwrap(); rx.tuner && rx.firmware==Firmware::Ng && !rx.tx.keyed };
+        if poll && last_md.elapsed()>Duration::from_secs(2) {
+            port.write_all(b";MD;")?; last_md=Instant::now(); shared.lock().unwrap().rate_restart=true;
+        }
         // Tuning requests from the TCI client come through Rx.
         let tune=shared.lock().unwrap().tune.take();
         if let Some(hz)=tune { port.write_all(&tune_command(hz))?; let mut rx=shared.lock().unwrap(); rx.fa_pending+=1; rx.rate_restart=true; }
@@ -1957,6 +1962,7 @@ mod tx_end_to_end {
         assert!(app_command("MODE am",&st.shared,None,&peer).contains("\"ok\":true"));
         assert!(st.wait(|s|s.log().mode==5 && s.shared.lock().unwrap().radio_mode==Some(5),2.0),"AM set and read back");
         st.radio.front_panel_mode(3);                                // the operator picks CW on the radio
+        st.shared.lock().unwrap().firmware=Firmware::Ng;             // polling starts once the firmware is confirmed
         assert!(st.wait(|s|s.shared.lock().unwrap().radio_mode==Some(3),4.0),"the Tuner polls the mode");
         assert_eq!(st.radio.log().hz,14_074_000,"a TCI tune was ignored while the Tuner had the radio");
         assert!(status_json(&st.shared.lock().unwrap(),&meta(),Duration::ZERO).contains("\"radio_mode\":\"CW\",\"mode_unconfirmed\":false,\"tuner\":true"));
