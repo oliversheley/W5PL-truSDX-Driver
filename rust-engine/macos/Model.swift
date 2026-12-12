@@ -8,6 +8,7 @@ import Observation
 struct EngineStatus: Decodable {
     var uptimeS: Double
     var simulated: Bool
+    var kiwi: String?
     var tciPort: Int
     var startDialHz: UInt64
     var connected: Bool
@@ -315,6 +316,14 @@ struct BandMarker: Identifiable {
 
 enum Phase { case stopped, starting, running, stopping }
 enum TxMode: String { case segments, anyFrequency }
+
+/// A KiwiSDR used as a receive-only test source in place of the radio.
+struct KiwiSite: Codable, Identifiable, Hashable {
+    var id: String { address }
+    var name: String
+    var address: String      // host or host:port
+    var password: String = ""
+}
 /// US licence class; the engine enforces its HF data segments (47 CFR 97.301, 97.305(c), ITU Region 2).
 enum LicenseClass: String, CaseIterable, Identifiable {
     case technician, general, extra
@@ -375,6 +384,10 @@ final class Engine {
 
     // Persisted settings
     var simulate: Bool { didSet { save() } }
+    /// Receive from a KiwiSDR instead of the radio (receive only).
+    var useKiwi: Bool { didSet { save() } }
+    var kiwis: [KiwiSite] { didSet { save() } }
+    var kiwiSelected: String { didSet { save() } }
     var port: String { didSet { save() } }
     var dialHz: Int { didSet { save() } }
     var rxRate: Int { didSet { save() } }
@@ -467,6 +480,9 @@ final class Engine {
     var bandMapHoverHz: UInt64?
     var bandMapRows = 2
     var macroDraft = ""
+    var kiwiDraftAddress = ""
+    var kiwiDraftName = ""
+    var kiwiDraftPassword = ""
     var qrzDraft = ""
     var confirmAnyFrequency = false
     var spots: [Spot] = []
@@ -511,7 +527,8 @@ final class Engine {
         func b(_ k: String, _ v: Bool) -> Bool { d.object(forKey: k) as? Bool ?? v }
         func i(_ k: String, _ v: Int) -> Int { d.object(forKey: k) as? Int ?? v }
         func f(_ k: String, _ v: Double) -> Double { d.object(forKey: k) as? Double ?? v }
-        simulate = b("simulate", true); port = { let p = d.string(forKey: "port") ?? ""; return p.isEmpty ? "auto" : p }()
+        simulate = b("simulate", true); useKiwi = b("useKiwi", false); kiwiSelected = d.string(forKey: "kiwiSelected") ?? ""
+        kiwis = (d.data(forKey: "kiwis")).flatMap { try? JSONDecoder().decode([KiwiSite].self, from: $0) } ?? []; port = { let p = d.string(forKey: "port") ?? ""; return p.isEmpty ? "auto" : p }()
         dialHz = i("dialHz", 14_074_000); rxRate = i("rxRate", 7812); strict = true; listenPort = i("listenPort", 50001)
         txEnabled = b("txEnabled", false); txMode = TxMode(rawValue: d.string(forKey: "txMode") ?? "") ?? .segments; license = LicenseClass(rawValue: d.string(forKey: "license") ?? "") ?? .extra; maxTx = i("maxTx", 150)
         wsjtxEnabled = b("wsjtxEnabled", true); wsjtxPort = i("wsjtxPort", 2237)
@@ -546,7 +563,9 @@ final class Engine {
     private func save() {
         guard !snapshot, !loading else { return }
         let d = defaults
-        d.set(simulate, forKey: "simulate"); d.set(port, forKey: "port"); d.set(dialHz, forKey: "dialHz"); d.set(rxRate, forKey: "rxRate")
+        d.set(simulate, forKey: "simulate"); d.set(useKiwi, forKey: "useKiwi"); d.set(kiwiSelected, forKey: "kiwiSelected")
+        if let k = try? JSONEncoder().encode(kiwis) { d.set(k, forKey: "kiwis") }
+        d.set(port, forKey: "port"); d.set(dialHz, forKey: "dialHz"); d.set(rxRate, forKey: "rxRate")
         d.set(strict, forKey: "strict"); d.set(listenPort, forKey: "listenPort"); d.set(txEnabled, forKey: "txEnabled")
         d.set(txMode.rawValue, forKey: "txMode"); d.set(license.rawValue, forKey: "license"); d.set(maxTx, forKey: "maxTx"); d.set(wsjtxEnabled, forKey: "wsjtxEnabled")
         d.set(wsjtxPort, forKey: "wsjtxPort"); d.set(myCall, forKey: "myCall"); d.set(myGrid, forKey: "myGrid"); d.set(macros, forKey: "macros")
@@ -601,18 +620,39 @@ final class Engine {
         if !(7000...9000).contains(rxRate) { return "RX sample rate must be 7000 to 9000 Hz" }
         if !(1...65535).contains(listenPort) { return "TCI port must be 1 to 65535" }
         if wsjtxEnabled && (!(1...65535).contains(wsjtxPort) || wsjtxPort == listenPort) { return "WSJT-X UDP port must be 1 to 65535 and differ from TCI" }
-        if !simulate && port.isEmpty { return "Choose the radio's serial device in Settings" }
+        if useKiwi && kiwi == nil { return "Choose a KiwiSDR in Settings" }
+        if !useKiwi && !simulate && port.isEmpty { return "Choose the radio's serial device in Settings" }
         if rigctldEnabled && (!(1...65535).contains(rigctldPort) || rigctldPort == listenPort || (wsjtxEnabled && rigctldPort == wsjtxPort)) { return "Hamlib port must be 1 to 65535 and differ from the TCI and WSJT-X ports" }
         if txEnabled && !(1...300).contains(maxTx) { return "Maximum transmission must be 1 to 300 s" }
-        if captureEnabled && simulate { return "Capture records a physical radio" }
+        if captureEnabled && (simulate || useKiwi) { return "Capture records a physical radio" }
         if captureEnabled && captureURL == nil { return "Choose where to save the capture" }
         return nil
     }
+    var kiwi: KiwiSite? { kiwis.first { $0.address == kiwiSelected } ?? kiwis.first }
+    var sourceName: String { useKiwi ? "KiwiSDR \(kiwi?.name ?? "")" : (simulate ? "simulated radio" : port) }
+    func addKiwi() {
+        var addr = kiwiDraftAddress.trimmingCharacters(in: .whitespaces)
+        for p in ["http://", "https://", "ws://"] where addr.lowercased().hasPrefix(p) { addr = String(addr.dropFirst(p.count)) }
+        addr = String(addr.split(whereSeparator: { "/?#".contains($0) }).first ?? "")
+        guard !addr.isEmpty, !addr.contains(" ") else { flash("Enter the KiwiSDR's address, like sdr.example.org:8073"); return }
+        let name = kiwiDraftName.trimmingCharacters(in: .whitespaces)
+        kiwis.removeAll { $0.address == addr }
+        kiwis.append(KiwiSite(name: name.isEmpty ? addr : name, address: addr, password: kiwiDraftPassword))
+        kiwiSelected = addr; kiwiDraftAddress = ""; kiwiDraftName = ""; kiwiDraftPassword = ""
+    }
+    func removeKiwi(_ k: KiwiSite) { kiwis.removeAll { $0.address == k.address }; if kiwiSelected == k.address { kiwiSelected = kiwis.first?.address ?? "" } }
     var engineURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bierwave-engine") }
 
     func arguments() -> [String] {
         var a = ["--app", "--listen", String(listenPort), "--dial-hz", String(dialHz), "--rx-rate", String(rxRate)]
         if wsjtxEnabled { a += ["--wsjtx-udp", String(wsjtxPort)] }
+        if let k = kiwi, useKiwi {
+            // A Kiwi is a receiver: no capture and no transmit arguments. It's told who is listening (your callsign).
+            a += ["--kiwi", k.address, "--kiwi-user", myCall.trimmingCharacters(in: .whitespaces).uppercased()]
+            if !k.password.isEmpty { a += ["--kiwi-password", k.password] }
+            if rigctldEnabled { a += ["--rigctld", String(rigctldPort)] }
+            return a
+        }
         if simulate { a.append("--simulate") } else { a += ["--port", port] }
         if rigctldEnabled { a += ["--rigctld", String(rigctldPort)] }
         if captureEnabled, !simulate, let url = captureURL { a += ["--capture", url.path] }
@@ -672,7 +712,7 @@ final class Engine {
         }
         do {
             note(txEnabled ? "Starting engine with transmit enabled (\(txMode == .anyFrequency ? "any frequency" : "\(license.name) data segments"))..."
-                 : "Starting receive engine (\(simulate ? "simulated radio" : port))...", .app)
+                 : "Starting receive engine (\(sourceName))...", .app)
             if wsjtxEnabled { note("WSJT-X UDP listener on 127.0.0.1:\(wsjtxPort)", .app) }
             try p.run()
             process = p; input = inp; phase = .starting; exitNote = "Starting"
@@ -874,7 +914,7 @@ final class Engine {
                     UserDefaults.standard.set(serial, forKey: "confirmedNgSerial")   // measured, not trusted: remember it
                 }
                 if phase == .starting {
-                    phase = .running; exitNote = s.simulated ? "Running · simulated radio" : "Running · physical radio"
+                    phase = .running; exitNote = s.kiwi.map { "Running · KiwiSDR \($0)" } ?? (s.simulated ? "Running · simulated radio" : "Running · physical radio")
                     applyMonitor(); applyFieldMode(); checkClock(); desk.engineStarted()
                 }
             } else { note(line, .warning) }

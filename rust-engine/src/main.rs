@@ -2,7 +2,7 @@
 use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}}, thread, time::{Duration,Instant}};
 use std::collections::VecDeque;
 use std::net::{SocketAddr,UdpSocket};
-use bierwave_engine::{cw::CwDecoder,capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
+use bierwave_engine::{cw::CwDecoder,kiwi::{KiwiConfig,KiwiRadio},capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
     safety::{Safety,RadioState,Fault},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,sntp,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ,phone_allowed},
     health::{self,Firmware,ToneMeter,DriftTracker},rigctl,ports};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
@@ -70,6 +70,8 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
     monitor:Option<Vec<u8>>, reconnects:u32, reconnecting:bool,
     /// Morse decoder on the receive audio, when the app turns it on.
     cw:Option<CwDecoder>,
+    /// A KiwiSDR is the source: its network-paced audio says nothing about radio firmware, so don't measure it.
+    no_fw_check:bool,
     /// TCI session activity, for diagnostics: loop passes, text and binary messages received.
     tci_loops:u64, tci_text:u64, tci_binary:u64,
     /// Radio commands from the app or Hamlib clients, written by the worker when not transmitting.
@@ -103,7 +105,7 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
 impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
-    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,cw:None,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
+    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,cw:None,no_fw_check:false,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
         cat_out:Vec::new(),radio_mode:None,mode_unconfirmed:false,tuner:false,mode_touched:false,rate_restart:false,rx_restarts:0,firmware:Firmware::Unknown,radio_up:None,tune_target:None,drift:DriftTracker::new(),port_name:None,driver_warning:None,volume:None,agc:None,rigctl_clients:0,fa_pending:0,fw_samples:0,fw_secs:0.0,port_serial:None,trust_ng:None,fw_trusted:false} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
@@ -131,15 +133,18 @@ impl Rx {
         if duration>=5.0 && last.elapsed()<Duration::from_millis(500) { Some(self.rate_samples as f64/duration) } else { None }
     }
 }
-struct Options { port:Option<String>, simulate:bool, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64>, capture:Option<String>, stop_bits:u8,
+struct Options { port:Option<String>, simulate:bool, kiwi:Option<KiwiConfig>, kiwi_spec:Option<String>, kiwi_ident:String, kiwi_password:String, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64>, capture:Option<String>, stop_bits:u8,
     tx:bool, license:Option<License>, any_frequency:bool, max_tx:u64, app:bool, wsjtx_port:Option<u16>, rigctld:Option<u16>, trust_ng:Option<String> }
 fn parse(args:impl Iterator<Item=String>)->Result<Options> {
-    let mut o=Options {port:None,simulate:false,hz:0,rate:7812,listen:50001,framing:Framing::Strict,seconds:None,capture:None,stop_bits:1,
+    let mut o=Options {port:None,simulate:false,kiwi:None,kiwi_spec:None,kiwi_ident:String::new(),kiwi_password:String::new(),hz:0,rate:7812,listen:50001,framing:Framing::Strict,seconds:None,capture:None,stop_bits:1,
         tx:false,license:None,any_frequency:false,max_tx:150,app:false,wsjtx_port:None,rigctld:None,trust_ng:None};
     let mut it=args;
     while let Some(key)=it.next() {
         match key.as_str() {
             "--simulate"=>o.simulate=true,
+            "--kiwi"=>o.kiwi_spec=Some(it.next().ok_or("missing KiwiSDR address")?),
+            "--kiwi-user"=>o.kiwi_ident=it.next().ok_or("missing KiwiSDR user name")?,
+            "--kiwi-password"=>o.kiwi_password=it.next().ok_or("missing KiwiSDR password")?,
             "--strict"=>o.framing=Framing::Strict,
             "--legacy"=>o.framing=Framing::Legacy,
             "--stop-bits"=>o.stop_bits=it.next().ok_or("missing stop bits")?.parse()?,
@@ -160,6 +165,13 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
             _=>return Err(format!("unknown argument {key}").into()),
         }
     }
+    if let Some(spec)=o.kiwi_spec.take() {
+        if o.simulate || o.port.is_some() { return Err("choose one source: --simulate, --port DEVICE or --kiwi HOST[:PORT]".into()); }
+        if o.tx { return Err("a KiwiSDR is a receiver: --tx can't be used with --kiwi".into()); }
+        o.kiwi=Some(KiwiConfig::parse(&spec,&o.kiwi_ident,&o.kiwi_password)?);
+        // Checked as the simulator's slot below, then put back. Capture is allowed: off-air test recordings.
+        o.simulate=o.capture.is_none(); if o.capture.is_some() { o.port=Some(String::new()); }
+    }
     if o.simulate==o.port.is_some() || !(100_000..=60_000_000).contains(&o.hz) ||
         !(7000..=9000).contains(&o.rate) || o.listen==0 || o.seconds==Some(0) || !matches!(o.stop_bits,1|2) || (o.simulate && o.capture.is_some()) {
         return Err("choose exactly one of --simulate or --port DEVICE, provide --dial-hz, valid RX rate and port".into());
@@ -167,6 +179,7 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
     if o.tx && o.license.is_none() && !o.any_frequency {
         return Err("--tx needs --license CLASS (checked against its data segments) or --allow-any-frequency".into());
     }
+    if o.kiwi.is_some() { o.simulate=false; o.port=None; }
     if o.any_frequency && !o.tx { return Err("--allow-any-frequency only applies with --tx".into()); }
     if o.trust_ng.is_some() && !o.any_frequency { return Err("--trust-ng only applies with --allow-any-frequency".into()); }
     // Transmit is written for nG firmware (4807.69 B/s, 0x3B->0x3A). 2.00x firmware plays 11520 Hz and escapes to
@@ -234,7 +247,7 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     rx.samples+=bytes.len() as u64;
     rx.last=Some(now);
     // Ng and Classic are latched for the session; Unknown, Other and a trusted nG keep being re-measured.
-    if !matches!(rx.firmware,Firmware::Ng|Firmware::Classic) || rx.fw_trusted {
+    if !rx.no_fw_check && (!matches!(rx.firmware,Firmware::Ng|Firmware::Classic) || rx.fw_trusted) {
         let (mut samples,mut secs)=(rx.fw_samples,rx.fw_secs);
         let w=rx.rate_window();
         if w>=health::MIN_STRETCH_S { samples+=rx.rate_samples; secs+=w; }
@@ -868,7 +881,7 @@ fn status_text(rx:&Rx)->String {
     format!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={} prefill_silence={} resample_clips={} rate_trim_ppm={} radio_dial_hz={} observed_hz={} tx_state={:?} tx_keyed={} tx_count={} tx_underrun_bytes={} tx_dropped_bytes={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,rx.radio_hz.map_or("unknown".to_string(),|h|h.to_string()),rx.observed_rate().map_or("unknown".to_string(),|v|format!("{v:.2}")),rx.tx.safety.state,rx.tx.keyed,rx.tx.transmissions,rx.tx.underrun_bytes,rx.tx.dropped_bytes)
 }
 /// Fixed engine settings echoed in every app status line.
-struct StatusMeta { listen:u16, simulate:bool, policy:Option<TxPolicy>, max_tx:u64, dial:u64, wsjtx_port:Option<u16>, wsjtx_seen:Arc<Mutex<Option<WsjtxPeer>>>, rigctld:Option<u16> }
+struct StatusMeta { listen:u16, simulate:bool, kiwi:Option<String>, policy:Option<TxPolicy>, max_tx:u64, dial:u64, wsjtx_port:Option<u16>, wsjtx_seen:Arc<Mutex<Option<WsjtxPeer>>>, rigctld:Option<u16> }
 /// Morse decoder output for the app: new text (may be empty), the tone, speed and whether a signal is held.
 fn cw_json(d:&CwDecoder,text:&str)->String {
     format!("TRUSDX_CW {{\"text\":{},\"hz\":{:.0},\"wpm\":{:.1},\"locked\":{}}}",json_str(text),d.tone_hz(),d.wpm(),d.locked())
@@ -879,7 +892,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
     let tone=if rx.tx.keyed { Some(&rx.tx.tone) } else { rx.tx.last_tone.as_ref() };
     let fresh=rx.last.is_some_and(|t|t.elapsed()<Duration::from_millis(500));
     let policy=match m.policy { None=>"receive_only".to_string(), Some(TxPolicy::AnyFrequency)=>"any_frequency".into(), Some(TxPolicy::Segments(l))=>format!("{l:?}").to_lowercase() };
-    format!(concat!("{{\"uptime_s\":{:.1},\"simulated\":{},\"tci_port\":{},\"start_dial_hz\":{},\"connected\":{},\"fresh\":{},\"streaming\":{},",
+    format!(concat!("{{\"uptime_s\":{:.1},\"simulated\":{},\"kiwi\":{},\"tci_port\":{},\"start_dial_hz\":{},\"connected\":{},\"fresh\":{},\"streaming\":{},",
         "\"radio_dial_hz\":{},\"observed_hz\":{},\"input_samples\":{},\"idle_samples\":{},\"malformed\":{},\"queue\":{},\"dropped\":{},\"missing\":{},",
         "\"prefill_silence\":{},\"resample_clips\":{},\"rate_trim_ppm\":{},\"tx_policy\":{},\"max_tx_s\":{},\"tx_state\":{},\"tx_keyed\":{},",
         "\"tx_fault\":{},\"tx_refused\":{},\"tx_count\":{},\"tx_underrun_bytes\":{},\"tx_dropped_bytes\":{},\"client\":{},",
@@ -889,7 +902,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         "\"tx_pitch_hz\":{},\"tx_pitch_max_hz\":{},\"tx_clip_pct\":{},\"tx_warnings\":{},\"radio_refused\":{},",
         "\"port\":{},\"driver_warning\":{},\"volume\":{},\"agc\":{},\"rigctld_port\":{},\"rigctld_clients\":{},",
         "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{},\"phone\":{},\"phone_keyed\":{},\"phone_block\":{},\"port_serial\":{},\"fw_trusted\":{}}}"),
-        uptime.as_secs_f64(),m.simulate,m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
+        uptime.as_secs_f64(),m.simulate,json_opt(m.kiwi.as_deref().map(json_str)),m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
         rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,
         json_str(&policy),m.max_tx,json_str(&format!("{:?}",rx.tx.safety.state)),rx.tx.keyed,json_opt(rx.tx.safety.last_fault.map(|f|json_str(&format!("{f:?}")))),
         json_opt(rx.tx.refused.as_deref().map(json_str)),rx.tx.transmissions,rx.tx.underrun_bytes,rx.tx.dropped_bytes,rx.tx.client.is_some(),
@@ -1161,12 +1174,13 @@ fn run(o:Options)->Result<()> {
     let policy=if !o.tx { None } else if o.any_frequency { Some(TxPolicy::AnyFrequency) } else { o.license.map(TxPolicy::Segments) };
     let shared=Arc::new(Mutex::new(Rx::with_tx(policy,Duration::from_secs(o.max_tx))));
     shared.lock().unwrap().trust_ng=o.trust_ng.clone();
+    shared.lock().unwrap().no_fw_check=o.kiwi.is_some();
     let engine_start=Instant::now();
     let stop=Arc::new(AtomicBool::new(false));
     let sig=stop.clone();
     ctrlc::set_handler(move||sig.store(true,Ordering::Relaxed))?;
     let (worker_shared,worker_stop)=(shared.clone(),stop.clone());
-    let port=o.port.clone(); let stop_bits=o.stop_bits; let hz=o.hz;
+    let port=o.port.clone(); let stop_bits=o.stop_bits; let hz=o.hz; let kiwi=o.kiwi.clone();
     let cfg=WorkerCfg{rate:o.rate,framing:o.framing,capture:o.capture.clone(),engine_start};
     let worker=thread::spawn(move|| {
         let result=if let Some(p)=port {
@@ -1185,11 +1199,23 @@ fn run(o:Options)->Result<()> {
                 };
                 open_serial(&name,stop_bits,first,stop)
             },cfg,&worker_shared,&worker_stop,true)
+        } else if let Some(k)=kiwi {
+            // A dropped connection is reopened (on the current dial); a Kiwi that is full, needs a password, is down
+            // or ended the session is left alone, and the engine stops with the reason.
+            let ended=Arc::new(Mutex::new(None::<String>));
+            let dial=worker_shared.clone();
+            supervise(|first,stop| {
+                if let Some(why)=ended.lock().unwrap().take() { stop.store(true,Ordering::Relaxed); return Err(why.into()); }
+                let hz=if first { hz } else { dial.lock().unwrap().radio_hz.unwrap_or(hz) };
+                let mut r=KiwiRadio::connect(k.clone(),hz).map_err(|e|{ if KiwiRadio::is_final(&e) && !first { stop.store(true,Ordering::Relaxed); } e })?;
+                r.report_end_to(ended.clone());
+                Ok(r)
+            },cfg,&worker_shared,&worker_stop,true)
         } else { supervise(|_,_|Ok(SimRadio::new(hz)),cfg,&worker_shared,&worker_stop,false) };
         if let Err(ref e)=result { eprintln!("Radio transport failed: {e}"); worker_stop.store(true,Ordering::Relaxed); }
         result
     });
-    println!("TCI engine: ws://127.0.0.1:{}; starting dial {} Hz; {}; {}",o.listen,o.hz,if o.simulate {"SIMULATED nG RADIO"} else {"PHYSICAL RADIO"},
+    println!("TCI engine: ws://127.0.0.1:{}; starting dial {} Hz; {}; {}",o.listen,o.hz,if let Some(k)=&o.kiwi {format!("KIWISDR {} (receive only, as {})",k.label(),k.ident)} else if o.simulate {"SIMULATED nG RADIO".into()} else {"PHYSICAL RADIO".to_string()},
         match policy {
             Some(TxPolicy::Segments(l))=>format!("TRANSMIT ENABLED for {l:?} data segments, {} s limit (nG firmware format)",o.max_tx),
             Some(TxPolicy::AnyFrequency)=>format!("TRANSMIT ENABLED ON ANY FREQUENCY (--allow-any-frequency): no band or segment check; the control operator is responsible; {} s limit",o.max_tx),
@@ -1236,7 +1262,7 @@ fn run(o:Options)->Result<()> {
         });
     }
     let status_shared=shared.clone(); let status_stop=stop.clone();
-    let status_worker={ let meta=StatusMeta{listen:o.listen,simulate:o.simulate,policy,max_tx:o.max_tx,dial:o.hz,wsjtx_port:o.wsjtx_port,wsjtx_seen:peer.clone(),rigctld:rigctld_port}; let app=o.app;
+    let status_worker={ let meta=StatusMeta{listen:o.listen,simulate:o.simulate,kiwi:o.kiwi.as_ref().map(KiwiConfig::label),policy,max_tx:o.max_tx,dial:o.hz,wsjtx_port:o.wsjtx_port,wsjtx_seen:peer.clone(),rigctld:rigctld_port}; let app=o.app;
       thread::spawn(move|| {
         let mut tick=0u32; let mut sent=0u64;
         while !stopped(&status_stop) {
@@ -1307,7 +1333,7 @@ fn main()->Result<()> {
         return Ok(());
     }
     if args.is_empty() || args==["--help"] {
-        println!("Experimental (tr)uSDX nG TCI engine. Receive only unless --tx is given.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --port DEVICE|auto --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--rigctld 4532] [--capture NEWFILE]\n       [--tx (--license technician|general|extra | --allow-any-frequency) [--max-tx-seconds 150]] [--app [--wsjtx-udp 2237]]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nTransmit uses the nG firmware format and only inside your licence's data segments, unless\n--allow-any-frequency (no frequency check; the control operator is responsible). A safety trip locks TX out\nuntil restart. Software is not a hardware interlock. Ctrl+C stops.");
+        println!("Experimental (tr)uSDX nG TCI engine. Receive only unless --tx is given.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --kiwi HOST[:PORT] --kiwi-user CALLSIGN [--kiwi-password P] --dial-hz HZ   (a KiwiSDR as a receive-only test source)\n  --port DEVICE|auto --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--rigctld 4532] [--capture NEWFILE]\n       [--tx (--license technician|general|extra | --allow-any-frequency) [--max-tx-seconds 150]] [--app [--wsjtx-udp 2237]]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nTransmit uses the nG firmware format and only inside your licence's data segments, unless\n--allow-any-frequency (no frequency check; the control operator is responsible). A safety trip locks TX out\nuntil restart. Software is not a hardware interlock. Ctrl+C stops.");
         return Ok(());
     }
     run(parse(args.into_iter())?)
@@ -1380,6 +1406,14 @@ mod tests {
     }
     #[test] fn transmit_options() {
         assert!(parse(args(&["--simulate","--dial-hz","7038600","--tx"])).is_err());                       // needs a policy
+        let k=parse(args(&["--kiwi","sdr.example.org:8074","--kiwi-user","KB0NDD","--dial-hz","14074000","--app"])).unwrap();
+        assert_eq!(k.kiwi.as_ref().map(|k|(k.label(),k.ident.clone())),Some(("sdr.example.org:8074".to_string(),"KB0NDD".to_string())));
+        assert!(!k.simulate && k.port.is_none());
+        assert!(parse(args(&["--kiwi","sdr.example.org","--simulate","--dial-hz","14074000"])).is_err());      // one source
+        assert!(parse(args(&["--kiwi","sdr.example.org","--port","auto","--dial-hz","14074000"])).is_err());
+        assert!(parse(args(&["--kiwi","sdr.example.org","--dial-hz","14074000","--tx","--license","extra"])).is_err()); // receive only
+        let c=parse(args(&["--kiwi","sdr.example.org","--dial-hz","14074000","--capture","x.bin"])).unwrap();   // off-air test recordings
+        assert!(c.kiwi.is_some() && c.port.is_none() && !c.simulate && c.capture.is_some());
         assert!(parse(args(&["--simulate","--dial-hz","7038600","--allow-any-frequency"])).is_err());      // only with --tx
         assert!(parse(args(&["--simulate","--dial-hz","7038600","--legacy","--tx","--license","extra"])).is_err()); // nG only
         let any=parse(args(&["--simulate","--dial-hz","7038600","--tx","--allow-any-frequency"])).unwrap();
@@ -1393,7 +1427,7 @@ mod tests {
         let mut rx=Rx::with_tx(Some(TxPolicy::Segments(License::Extra)),Duration::from_secs(150));
         rx.tx.refused=Some("dial 7300000 Hz is \"outside\" data\nsegments \\ x".into());
         rx.radio_hz=Some(7_074_000);
-        let m=StatusMeta{listen:50001,simulate:true,policy:Some(TxPolicy::Segments(License::Extra)),max_tx:150,dial:7_074_000,wsjtx_port:None,wsjtx_seen:Arc::new(Mutex::new(None)),rigctld:Some(4532)};
+        let m=StatusMeta{listen:50001,simulate:true,kiwi:None,policy:Some(TxPolicy::Segments(License::Extra)),max_tx:150,dial:7_074_000,wsjtx_port:None,wsjtx_seen:Arc::new(Mutex::new(None)),rigctld:Some(4532)};
         let line=status_json(&rx,&m,Duration::from_millis(1500));
         assert!(!line.contains('\n'));
         for part in ["\"tx_policy\":\"extra\"","\"radio_dial_hz\":7074000","\"observed_hz\":null","\"tx_fault\":null","\"tci_port\":50001",
@@ -1898,7 +1932,7 @@ mod tx_end_to_end {
         assert!(out.starts_with("TRUSDX_DECODE {") && out.contains("\"message\":\"CQ WA9ABC EN50\""),"{out}");
     }
     // ---- Field-notes features (nG health checks, radio controls, Hamlib) ----
-    fn meta()->StatusMeta { StatusMeta{listen:50001,simulate:true,policy:None,max_tx:150,dial:14_074_000,wsjtx_port:None,wsjtx_seen:Arc::new(Mutex::new(None)),rigctld:None} }
+    fn meta()->StatusMeta { StatusMeta{listen:50001,simulate:true,kiwi:None,policy:None,max_tx:150,dial:14_074_000,wsjtx_port:None,wsjtx_seen:Arc::new(Mutex::new(None)),rigctld:None} }
     #[test] fn stalled_receive_stream_is_restarted_and_counted() {
         let st=Station::start(14_074_000,Some(License::Extra),Duration::from_secs(150));
         st.radio.stall();

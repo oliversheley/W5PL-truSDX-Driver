@@ -467,7 +467,9 @@ struct TopBar: View {
     }
     /// Radio firmware measured from its receive sample rate (BierWave transmits on nG only).
     @ViewBuilder var firmwarePill: some View {
-        if let f = e.firmware {
+        if e.status?.kiwi != nil {
+            Pill(text: "Kiwi", color: Theme.cyan).help("Receiving from a KiwiSDR: receive only, transmit is off")
+        } else if let f = e.firmware {
             switch f {
             case "nG" where e.status?.fwTrusted == true:
                 Pill(text: "nG*", color: Theme.amber).help("Emergency fast start: this radio was confirmed as nG before, so transmit is allowed now. The receive-rate check is still running and blocks transmit if it disagrees.")
@@ -583,7 +585,7 @@ struct StatusBar: View {
                 Text(radioText).font(.system(size: 12, weight: .semibold)).foregroundStyle(e.receiving ? Theme.green : Theme.text2)
             }
             sep
-            Label(e.simulate ? "simulated radio" : (e.status?.port ?? (e.port == "auto" ? "automatic" : (e.port.isEmpty ? "no device" : e.port))), systemImage: "cable.connector")
+            Label(e.useKiwi ? "KiwiSDR \(e.kiwi?.name ?? "")" : e.simulate ? "simulated radio" : (e.status?.port ?? (e.port == "auto" ? "automatic" : (e.port.isEmpty ? "no device" : e.port))), systemImage: "cable.connector")
                 .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2).lineLimit(1)
             sep
             Label("SNR (avg): " + (avgSNR.map { String(format: "%+.0f dB", $0) } ?? "—"), systemImage: "chart.bar.fill").font(.system(size: 12))
@@ -597,7 +599,7 @@ struct StatusBar: View {
             sep
             Label("CPU " + (e.cpu.map { String(format: "%.1f%%", $0) } ?? "—"), systemImage: "cpu").font(.system(size: 12))
             if e.fieldActive { sep; Label("Field mode", systemImage: "leaf.fill").font(.system(size: 12)).foregroundStyle(Theme.green) }
-            if e.phase == .running, e.status?.warmingUp == true, e.status?.simulated == false, let up = e.status?.radioUpS {
+            if e.phase == .running, e.status?.warmingUp == true, e.status?.simulated == false, e.status?.kiwi == nil, let up = e.status?.radioUpS {
                 sep; Label("Warming up · \(max(1, (900 - Int(up)) / 60)) min", systemImage: "thermometer.medium").font(.system(size: 12)).foregroundStyle(Theme.amber)
                     .help("The radio was reset when the port opened. Its crystal drifts for about 15 minutes while it warms up; decodes may slide a few hertz.")
             }
@@ -619,6 +621,7 @@ struct StatusBar: View {
     }
     var radioText: String {
         if e.phase != .running { return e.phase == .stopped ? "Engine stopped" : "Engine starting" }
+        if let k = e.status?.kiwi { return e.status?.reconnecting == true ? "KiwiSDR reconnecting" : ((e.status?.connected ?? false) ? "KiwiSDR \(k)" : "KiwiSDR not connected") }
         if e.status?.reconnecting == true { return "(tr)uSDX reconnecting" }
         return e.status?.simulated == true ? "Simulated (tr)uSDX" : ((e.status?.connected ?? false) ? "(tr)uSDX Connected" : "(tr)uSDX not connected")
     }
@@ -1839,25 +1842,54 @@ struct SettingsTab: View {
                         Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 9) {
                             GridRow {
                                 Text("Connection").foregroundStyle(Theme.text2)
-                                Picker("", selection: $e.simulate) { Text("Simulated radio").tag(true); Text("Physical radio").tag(false) }.pickerStyle(.segmented).labelsHidden()
+                                Picker("", selection: sourceBinding) { Text("Simulated").tag(0); Text("Physical radio").tag(1); Text("KiwiSDR").tag(2) }.pickerStyle(.segmented).labelsHidden()
                             }
-                            GridRow {
-                                Text("Serial device").foregroundStyle(Theme.text2)
-                                HStack {
-                                    Picker("", selection: $e.port) { Text("Automatic (find the (tr)uSDX)").tag("auto"); ForEach(portChoices, id: \.self) { Text($0).tag($0) } }.labelsHidden()
-                                    Button { e.refreshPorts() } label: { Image(systemName: "arrow.clockwise") }.help("Rescan")
+                            if e.useKiwi {
+                                GridRow {
+                                    Text("KiwiSDR").foregroundStyle(Theme.text2)
+                                    HStack {
+                                        Picker("", selection: $e.kiwiSelected) {
+                                            if e.kiwis.isEmpty { Text("Add one below").tag("") }
+                                            ForEach(e.kiwis) { k in Text(k.name == k.address ? k.address : "\(k.name) · \(k.address)").tag(k.address) }
+                                        }.labelsHidden()
+                                        if let k = e.kiwi {
+                                            Button { e.removeKiwi(k) } label: { Image(systemName: "minus") }.help("Remove \(k.name) from the list")
+                                        }
+                                    }
                                 }
-                                .disabled(e.simulate)
+                                GridRow {
+                                    Text("Add").foregroundStyle(Theme.text2)
+                                    HStack {
+                                        TextField("Name", text: $e.kiwiDraftName).frame(width: 110)
+                                        TextField("host:port", text: $e.kiwiDraftAddress).frame(minWidth: 150).onSubmit { e.addKiwi() }
+                                        SecureField("Password (rare)", text: $e.kiwiDraftPassword).frame(width: 110)
+                                        Button("Add") { e.addKiwi() }.disabled(e.kiwiDraftAddress.trimmingCharacters(in: .whitespaces).isEmpty)
+                                    }
+                                }
+                            } else {
+                                GridRow {
+                                    Text("Serial device").foregroundStyle(Theme.text2)
+                                    HStack {
+                                        Picker("", selection: $e.port) { Text("Automatic (find the (tr)uSDX)").tag("auto"); ForEach(portChoices, id: \.self) { Text($0).tag($0) } }.labelsHidden()
+                                        Button { e.refreshPorts() } label: { Image(systemName: "arrow.clockwise") }.help("Rescan")
+                                    }
+                                    .disabled(e.simulate)
+                                }
                             }
                             GridRow { Text("Start dial").foregroundStyle(Theme.text2); HStack { TextField("", value: $e.dialHz, format: .number.grouping(.never)).frame(width: 110); Text("Hz").foregroundStyle(Theme.text2) } }
                             GridRow { Text("RX sample rate").foregroundStyle(Theme.text2); HStack { TextField("", value: $e.rxRate, format: .number.grouping(.never)).frame(width: 70); Text("Hz (nG: 7812)").foregroundStyle(Theme.text2) } }
                         }
                         .disabled(e.running)
+                        if e.useKiwi {
+                            note("A KiwiSDR stands in for the radio, receive only: tuning and mode changes in BierWave (and WSJT-X) retune it, and the waterfall, decoders, recording and transcription all work on its audio. Transmit is off. It connects as \(e.myCall.isEmpty ? "BierWave (set your callsign under Station)" : e.myCall.uppercased()), takes one of the Kiwi's few listener slots and leaves when you press Stop; a Kiwi that's full or has a time limit isn't retried. Paste the address from the Kiwi's web page, e.g. sdr.example.org:8073.")
+                        } else {
                         note("Opening the port resets the radio (DTR is wired to its reset). If the cable drops, the engine waits for the radio and resumes receiving only. Automatic picks the radio's CH340 USB chip. Use Apple's built-in driver (port named usbserial); WCH's own driver (wchusbserial) is a known cause of dropped CAT and audio. BierWave supports nG firmware; it measures the firmware from the receive rate and keeps transmit off on anything else.")
+                        }
                     }
                     Panel(title: "Transmit", icon: "dot.radiowaves.up.forward", iconColor: Theme.amber) {
                         VStack(alignment: .leading, spacing: 9) {
                             Toggle("Enable transmit (WSJT-X keys the radio through TCI)", isOn: $e.txEnabled)
+                            if e.useKiwi { note("Off while a KiwiSDR is the source: it's a receiver.") }
                             Picker("Licence", selection: $e.license) { ForEach(LicenseClass.allCases) { Text("\($0.name) (US)").tag($0) } }.frame(maxWidth: 320)
                             Picker("Allowed frequencies", selection: modeBinding) {
                                 Text("Data segments for my licence").tag(TxMode.segments)
@@ -1979,6 +2011,10 @@ struct SettingsTab: View {
         } message: {
             Text("The engine will key the radio wherever it is tuned, with no band, segment or mode check. You accept responsibility, as control operator, for every emission.")
         }
+    }
+    /// Simulated 0, physical radio 1, KiwiSDR 2.
+    var sourceBinding: Binding<Int> {
+        Binding(get: { e.useKiwi ? 2 : (e.simulate ? 0 : 1) }, set: { v in e.useKiwi = v == 2; if v != 2 { e.simulate = v == 0 } })
     }
     var portChoices: [String] { var p = e.ports; if !e.port.isEmpty && e.port != "auto" && !p.contains(e.port) { p.insert(e.port, at: 0) }; return p }
     var modeBinding: Binding<TxMode> {

@@ -95,6 +95,17 @@ Field mode (automatic on battery) slows the spectrum to every 600 ms.
 Performance: the app uses macOS 14 Observation, so panels redraw only for data they show; the waterfall colours
 only each new line. The engine needs well under 1% of one core.
 
+### KiwiSDR as a test source
+
+Settings > Radio > Connection > **KiwiSDR** receives from a KiwiSDR instead of the radio: add Kiwis by name and
+address (host:port, as in the Kiwi's web address; a password only if the Kiwi needs one) and pick one. The engine
+(`src/kiwi.rs`, `--kiwi HOST[:PORT] --kiwi-user CALLSIGN`) opens the Kiwi's audio WebSocket, identifies as your
+callsign, converts its 12 kHz audio to the radio's 7812.5 Hz format and serves it through the same path as the radio,
+so the waterfall, Tuner, CW decoder, transcription, recording and WSJT-X all work on it, and tuning or changing mode
+in BierWave retunes the Kiwi. It is receive only: transmit arguments are never passed and `TX` is refused. One
+listener slot is used, with the keepalive the Kiwi expects; a Kiwi that is full, needs a password, is down or ends the
+session is not retried. `--capture` works with `--kiwi` for off-air test recordings (`--replay` makes a WAV).
+
 ### Logbook tab: voice and CW contacts
 
 - **Log a contact:** type the call and press Return. Frequency and mode (SSB for either sideband) come from the radio,

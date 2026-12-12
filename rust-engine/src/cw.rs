@@ -23,6 +23,8 @@ const DOT_MIN_MS: f64 = 24.0;   // 50 WPM
 const DOT_MAX_MS: f64 = 240.0;  // 5 WPM
 /// The signal's peak must stand this far (power ratio) above the noise reference before anything is decoded: 9 dB.
 const MIN_SNR: f64 = 8.0;
+/// A mark longer than this is a carrier (a beacon's long dash, a tune-up), not a Morse element.
+const LONG_TONE_MS: f64 = 700.0;
 /// Most decoded text kept for the app between reads.
 const MAX_PENDING: usize = 512;
 
@@ -69,6 +71,7 @@ pub struct CwDecoder {
     /// Run lengths, in blocks.
     run: u32,
     dot_ms: f64,
+    marks: std::collections::VecDeque<f64>,
     symbol: String,
     letter_done: bool,
     word_done: bool,
@@ -81,7 +84,7 @@ impl CwDecoder {
     pub fn new(tone_hz: f64) -> Self {
         let fixed = (200.0..=2500.0).contains(&tone_hz).then_some(tone_hz);
         Self { fixed, tone: fixed.unwrap_or(700.0), block: Vec::with_capacity(BLOCK), search: Vec::with_capacity(SEARCH),
-               noise: 0.0, peak: 0.0, down: false, pending_flip: 0, run: 0, dot_ms: 60.0, symbol: String::new(),
+               noise: 0.0, peak: 0.0, down: false, pending_flip: 0, run: 0, dot_ms: 60.0, marks: std::collections::VecDeque::new(), symbol: String::new(),
                letter_done: true, word_done: true, text: String::new(), blocks: 0 }
     }
     pub fn tone_hz(&self) -> f64 { self.tone }
@@ -170,14 +173,38 @@ impl CwDecoder {
         if self.down {
             // A mark ended.
             if run < 3 || ms < self.dot_ms * 0.3 { self.down = now_down; return; }   // a click or noise burst
+            if ms > (self.dot_ms * 6.0).max(LONG_TONE_MS) { self.down = now_down; return; }                    // a carrier or tune-up, not Morse
             let dash = ms > self.dot_ms * 2.0;
             self.symbol.push(if dash { '-' } else { '.' });
-            let est = if dash { ms / 3.0 } else { ms };
-            self.dot_ms = (self.dot_ms * 0.8 + est * 0.2).clamp(DOT_MIN_MS, DOT_MAX_MS);
+            self.learn(ms, dash);
             self.letter_done = false;
             self.word_done = false;
         }
         self.down = now_down;
+    }
+
+    /// Track the dot length. Early on, follow each element; once there is some history, take the dots as the
+    /// shortest marks heard recently, so long marks (beacons' 1-second dashes, a slow "73") can't drag the speed
+    /// down, and a real change of speed is still followed within a few characters.
+    fn learn(&mut self, ms: f64, dash: bool) {
+        self.marks.push_back(ms);
+        if self.marks.len() > 24 { self.marks.pop_front(); }
+        let est = if self.marks.len() < 8 {
+            if dash { ms / 3.0 } else { ms }
+        } else {
+            let mut sorted: Vec<f64> = self.marks.iter().copied().collect();
+            sorted.sort_by(f64::total_cmp);
+            let (shortest, longest) = (sorted[0], sorted[sorted.len() - 1]);
+            if longest < shortest * 2.0 {
+                // All one kind of element: keep calling them what the current speed says.
+                if dash { ms / 3.0 } else { ms }
+            } else {
+                let p = sorted[sorted.len() / 5];
+                let dots: Vec<f64> = sorted.iter().copied().filter(|&m| m >= p * 0.5 && m <= p * 1.8).collect();
+                dots.iter().sum::<f64>() / dots.len() as f64
+            }
+        };
+        self.dot_ms = (self.dot_ms * 0.7 + est * 0.3).clamp(DOT_MIN_MS, DOT_MAX_MS);
     }
 
     /// While key-up: finish the letter after 2 dots of silence, the word after 5.
@@ -297,6 +324,22 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_speed_through_a_beacons_long_dashes() {
+        // NCDXF style: the call at 22 WPM, then four 1-second carriers; twice.
+        let mut audio = Vec::new();
+        for seed in 0..2 {
+            audio.extend(morse_audio("W6WX", 22.0, 700.0, 0.4, 0.01, 10 + seed));
+            for _ in 0..4 {
+                for i in 0..(RATE as usize) { audio.push((128.0 + 50.0 * (std::f64::consts::TAU * 700.0 * i as f64 / RATE).sin()).round() as u8); }
+                audio.extend(std::iter::repeat_n(128u8, (RATE * 0.3) as usize));
+            }
+        }
+        let (text, d) = decode(&audio, 0.0);
+        assert!(text.matches("W6WX").count() == 2, "{text}");
+        assert!((d.wpm() - 22.0).abs() < 4.0, "wpm {}", d.wpm());
+    }
+
+    #[test]
     fn stays_quiet_on_noise_alone() {
         let mut state = 7u64;
         let audio: Vec<u8> = (0..(RATE as usize * 10)).map(|_| {
@@ -318,5 +361,20 @@ mod tests {
         assert_eq!(d.take_text().len(), MAX_PENDING);
         assert_eq!(letter("...-.-"), Some("<SK>"));
         assert_eq!(letter("......."), None);
+    }
+}
+#[cfg(test)]
+mod offair {
+    /// Off-air check: CW_FILE=/path/to/u8-samples cargo test --release offair -- --ignored --nocapture
+    #[test] #[ignore] fn decode_file() {
+        let Ok(path) = std::env::var("CW_FILE") else { return };
+        let audio = std::fs::read(path).unwrap();
+        let mut d = super::CwDecoder::new(std::env::var("CW_TONE").ok().and_then(|t| t.parse().ok()).unwrap_or(0.0));
+        let mut out = String::new();
+        for (i, c) in audio.chunks(780).enumerate() {
+            d.push(c); out.push_str(&d.take_text());
+            if i % 50 == 49 { println!("{:5.1}s tone {:.0} wpm {:.1} locked {} | {}", (i + 1) as f64 * 0.1, d.tone_hz(), d.wpm(), d.locked(), out); out.clear(); }
+        }
+        println!("end | {out}");
     }
 }
