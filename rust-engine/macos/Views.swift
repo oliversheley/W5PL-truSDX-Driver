@@ -1451,47 +1451,170 @@ struct PSKPanel: View {
 struct LogbookTab: View {
     @Bindable var e: Engine
     var body: some View {
+        let d = e.desk
+        VStack(spacing: 12) {
+            EntryPanel(e: e, d: d).fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .top, spacing: 12) {
+                LogTable(e: e, d: d)
+                ListenColumn(e: e, d: d).frame(width: 390)
+            }
+        }
+        .sheet(item: Bindable(d).editing) { _ in EditQsoSheet(e: e, d: d) }
+    }
+    static let date: DateFormatter = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.timeZone = TimeZone(identifier: "UTC"); return f }()
+}
+
+/// Quick entry for contacts made by voice or CW: frequency, mode and times come from the radio and the clock.
+struct EntryPanel: View {
+    @Bindable var e: Engine
+    @Bindable var d: LogDesk
+    var body: some View {
+        Panel(title: "Log a contact", icon: "square.and.pencil", iconColor: Theme.cyan, accessory: AnyView(HStack(spacing: 10) {
+            Text("\(String(format: "%.3f", Double(e.dial) / 1e6)) MHz · \(Band.of(e.dial)?.name ?? "—") · \(d.radioMode)")
+                .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2)
+            if let t = d.startedAt { Text("on \(StatusBar.utcTime.string(from: t))Z").font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text3) }
+            Button { d.toggleRecording() } label: {
+                Label(d.recorder == nil ? "Record" : String(format: "Stop %d:%02d", Int(d.recordSeconds) / 60, Int(d.recordSeconds) % 60),
+                      systemImage: d.recorder == nil ? "record.circle" : "stop.circle.fill")
+            }
+            .tint(d.recorder == nil ? nil : Theme.red).disabled(!e.running && d.recorder == nil)
+            .help(e.running ? "Record the receive audio to Music › BierWave Recordings; QSOs logged meanwhile link to it" : "Start the engine to record")
+        })) {
+            HStack(spacing: 8) {
+                field("Callsign", $d.call, 130).font(.system(size: 15, weight: .semibold, design: .monospaced))
+                field("Sent", $d.rstSent, 52)
+                field("Rcvd", $d.rstRcvd, 52)
+                field("Name", $d.name, 130)
+                field("Power", $d.power, 60)
+                TextField("Comments", text: $d.comments).textFieldStyle(.roundedBorder).onSubmit { d.logEntry() }
+                Button { d.logEntry() } label: { Label("Log", systemImage: "plus") }.buttonStyle(.borderedProminent).tint(Theme.blue)
+                    .keyboardShortcut(.return, modifiers: .command).disabled(d.call.isEmpty)
+                Button("Clear") { d.clearEntry() }.disabled(d.call.isEmpty && d.comments.isEmpty)
+            }
+            HStack(spacing: 14) {
+                if d.call.isEmpty {
+                    Text("Type a callsign (or pick one the transcriber or CW decoder heard) and press Return. Times, frequency and mode are filled in from the clock and the radio.")
+                        .font(.system(size: 11.5)).foregroundStyle(Theme.text3)
+                } else {
+                    LookupLine(e: e, d: d, call: d.call)
+                }
+                Spacer(minLength: 0)
+            }
+            if !d.candidates.isEmpty {
+                HStack(spacing: 8) {
+                    Text("Heard:").font(.system(size: 11.5)).foregroundStyle(Theme.text2)
+                    ForEach(d.candidates) { c in
+                        HStack(spacing: 4) {
+                            Button { d.use(c) } label: { Text(c.call).font(.system(size: 12.5, weight: .semibold, design: .monospaced)) }
+                                .buttonStyle(.borderless).help("Put \(c.call) in the entry: you still check it and press Log")
+                            if let x = d.entity(c.call) { Text(x.name).font(.system(size: 11)).foregroundStyle(Theme.text3) }
+                            Button { d.dismiss(c) } label: { Image(systemName: "xmark") }.buttonStyle(.borderless).font(.system(size: 10)).foregroundStyle(Theme.text3)
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill(Theme.inset))
+                        .overlay(Capsule().stroke(c.phonetic ? Theme.cyan.opacity(0.5) : Theme.border))
+                    }
+                    Text("candidates only, confirm before logging").font(.system(size: 11)).foregroundStyle(Theme.text3)
+                }
+            }
+        }
+    }
+    func field(_ label: String, _ text: Binding<String>, _ w: CGFloat) -> some View {
+        TextField(label, text: text).textFieldStyle(.roundedBorder).frame(width: w).onSubmit { d.logEntry() }
+    }
+}
+
+/// Country, zones, beam heading and distance (cty.dat), and the US licence (FCC database or callook.info).
+struct LookupLine: View {
+    @Bindable var e: Engine
+    @Bindable var d: LogDesk
+    let call: String
+    var body: some View {
+        HStack(spacing: 14) {
+            if let x = d.entity(call) {
+                Text(x.name).font(.system(size: 12.5, weight: .semibold))
+                Text("\(x.continent) · CQ \(x.cq) · ITU \(x.itu)").font(.system(size: 12)).foregroundStyle(Theme.text2)
+                if let p = d.path(call, grid: e.lookups[call]?.grid ?? "") {
+                    Text(String(format: "Beam %03.0f° · %.0f km", p.bearing, p.km)).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.cyan)
+                }
+            } else if d.cty == nil {
+                Text("Country data isn't downloaded: Settings › Reference data").font(.system(size: 11.5)).foregroundStyle(Theme.amber)
+            } else {
+                Text("Unknown prefix").font(.system(size: 12)).foregroundStyle(Theme.text3)
+            }
+            if let i = e.lookups[call] {
+                Text([i.name, i.licence, i.location].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(Theme.text2).lineLimit(1)
+            }
+            if let prev = e.qsos.first(where: { $0.call == call }) {
+                Text("Worked before: \(LogbookTab.date.string(from: prev.timeOn)) \(Band.of(prev.freqHz)?.name ?? "") \(prev.mode)")
+                    .font(.system(size: 11.5)).foregroundStyle(Theme.amber)
+            }
+        }
+    }
+}
+
+struct LogTable: View {
+    @Bindable var e: Engine
+    @Bindable var d: LogDesk
+    var body: some View {
+        let list = d.filteredQsos
         Panel(title: "Logbook", icon: "book.closed", iconColor: Theme.cyan, accessory: AnyView(HStack(spacing: 8) {
-            Text("\(e.qsos.count) QSOs").font(.system(size: 12)).foregroundStyle(Theme.text2)
+            TextField("Search call, name, country, band…", text: $d.search).textFieldStyle(.roundedBorder).frame(width: 220)
+            Text(d.search.isEmpty ? "\(e.qsos.count) QSOs" : "\(list.count) of \(e.qsos.count)").font(.system(size: 12)).foregroundStyle(Theme.text2)
             if e.uploading { ProgressView().controlSize(.small) }
-            Button { e.uploadQRZ() } label: { Label("Upload to QRZ", systemImage: "icloud.and.arrow.up") }.disabled(e.qsos.isEmpty || e.uploading)
-            Button { e.uploadLoTW() } label: { Label("Upload to LoTW", systemImage: "checkmark.seal") }.disabled(e.qsos.isEmpty || e.uploading)
+            Button("Import ADIF…") { d.importAdif() }
+            Button { e.uploadQRZ() } label: { Label("QRZ", systemImage: "icloud.and.arrow.up") }.disabled(e.qsos.isEmpty || e.uploading)
+                .help("Upload new QSOs to your QRZ logbook")
+            Button { e.uploadLoTW() } label: { Label("LoTW", systemImage: "checkmark.seal") }.disabled(e.qsos.isEmpty || e.uploading)
                 .help(LoTW.installed ? "Sign and upload with ARRL's TQSL" : "Needs ARRL's TQSL installed with your LoTW certificate")
             Button("Export ADIF…") { e.exportAdif() }.disabled(e.qsos.isEmpty)
         })) {
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
-                    col("Date (UTC)", 96); col("On", 70); col("Off", 70); col("Call", 100); col("Grid", 64); col("Band", 56); col("Freq MHz", 96)
-                    col("Mode", 60); col("Sent", 52); col("Rcvd", 52); col("km", 64, .trailing); col("QRZ", 44, .center); col("LoTW", 48, .center)
-                    Text("Name / comments").frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 14)
+                    col("Date (UTC)", 92); col("On", 66); col("Call", 96); col("Country", 120); col("Band", 50); col("Freq MHz", 86)
+                    col("Mode", 52); col("Sent", 44); col("Rcvd", 44); col("km", 56, .trailing); col("", 24, .center); col("QRZ", 36, .center); col("LoTW", 40, .center)
+                    Text("Name / comments").frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 12)
                 }
                 .font(.system(size: 11.5)).foregroundStyle(Theme.text2).padding(.vertical, 6).padding(.horizontal, 8).background(Theme.inset)
-                if e.qsos.isEmpty {
-                    Text("No QSOs yet. Contacts you log in WSJT-X (or with Log QSO on the Operate tab) appear here and are kept on this Mac.")
+                if list.isEmpty {
+                    Text(e.qsos.isEmpty ? "No QSOs yet. Log voice and CW contacts above; contacts you log in WSJT-X (or with Log QSO on the Operate tab) appear here too. Everything stays on this Mac." : "Nothing matches “\(d.search)”.")
                         .font(.system(size: 12)).foregroundStyle(Theme.text2).padding(.top, 12)
                     Spacer()
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 0) {
-                            ForEach(e.qsos) { q in
+                            ForEach(list) { q in
                                 HStack(spacing: 0) {
-                                    Text(Self.date.string(from: q.timeOn)).frame(width: 96, alignment: .leading)
-                                    Text(StatusBar.utcTime.string(from: q.timeOn)).frame(width: 70, alignment: .leading)
-                                    Text(StatusBar.utcTime.string(from: q.timeOff)).frame(width: 70, alignment: .leading)
-                                    Text(q.call).fontWeight(.semibold).frame(width: 100, alignment: .leading)
-                                    Text(q.grid).frame(width: 64, alignment: .leading)
-                                    Text(Band.of(q.freqHz)?.name ?? "").frame(width: 56, alignment: .leading)
-                                    Text(String(format: "%.6f", Double(q.freqHz) / 1e6)).frame(width: 96, alignment: .leading)
-                                    Text(q.mode).frame(width: 60, alignment: .leading)
-                                    Text(q.rstSent).frame(width: 52, alignment: .leading)
-                                    Text(q.rstRcvd).frame(width: 52, alignment: .leading)
-                                    Text(Maidenhead.distanceKm(q.myGrid, q.grid).map { String(format: "%.0f", $0) } ?? "").frame(width: 64, alignment: .trailing)
-                                    Image(systemName: q.qrzLogId != nil ? "checkmark.circle.fill" : "circle").foregroundStyle(q.qrzLogId != nil ? Theme.green : Theme.text3).frame(width: 44)
-                                    Image(systemName: q.lotwSent == true ? "checkmark.circle.fill" : "circle").foregroundStyle(q.lotwSent == true ? Theme.green : Theme.text3).frame(width: 48)
-                                    Text([q.name, q.comments].filter { !$0.isEmpty }.joined(separator: " · ")).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 14)
+                                    Text(LogbookTab.date.string(from: q.timeOn)).frame(width: 92, alignment: .leading)
+                                    Text(StatusBar.utcTime.string(from: q.timeOn)).frame(width: 66, alignment: .leading)
+                                    Text(q.call).fontWeight(.semibold).frame(width: 96, alignment: .leading)
+                                    Text(d.entity(q.call)?.name ?? "").lineLimit(1).frame(width: 120, alignment: .leading)
+                                    Text(Band.of(q.freqHz)?.name ?? "").frame(width: 50, alignment: .leading)
+                                    Text(String(format: "%.4f", Double(q.freqHz) / 1e6)).frame(width: 86, alignment: .leading)
+                                    Text(q.mode).frame(width: 52, alignment: .leading)
+                                    Text(q.rstSent).frame(width: 44, alignment: .leading)
+                                    Text(q.rstRcvd).frame(width: 44, alignment: .leading)
+                                    Text(km(q).map { String(format: "%.0f", $0) } ?? "").frame(width: 56, alignment: .trailing)
+                                    Group {
+                                        if let r = q.recording {
+                                            Button { NSWorkspace.shared.open(URL(fileURLWithPath: r)) } label: { Image(systemName: "waveform") }.buttonStyle(.borderless)
+                                                .help("Play the recording")
+                                        } else { Text("") }
+                                    }.frame(width: 24)
+                                    Image(systemName: q.qrzLogId != nil ? "checkmark.circle.fill" : "circle").foregroundStyle(q.qrzLogId != nil ? Theme.green : Theme.text3).frame(width: 36)
+                                    Image(systemName: q.lotwSent == true ? "checkmark.circle.fill" : "circle").foregroundStyle(q.lotwSent == true ? Theme.green : Theme.text3).frame(width: 40)
+                                    Text([q.name, q.comments].filter { !$0.isEmpty }.joined(separator: " · ")).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 12)
                                 }
-                                .font(.system(size: 12.5, design: .monospaced)).padding(.vertical, 4).padding(.horizontal, 8)
-                                .contextMenu { Button("Delete QSO", role: .destructive) { e.deleteQso(q) } }
+                                .font(.system(size: 12, design: .monospaced)).padding(.vertical, 4).padding(.horizontal, 8)
+                                .contentShape(Rectangle())
+                                .onTapGesture(count: 2) { d.edit(q) }
+                                .help(q.transcript ?? "Double-click to edit")
+                                .contextMenu {
+                                    Button("Edit…") { d.edit(q) }
+                                    if let r = q.recording { Button("Play recording") { NSWorkspace.shared.open(URL(fileURLWithPath: r)) } }
+                                    Button("Copy call") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(q.call, forType: .string) }
+                                    Divider()
+                                    Button("Delete QSO", role: .destructive) { e.deleteQso(q) }
+                                }
                             }
                         }
                     }
@@ -1499,8 +1622,109 @@ struct LogbookTab: View {
             }
         }
     }
+    func km(_ q: QSO) -> Double? { Maidenhead.distanceKm(q.myGrid, q.grid) ?? d.path(q.call)?.km }
     func col(_ t: String, _ w: CGFloat, _ a: Alignment = .leading) -> some View { Text(t).frame(width: w, alignment: a) }
-    static let date: DateFormatter = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.timeZone = TimeZone(identifier: "UTC"); return f }()
+}
+
+/// Speech transcription and the CW decoder, side by side with the log.
+struct ListenColumn: View {
+    @Bindable var e: Engine
+    @Bindable var d: LogDesk
+    var body: some View {
+        VStack(spacing: 12) {
+            Panel(title: "Transcribe (experimental)", icon: "text.bubble", iconColor: Theme.purple, accessory: AnyView(
+                Toggle("", isOn: Binding(get: { d.transcribing }, set: { _ in d.toggleTranscription() })).toggleStyle(.switch).labelsHidden().disabled(!e.running && !d.transcribing)
+            )) {
+                Text(d.transcriptStatus.isEmpty ? "Speech to text for SSB, on this Mac only. Works on strong, clear signals; expect mistakes on weak or fading ones. Callsigns it hears are offered above, never logged by themselves." : d.transcriptStatus)
+                    .font(.system(size: 11)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    TextField("Search transcript", text: $d.transcriptSearch).textFieldStyle(.roundedBorder)
+                    Button { d.openTranscripts() } label: { Image(systemName: "folder") }.help("Open the saved transcripts (one text file per UTC day)")
+                }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(d.filteredTranscript) { l in
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text(StatusBar.utcTime.string(from: l.time)).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Theme.text3)
+                                    Text(l.text).font(.system(size: 12)).textSelection(.enabled)
+                                }
+                            }
+                            if !d.partial.isEmpty { Text(d.partial).font(.system(size: 12)).foregroundStyle(Theme.text2).italic().id("partial") }
+                            Color.clear.frame(height: 1).id("end")
+                        }
+                    }
+                    .onChange(of: d.transcript.count) { _, _ in proxy.scrollTo("end") }
+                    .onChange(of: d.partial) { _, _ in proxy.scrollTo("end") }
+                }
+                .frame(minHeight: 120)
+            }
+            Panel(title: "CW decoder", icon: "dot.radiowaves.right", iconColor: Theme.amber, accessory: AnyView(HStack(spacing: 8) {
+                Picker("", selection: Binding(get: { d.cwTone }, set: { d.cwTone = $0; d.applyCW() })) {
+                    Text("Find tone").tag(0); Text("500 Hz").tag(500); Text("600 Hz").tag(600); Text("700 Hz").tag(700); Text("800 Hz").tag(800)
+                }.labelsHidden().frame(width: 110)
+                Toggle("", isOn: Binding(get: { d.cwOn }, set: { _ in d.toggleCW() })).toggleStyle(.switch).labelsHidden().disabled(!e.running && !d.cwOn)
+            })) {
+                HStack(spacing: 12) {
+                    Dot(color: d.cwOn ? (d.cwLocked ? Theme.green : Theme.amber) : Theme.text3)
+                    Text(d.cwOn ? (d.cwLocked ? "Signal" : "No signal") : "Off").font(.system(size: 12)).foregroundStyle(Theme.text2)
+                    if d.cwOn && d.cwLocked {
+                        Text(String(format: "%.0f Hz · %.0f WPM", d.cwHz, d.cwWpm)).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.amber)
+                    }
+                    Spacer()
+                    Button("Clear") { d.cwText = "" }.disabled(d.cwText.isEmpty)
+                }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        Text(d.cwText.isEmpty ? (d.cwOn ? "Listening…" : "Tune a CW signal to a 500-800 Hz tone (CW or USB mode) and switch on.") : d.cwText)
+                            .font(.system(size: 13, design: .monospaced)).foregroundStyle(d.cwText.isEmpty ? Theme.text3 : .white)
+                            .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).id("cw")
+                    }
+                    .onChange(of: d.cwText) { _, _ in proxy.scrollTo("cw", anchor: .bottom) }
+                }
+                .frame(minHeight: 90)
+            }
+        }
+    }
+}
+
+struct EditQsoSheet: View {
+    @Bindable var e: Engine
+    @Bindable var d: LogDesk
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Edit QSO").font(.system(size: 16, weight: .semibold))
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                GridRow { label("Callsign"); TextField("", text: bind(\.call)).frame(width: 150); label("Grid"); TextField("", text: bind(\.grid)).frame(width: 90) }
+                GridRow { label("Start (UTC)"); DatePicker("", selection: date(\.timeOn), displayedComponents: [.date, .hourAndMinute]).labelsHidden()
+                          label("End (UTC)"); DatePicker("", selection: date(\.timeOff), displayedComponents: [.date, .hourAndMinute]).labelsHidden() }
+                GridRow { label("Frequency MHz"); TextField("", text: $d.editFreqMHz).frame(width: 150); label("Mode"); TextField("", text: bind(\.mode)).frame(width: 90) }
+                GridRow { label("RST sent"); TextField("", text: bind(\.rstSent)).frame(width: 150); label("RST rcvd"); TextField("", text: bind(\.rstRcvd)).frame(width: 90) }
+                GridRow { label("Name"); TextField("", text: bind(\.name)).frame(width: 150); label("Power"); TextField("", text: bind(\.txPower)).frame(width: 90) }
+                GridRow { label("Comments"); TextField("", text: bind(\.comments)).gridCellColumns(3) }
+            }
+            .environment(\.timeZone, TimeZone(identifier: "UTC")!)
+            if let t = d.editing?.transcript, !t.isEmpty {
+                Text("Heard during the contact").font(.system(size: 11)).foregroundStyle(Theme.text2)
+                ScrollView { Text(t).font(.system(size: 11.5, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }.frame(height: 70)
+            }
+            HStack {
+                Button("Delete", role: .destructive) { if let q = d.editing { e.deleteQso(q) }; d.editing = nil }
+                if let r = d.editing?.recording { Button { NSWorkspace.shared.open(URL(fileURLWithPath: r)) } label: { Label("Play recording", systemImage: "waveform") } }
+                Spacer()
+                Button("Cancel") { d.editing = nil }.keyboardShortcut(.cancelAction)
+                Button("Save") { d.saveEdit() }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20).frame(width: 560)
+    }
+    func label(_ t: String) -> some View { Text(t).foregroundStyle(Theme.text2).font(.system(size: 12)) }
+    func bind(_ k: WritableKeyPath<QSO, String>) -> Binding<String> {
+        Binding(get: { d.editing?[keyPath: k] ?? "" }, set: { d.editing?[keyPath: k] = $0 })
+    }
+    func date(_ k: WritableKeyPath<QSO, Date>) -> Binding<Date> {
+        Binding(get: { d.editing?[keyPath: k] ?? Date() }, set: { d.editing?[keyPath: k] = $0 })
+    }
 }
 
 // MARK: - Tools
@@ -1689,6 +1913,28 @@ struct SettingsTab: View {
                         }
                         note("Used for macros, messages to you, distances, the map and PSK Reporter. Filled from WSJT-X if empty.")
                     }
+                    Panel(title: "Reference data (offline)", icon: "externaldrive", iconColor: Theme.cyan) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Countries and zones (cty.dat)")
+                                Text(e.desk.ctyStatus).font(.system(size: 11)).foregroundStyle(Theme.text3)
+                            }
+                            Spacer()
+                            if e.desk.ctyBusy { ProgressView().controlSize(.small) }
+                            Button(e.desk.cty == nil ? "Download" : "Update") { e.desk.updateCty() }.disabled(e.desk.ctyBusy)
+                        }
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("US licences (FCC database)")
+                                Text(e.desk.fccStatus).font(.system(size: 11)).foregroundStyle(Theme.text3)
+                            }
+                            Spacer()
+                            if e.desk.fccBusy { ProgressView().controlSize(.small) }
+                            Button(e.desk.fcc == nil ? "Download" : "Update") { e.desk.updateFcc() }.disabled(e.desk.fccBusy)
+                        }
+                        note("Downloaded once, then used with no network: country, zones and beam heading for any callsign, and the name and class of US licensees. Update now and then; the FCC file changes weekly.")
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
                     Panel(title: "Online services", icon: "network", iconColor: Theme.cyan) {
                         Toggle("PSK Reporter: who hears me (every 5 min)", isOn: $e.pskEnabled)
                         Toggle("Solar and band conditions (hamqsl.com, every 30 min)", isOn: $e.solarEnabled)

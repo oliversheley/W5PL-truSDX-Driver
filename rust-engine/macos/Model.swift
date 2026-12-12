@@ -215,6 +215,9 @@ struct QSO: Codable, Identifiable {
     var myGrid: String
     var qrzLogId: String? = nil
     var lotwSent: Bool? = nil
+    /// Receive recording made during the contact (a WAV file on this Mac) and what the transcriber heard.
+    var recording: String? = nil
+    var transcript: String? = nil
 }
 
 enum Callsign {
@@ -368,7 +371,7 @@ final class Engine {
     static let bins = 512
     static let rowsShown = 300
     static let spanHz = 3906.25
-    static let version = "0.6.0"
+    static let version = "0.7.0"
 
     // Persisted settings
     var simulate: Bool { didSet { save() } }
@@ -477,6 +480,8 @@ final class Engine {
     var onBattery = false
     var uploading = false
     @ObservationIgnored let monitor = Monitor()
+    /// Manual logging, lookups, recording, transcription and CW (Station.swift). Observable on its own.
+    @ObservationIgnored let desk = LogDesk()
     @ObservationIgnored private var notified: [String: Date] = [:]
     @ObservationIgnored private var lookupPending: Set<String> = []
     @ObservationIgnored private var wfContext: CGContext?
@@ -535,7 +540,7 @@ final class Engine {
         timers.append(Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in self?.healthNote() })
         if notifyCalls { Notify.authorize() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refreshSolar(); self?.refreshSpots() }
-        tuner.e = self
+        tuner.e = self; desk.e = self
     }
 
     private func save() {
@@ -656,7 +661,7 @@ final class Engine {
                 if !self.pending.isEmpty { self.consume(Data([10])) }
                 if !self.pendingErr.isEmpty { self.consume(Data([10]), stderr: true) }
                 self.process = nil; self.input = nil; self.phase = .stopped; self.status = nil; self.stale = false
-                self.cpu = nil; self.memMB = nil; self.monitor.stop()
+                self.cpu = nil; self.memMB = nil; self.monitor.stop(); self.desk.engineStopped()
                 self.endActivity()
                 self.exitNote = "Engine stopped (exit \(finished.terminationStatus))"
                 self.note(self.exitNote, .app)
@@ -870,11 +875,17 @@ final class Engine {
                 }
                 if phase == .starting {
                     phase = .running; exitNote = s.simulated ? "Running · simulated radio" : "Running · physical radio"
-                    applyMonitor(); applyFieldMode(); checkClock()
+                    applyMonitor(); applyFieldMode(); checkClock(); desk.engineStarted()
                 }
             } else { note(line, .warning) }
         } else if line.hasPrefix("TRUSDX_AUDIO ") {
-            if monitorOn, let data = Data(base64Encoded: String(line.dropFirst(13))) { monitor.play([UInt8](data)) }
+            if let data = Data(base64Encoded: String(line.dropFirst(13))) {
+                let bytes = [UInt8](data)
+                if monitorOn { monitor.play(bytes) }
+                desk.audio(bytes)
+            }
+        } else if line.hasPrefix("TRUSDX_CW ") {
+            if let m = decode(CwMsg.self, line, "TRUSDX_CW ") { desk.cw(m) }
         } else if line.hasPrefix("TRUSDX_CLOCK ") {
             if let c = decode(ClockMsg.self, line, "TRUSDX_CLOCK ") {
                 clockChecked = Date()
@@ -1107,10 +1118,11 @@ final class Engine {
 
     // MARK: monitor, field mode, clock, network services
 
-    private func applyMonitor() {
+    /// The engine sends receive audio when the speaker monitor, a recording or the transcriber needs it.
+    func applyMonitor() {
         guard running else { if !monitorOn { monitor.stop() }; return }
         if monitorOn { monitor.start(); monitor.volume = Float(monitorVolume) } else { monitor.stop() }
-        send("MONITOR \(monitorOn ? 1 : 0)")
+        send("MONITOR \((monitorOn || desk.needsAudio) ? 1 : 0)")
     }
     /// Field mode: on battery (or forced), spectra every 600 ms instead of 200 ms and a slower waterfall.
     var fieldActive: Bool { fieldMode == 1 || (fieldMode == 0 && onBattery) }
@@ -1138,7 +1150,10 @@ final class Engine {
         Task { @MainActor in if let s = try? await SolarService.fetch() { solar = s } }
     }
     func lookup(_ call: String) {
-        guard lookupEnabled, !snapshot, lookups[call] == nil, !lookupPending.contains(call), Callsign.looksLike(call) else { return }
+        guard !snapshot, lookups[call] == nil, !lookupPending.contains(call), Callsign.looksLike(call) else { return }
+        // The offline FCC database first: no network needed, and no request leaves the Mac.
+        if let info = desk.fcc?.lookup(call) { lookups[call] = info; return }
+        guard lookupEnabled else { return }
         lookupPending.insert(call)
         Task { @MainActor in
             if let info = await Lookup.callook(call) { lookups[call] = info }
@@ -1303,6 +1318,28 @@ final class Engine {
         note("QSO logged: \(q.call) \(q.mode) \(Band.of(q.freqHz)?.name ?? "")", .app)
     }
     func deleteQso(_ q: QSO) { qsos.removeAll { $0.id == q.id }; saveQsos() }
+    /// A contact logged by hand (voice, CW) from the Logbook tab.
+    func addQso(_ q: QSO) {
+        qsos.insert(q, at: 0); saveQsos(); flash("Logged \(q.call)")
+        note("QSO logged: \(q.call) \(q.mode) \(Band.of(q.freqHz)?.name ?? "")", .app)
+        if qrzAuto { uploadQRZ([q]) }
+    }
+    func updateQso(_ q: QSO) {
+        guard let i = qsos.firstIndex(where: { $0.id == q.id }) else { return }
+        qsos[i] = q; saveQsos(); flash("Saved \(q.call)")
+    }
+    /// Adds the contacts that aren't already in the log (same call, band and mode within two minutes). Returns how many.
+    func importQsos(_ list: [QSO]) -> Int {
+        var added = 0
+        for q in list {
+            let band = Band.of(q.freqHz)?.name
+            let dup = qsos.contains { $0.call == q.call && Band.of($0.freqHz)?.name == band && $0.mode == q.mode && abs($0.timeOn.timeIntervalSince(q.timeOn)) < 120 }
+            if !dup { qsos.append(q); added += 1 }
+        }
+        qsos.sort { $0.timeOn > $1.timeOn }
+        if added > 0 { saveQsos() }
+        return added
+    }
 
     func adif() -> String { adif(only: qsos) }
     func adif(only list: [QSO]) -> String {
@@ -1318,6 +1355,7 @@ final class Engine {
             out += f("QSO_DATE_OFF", date.string(from: q.timeOff)) + f("TIME_OFF", time.string(from: q.timeOff))
             out += f("FREQ", String(format: "%.6f", Double(q.freqHz) / 1e6)) + f("BAND", Band.of(q.freqHz)?.name.uppercased() ?? "")
             out += f("RST_SENT", q.rstSent) + f("RST_RCVD", q.rstRcvd) + f("TX_PWR", q.txPower) + f("NAME", q.name) + f("COMMENT", q.comments)
+            if let x = desk.entity(q.call) { out += f("COUNTRY", x.name) + f("CQZ", String(x.cq)) + f("ITUZ", String(x.itu)) + f("CONT", x.continent) }
             out += f("STATION_CALLSIGN", q.myCall) + f("MY_GRIDSQUARE", q.myGrid) + "<EOR>\n"
         }
         return out

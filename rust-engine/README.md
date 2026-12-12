@@ -70,7 +70,7 @@ Remaining gates: full byte-level nG qualification, actual WSJT-X reception, hard
 
 Tabs: **Operate** (frequency, band and mode presets, transmit with HALT TX, audio meters and monitor; spectrum /
 waterfall / combined scope; Decode, Messages and Band Activity with a detail card to call, log or copy),
-**Logbook** (ADIF export, QRZ and LoTW upload), **Map** (stations heard, PSK Reporter "who hears me", grey line,
+**Logbook** (voice and CW logging, search and edit, ADIF import and export, QRZ and LoTW upload, recording, transcription and the CW decoder), **Map** (stations heard, PSK Reporter "who hears me", grey line,
 solar conditions), **Tools** (DT timing, clock check, capture and replay, diagnostics, log) and **Settings**.
 A menu-bar item shows `BierWave · Off / RX / TX / LOCK / ?`.
 
@@ -94,6 +94,28 @@ Field mode (automatic on battery) slows the spectrum to every 600 ms.
 
 Performance: the app uses macOS 14 Observation, so panels redraw only for data they show; the waterfall colours
 only each new line. The engine needs well under 1% of one core.
+
+### Logbook tab: voice and CW contacts
+
+- **Log a contact:** type the call and press Return. Frequency and mode (SSB for either sideband) come from the radio,
+  the start time from when you typed the call, the end time from when you log; reports default to 59 or 599.
+  Double-click a row to edit it (times in UTC), or search by call, name, country, band or mode.
+- **Offline lookups** (Settings > Reference data, downloaded once): AD1C's cty.dat gives country, continent, CQ and
+  ITU zones and the beam heading and distance (set your grid) for any callsign, including portable forms such as
+  VP2E/K0ABC; the FCC's weekly amateur file, kept as a small SQLite database, gives US licensees' name, class and
+  location. The FCC database is used before callook.info, so lookups work with no network. Exports add COUNTRY, CQZ,
+  ITUZ and CONT.
+- **ADIF import** adds contacts not already in the log (same call, band and mode within 2 minutes).
+- **Record** writes the receive audio exactly as the radio sends it (8-bit, 7812 Hz WAV) to Music > BierWave
+  Recordings; contacts logged while recording link to the file.
+- **Transcribe (experimental):** Apple's on-device speech recogniser (no audio leaves the Mac; needs Dictation's
+  on-device model). It does well on strong, clear SSB and poorly near the noise. Callsigns it hears in phonetics
+  ("Kilo Zero Alpha Bravo Charlie") are offered as candidates; nothing is logged until you press Log. Transcripts
+  are kept as one text file per UTC day.
+- **CW decoder** (engine, `src/cw.rs`; app command `CW auto|<Hz>|0`, output `TRUSDX_CW {...}`): finds the strongest
+  steady tone between 300 and 1200 Hz (or uses the one you pick), tracks the sender's speed (5-50 WPM) and decodes
+  to text. Tested on synthetic CW: clean copy down to about 4 dB SNR in its 200 Hz filter, garbage below; like any
+  machine decoder it struggles with QRM, deep fading and irregular hand-sending. Receive only.
 
 ### Signing
 

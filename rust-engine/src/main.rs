@@ -2,7 +2,7 @@
 use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}}, thread, time::{Duration,Instant}};
 use std::collections::VecDeque;
 use std::net::{SocketAddr,UdpSocket};
-use bierwave_engine::{capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
+use bierwave_engine::{cw::CwDecoder,capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
     safety::{Safety,RadioState,Fault},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,sntp,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ,phone_allowed},
     health::{self,Firmware,ToneMeter,DriftTracker},rigctl,ports};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
@@ -68,6 +68,8 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
     level:f64,
     /// Raw receive bytes for the app's monitor (speaker) output, when enabled; and radio reconnections so far.
     monitor:Option<Vec<u8>>, reconnects:u32, reconnecting:bool,
+    /// Morse decoder on the receive audio, when the app turns it on.
+    cw:Option<CwDecoder>,
     /// TCI session activity, for diagnostics: loop passes, text and binary messages received.
     tci_loops:u64, tci_text:u64, tci_binary:u64,
     /// Radio commands from the app or Hamlib clients, written by the worker when not transmitting.
@@ -101,7 +103,7 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
 impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
-    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
+    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,cw:None,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
         cat_out:Vec::new(),radio_mode:None,mode_unconfirmed:false,tuner:false,mode_touched:false,rate_restart:false,rx_restarts:0,firmware:Firmware::Unknown,radio_up:None,tune_target:None,drift:DriftTracker::new(),port_name:None,driver_warning:None,volume:None,agc:None,rigctl_clients:0,fa_pending:0,fw_samples:0,fw_secs:0.0,port_serial:None,trust_ng:None,fw_trusted:false} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
@@ -227,6 +229,7 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     let k=(bytes.len() as f64/1500.0).min(1.0);   // ~0.2 s time constant at 7812 Hz
     rx.level+=(ms-rx.level)*k;
     if let Some(m)=rx.monitor.as_mut() { if m.len()<16_000 { m.extend_from_slice(bytes); } }
+    if let Some(d)=rx.cw.as_mut() { d.push(bytes); }
     if let Some(bins)=rx.analyzer.push(bytes) { let seq=rx.spectrum.as_ref().map_or(1,|(n,_)|n+1); rx.spectrum=Some((seq,bins)); }
     rx.samples+=bytes.len() as u64;
     rx.last=Some(now);
@@ -866,6 +869,10 @@ fn status_text(rx:&Rx)->String {
 }
 /// Fixed engine settings echoed in every app status line.
 struct StatusMeta { listen:u16, simulate:bool, policy:Option<TxPolicy>, max_tx:u64, dial:u64, wsjtx_port:Option<u16>, wsjtx_seen:Arc<Mutex<Option<WsjtxPeer>>>, rigctld:Option<u16> }
+/// Morse decoder output for the app: new text (may be empty), the tone, speed and whether a signal is held.
+fn cw_json(d:&CwDecoder,text:&str)->String {
+    format!("TRUSDX_CW {{\"text\":{},\"hz\":{:.0},\"wpm\":{:.1},\"locked\":{}}}",json_str(text),d.tone_hz(),d.wpm(),d.locked())
+}
 /// One-line machine-readable status for the macOS app (`TRUSDX_STATUS {...}`, once a second with --app).
 fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
     // Transmit checks: the over in progress, else the last one.
@@ -1102,6 +1109,17 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
             rx.monitor=if on { Some(Vec::new()) } else { None };
             ack(cmd,true,if on {"monitor audio on"} else {"monitor audio off"})
         },
+        "CW"=>{
+            // "CW 0" off, "CW auto" find the tone, "CW 700" listen at 700 Hz.
+            let arg=rest.trim();
+            let mut rx=shared.lock().unwrap();
+            if arg=="0" || arg.eq_ignore_ascii_case("off") { rx.cw=None; return ack(cmd,true,"CW decoder off"); }
+            let hz=if arg.eq_ignore_ascii_case("auto") || arg.is_empty() { 0.0 } else {
+                match arg.parse::<f64>() { Ok(h) if (200.0..=2500.0).contains(&h)=>h, _=>return ack(cmd,false,"expected off, auto or a tone of 200 to 2500 Hz") }
+            };
+            rx.cw=Some(CwDecoder::new(hz));
+            ack(cmd,true,&if hz==0.0 {"CW decoder on, finding the tone".to_string()} else {format!("CW decoder on at {hz:.0} Hz")})
+        },
         "SPECTRUM"=>{
             let Ok(ms)=rest.trim().parse::<u64>() else { return ack(cmd,false,"expected milliseconds") };
             if !(100..=2000).contains(&ms) { return ack(cmd,false,"interval must be 100 to 2000 ms"); }
@@ -1228,6 +1246,7 @@ fn run(o:Options)->Result<()> {
               if app {
                   if let Some((seq,bins))=rx.spectrum.as_ref().filter(|(n,_)|*n!=sent) { sent = *seq; lines.push(format!("TRUSDX_SPECTRUM {}",spectrum::hex(bins))); }
                   if let Some(m)=rx.monitor.as_mut().filter(|m|!m.is_empty()) { lines.push(format!("TRUSDX_AUDIO {}",base64(m))); m.clear(); }
+                  if let Some(d)=rx.cw.as_mut() { let text=d.take_text(); if !text.is_empty() || tick.is_multiple_of(10) { lines.push(cw_json(d,&text)); } }
               }
               if tick.is_multiple_of(10) { lines.push(if app { format!("TRUSDX_STATUS {}",status_json(&rx,&meta,started.elapsed())) } else { status_text(&rx) }); }
             }
@@ -1781,6 +1800,11 @@ mod tx_end_to_end {
         assert!(app_command("SPECTRUM 50",&shared,None,&peer).contains("\"ok\":false"));
         assert!(app_command("CLOCK bad host!",&shared,None,&peer).contains("bad server"));
         assert!(app_command("MONITOR 0",&shared,None,&peer).contains("off")); assert!(shared.lock().unwrap().monitor.is_none());
+        assert!(app_command("CW auto",&shared,None,&peer).contains("finding the tone")); assert!(shared.lock().unwrap().cw.is_some());
+        assert!(app_command("CW 700",&shared,None,&peer).contains("at 700 Hz"));
+        assert!(app_command("CW 5000",&shared,None,&peer).contains("\"ok\":false"));
+        assert!(app_command("CW 0",&shared,None,&peer).contains("off")); assert!(shared.lock().unwrap().cw.is_none());
+        assert_eq!(cw_json(&CwDecoder::new(700.0),"CQ \"X\""),"TRUSDX_CW {\"text\":\"CQ \\\"X\\\"\",\"hz\":700,\"wpm\":20.0,\"locked\":false}");
         assert_eq!(base64(b""),""); assert_eq!(base64(b"f"),"Zg=="); assert_eq!(base64(b"fo"),"Zm8="); assert_eq!(base64(b"foobar"),"Zm9vYmFy");
         assert_eq!(base64(&[0xff,0xfe,0x80]),"//6A");
     }
