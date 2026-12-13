@@ -505,7 +505,9 @@ final class Engine {
     @ObservationIgnored let monitor = Monitor()
     @ObservationIgnored let soundLink = SoundLink()
     /// Sound-device link to the BierWave RX/TX devices, for JS8Call and other sound-card programs.
-    var soundLinkOn = false { didSet { if soundLinkOn != oldValue { applySoundLink() } } }
+    var soundLinkOn = UserDefaults.standard.bool(forKey: "soundLinkOn") {
+        didSet { UserDefaults.standard.set(soundLinkOn, forKey: "soundLinkOn"); if soundLinkOn != oldValue { applySoundLink() } }
+    }
     var soundLinkNote = ""
     var soundLinkLevel: Float = 0
     /// Seconds of receive audio delivered into BierWave RX since the link started.
@@ -931,7 +933,7 @@ final class Engine {
                 if phase == .starting {
                     phase = .running; exitNote = s.kiwi.map { "Running · KiwiSDR \($0)" } ?? (s.simulated ? "Running · simulated radio" : "Running · physical radio")
                     applyMonitor(); applyFieldMode(); checkClock(); desk.engineStarted()
-                    if soundLink.running { send("DATA on") }
+                    if soundLink.running { send("DATA on") } else if soundLinkOn { applySoundLink() }   // remembered from last time
                 }
             } else { note(line, .warning) }
         } else if line.hasPrefix("TRUSDX_AUDIO ") {

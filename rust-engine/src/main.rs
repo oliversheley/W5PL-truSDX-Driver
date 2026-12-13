@@ -326,7 +326,8 @@ impl rigctl::Rig for HamlibRig<'_> {
     fn freq(&self)->Option<u64> { let rx=self.0.lock().unwrap(); rx.radio_hz.or(rx.tune_target) }
     fn tune(&mut self,hz:u64)->std::result::Result<(),i32> {
         let mut rx=self.0.lock().unwrap();
-        if rx.tuner { eprintln!("Hamlib: tune to {hz} Hz refused: the Tuner tab has the radio (open Operate)"); return Err(rigctl::RIG_ENAVAIL); }
+        // The Tuner's hold locks transmit; a Hamlib program (JS8Call) may still tune, since tuning never keys.
+        if rx.tuner { eprintln!("Hamlib: tuning to {hz} Hz while the Tuner has the radio (transmit stays locked)"); }
         if rx.tx.keyed || rx.tx.key_req==Some(true) { eprintln!("Hamlib: tune to {hz} Hz refused while transmitting"); return Err(rigctl::RIG_ENAVAIL); }
         if !rx.connected { eprintln!("Hamlib: tune to {hz} Hz refused: the radio isn't connected yet"); return Err(rigctl::RIG_EIO); }
         rx.tune=Some(hz); rx.radio_hz=None; rx.tune_target=Some(hz); Ok(())
@@ -1268,7 +1269,7 @@ fn run(o:Options)->Result<()> {
     let started=Instant::now();
     let rigctld_port=match o.rigctld {
         Some(port)=>match TcpListener::bind(("127.0.0.1",port)) {
-            Ok(l)=>{ l.set_nonblocking(true)?; let (sh,st)=(shared.clone(),stop.clone()); thread::spawn(move||serve_rigctl(l,sh,st)); println!("Hamlib (rigctld) server: 127.0.0.1:{port} (frequency and mode; no PTT)"); Some(port) },
+            Ok(l)=>{ l.set_nonblocking(true)?; let (sh,st)=(shared.clone(),stop.clone()); thread::spawn(move||serve_rigctl(l,sh,st)); println!("Hamlib (rigctld) server: 127.0.0.1:{port} (frequency, mode; PTT only with the BierWave TX sound link)"); Some(port) },
             Err(e)=>{ eprintln!("WARNING: Hamlib port {port} unavailable ({e}); continuing without it"); None },
         },
         None=>None,
