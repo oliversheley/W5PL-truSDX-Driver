@@ -432,11 +432,15 @@ final class Engine {
     var rxVolume: Int { didSet { save() } }
 
     // Session state
-    /// The expert Tuner tab takes the radio while it is open and hands it back when another tab is chosen.
+    /// The expert Tuner tab takes the radio and keeps it, frequency and mode, while you look at the Logbook, Map,
+    /// Tools or Settings. Only Operate (WSJT-X) hands it back: WSJT-X transmits on its own dial in USB, so the radio
+    /// must be back there, in USB, before WSJT-X may key it.
     var tab: Tab = .operate {
         didSet {
             guard tab != oldValue else { return }
-            if tab == .tuner { tuner.enter() } else if oldValue == .tuner { tuner.exit() }
+            if tab == .tuner { tuner.enter() }
+            else if tab == .operate { tuner.exit() }
+            else if oldValue == .tuner { tuner.leaveTab() }
         }
     }
     @ObservationIgnored let tuner = Tuner()

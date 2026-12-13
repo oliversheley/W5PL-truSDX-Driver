@@ -427,7 +427,7 @@ struct TopBar: View {
             firmwarePill
             if e.tuner.active && e.running {
                 if e.tuner.voiceArmed { Pill(text: e.tuner.onAir ? "ON AIR" : "Voice armed", color: e.tuner.onAir ? Theme.red : Theme.amber).help("Push-to-talk from the Tuner tab; WSJT-X is locked out") }
-                else { Pill(text: "RX only", color: Theme.amber).help("The Tuner tab has the radio: transmit is locked until you leave it") }
+                else { Pill(text: "RX only", color: Theme.amber).help("The Tuner has the radio: transmit is locked and the frequency stays put until you open Operate") }
             }
             station
             Button { e.running ? e.stop() : e.start() } label: {

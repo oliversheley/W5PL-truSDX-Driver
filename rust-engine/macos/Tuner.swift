@@ -5,8 +5,8 @@ import AVFoundation
 // MARK: - Tuner (expert receive): manual tuning, modes, band sweep and scanner
 //
 // While the Tuner tab is open it owns the radio: the engine refuses to transmit, WSJT-X gets no audio and no dial
-// changes (so it decodes and spots nothing wrong), and Hamlib cannot tune. Leaving the tab sets USB again and
-// tunes back to where WSJT-X was. The radio sends only ~3.9 kHz of audio, so a whole-band picture is built by
+// changes (so it decodes and spots nothing wrong), and Hamlib cannot tune. Other tabs (Logbook, Map, Tools,
+// Settings) leave the radio where it is; opening Operate sets USB again and tunes back to where WSJT-X was. The radio sends only ~3.9 kHz of audio, so a whole-band picture is built by
 // sweeping: tune, wait for the audio to settle, take a spectrum, move on.
 
 struct TunerMemory: Codable, Identifiable, Hashable {
@@ -157,6 +157,16 @@ final class Tuner {
             e.applyFieldMode()
             e.note("Tuner has the radio: transmit locked, WSJT-X paused", .app)
         }
+    }
+
+    /// Another tab than Operate opened: the radio stays where it is (frequency and mode), still receive only.
+    /// Voice is disarmed (its push-to-talk lives on this tab) and a scan or sweep stops, so nothing retunes or
+    /// transmits while you're looking elsewhere.
+    func leaveTab() {
+        guard let e = e, active else { return }
+        disarmVoice()
+        stopAll()
+        if e.running { e.note("Tuner keeps the radio on \(Tuner.mhz(e.dial)) MHz \(e.status?.radioMode ?? ""); open Operate to hand it back to WSJT-X", .app) }
     }
 
     func exit() {
@@ -635,10 +645,10 @@ struct TunerTab: View {
             Image(systemName: "dial.medium").foregroundStyle(Theme.amber)
             if e.running && t.voiceArmed {
                 Text("Tuner has the radio, voice armed.").fontWeight(.semibold)
-                + Text(" Only push-to-talk can transmit, inside your phone privileges. WSJT-X stays locked out; another tab disarms voice, sets USB and tunes back.")
+                + Text(" Only push-to-talk can transmit, inside your phone privileges. WSJT-X stays locked out. Other tabs disarm voice and keep the frequency; Operate sets USB and tunes back to \(Tuner.mhz(t.savedHz ?? e.dial)) MHz for WSJT-X.")
             } else if e.running {
                 Text("Tuner has the radio.").fontWeight(.semibold)
-                + Text(" Transmit is locked and WSJT-X gets no audio. Its frequency is saved (\(Tuner.mhz(t.savedHz ?? e.dial)) MHz); another tab sets USB and tunes back.")
+                + Text(" Transmit is locked and WSJT-X gets no audio. Logbook, Map, Tools and Settings keep this frequency; Operate sets USB and tunes back to WSJT-X's \(Tuner.mhz(t.savedHz ?? e.dial)) MHz.")
             } else {
                 Text("Start the engine to tune the radio from here.").fontWeight(.semibold)
             }
