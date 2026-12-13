@@ -66,7 +66,7 @@ Remaining gates: full byte-level nG qualification, actual WSJT-X reception, hard
 ## macOS app (SwiftUI, macOS 14+)
 
     bash macos/build.sh
-    open build/BierWave.app
+    open build/app.noindex/BierWave.app
 
 Tabs: **Operate** (frequency, band and mode presets, transmit with HALT TX, audio meters and monitor; spectrum /
 waterfall / combined scope; Decode, Messages and Band Activity with a detail card to call, log or copy),
