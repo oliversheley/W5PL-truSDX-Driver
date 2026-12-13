@@ -109,18 +109,33 @@ struct Shared {
 
 struct Wire { streaming:bool, need_marker:bool, cmd:Vec<u8>, out:VecDeque<u8>, hz:u64, mode:u8 }
 
-pub struct KiwiRadio { cfg:KiwiConfig, shared:Arc<Mutex<Shared>>, stop:Arc<AtomicBool>, wire:Wire, thread:Option<thread::JoinHandle<()>>, report:Option<Arc<Mutex<Option<String>>>> }
+pub struct KiwiRadio { cfg:KiwiConfig, shared:Arc<Mutex<Shared>>, stop:Arc<AtomicBool>, wire:Wire, thread:Option<thread::JoinHandle<()>>, report:Option<Arc<Mutex<Option<String>>>>,
+    ts:u64, wf_thread:Option<thread::JoinHandle<()>> }
+
+/// The Kiwi's wide waterfall, shown on the Tuner tab: what the app asks for (zoom 0-14 and centre in kHz; None
+/// closes it) and the rows that arrive. It rides on the audio session (same timestamp, as the Kiwi's own web page
+/// does), so it is the same listener, not another slot; a Kiwi that refuses it is not asked again until the app
+/// asks afresh (a new generation).
+#[derive(Default)]
+pub struct WfState { pub want:Option<(u8,f64)>, pub rows:VecDeque<WfRow>, pub error:Option<String>, pub generation:u64 }
+/// One waterfall line: the frequency of its first bin, the span it covers, and 1024 levels (dBm + 255).
+#[derive(Clone,Debug,PartialEq)]
+pub struct WfRow { pub start_hz:f64, pub span_hz:f64, pub bins:Vec<u8> }
+pub const WF_BINS:f64=1024.0;
+pub const WF_MAX_ZOOM:i32=14;
+const WF_ROWS_KEPT:usize=8;
 
 impl KiwiRadio {
     /// Connect and wait (up to 15 s) until the Kiwi starts sending audio, so a refusal shows at once.
     pub fn connect(cfg:KiwiConfig,hz:u64)->Result<Self,String> {
         let shared=Arc::new(Mutex::new(Shared::default()));
         let stop=Arc::new(AtomicBool::new(false));
-        let ws=open(&cfg)?;
+        let ts=SystemTime::now().duration_since(UNIX_EPOCH).map_or(0,|d|d.as_secs());
+        let ws=open(&cfg,ts,"SND")?;
         let (sh,st,c)=(shared.clone(),stop.clone(),cfg.clone());
         let first=tune_command(hz,2);
         let thread=thread::spawn(move||session(ws,&c,&first,&sh,&st));
-        let mut r=Self{cfg,shared,stop,wire:Wire{streaming:false,need_marker:false,cmd:Vec::new(),out:VecDeque::new(),hz,mode:2},thread:Some(thread),report:None};
+        let mut r=Self{cfg,shared,stop,wire:Wire{streaming:false,need_marker:false,cmd:Vec::new(),out:VecDeque::new(),hz,mode:2},thread:Some(thread),report:None,ts,wf_thread:None};
         let t=Instant::now();
         loop {
             { let s=r.shared.lock().unwrap();
@@ -142,7 +157,16 @@ impl KiwiRadio {
     /// supervisor doesn't reconnect.
     pub fn report_end_to(&mut self,slot:Arc<Mutex<Option<String>>>) { self.report=Some(slot); }
     pub fn rssi(&self)->Option<f64> { self.shared.lock().unwrap().rssi }
-    fn close(&mut self) { self.stop.store(true,Ordering::Relaxed); if let Some(h)=self.thread.take() { let _=h.join(); } }
+    /// Serve the wide waterfall into `wf` for as long as this session lasts (only while the app asks for it).
+    pub fn attach_waterfall(&mut self,wf:Arc<Mutex<WfState>>) {
+        let (cfg,ts,stop)=(self.cfg.clone(),self.ts,self.stop.clone());
+        self.wf_thread=Some(thread::spawn(move||wf_manager(&cfg,ts,&wf,&stop)));
+    }
+    fn close(&mut self) {
+        self.stop.store(true,Ordering::Relaxed);
+        if let Some(h)=self.thread.take() { let _=h.join(); }
+        if let Some(h)=self.wf_thread.take() { let _=h.join(); }
+    }
 
     fn reply(&mut self,r:&[u8]) {
         let w=&mut self.wire;
@@ -213,7 +237,7 @@ impl Read for KiwiRadio {
     }
 }
 
-fn open(cfg:&KiwiConfig)->Result<WebSocket<TcpStream>,String> {
+fn open(cfg:&KiwiConfig,ts:u64,kind:&str)->Result<WebSocket<TcpStream>,String> {
     let addr=(cfg.host.as_str(),cfg.port).to_socket_addrs().map_err(|e|format!("{}: {e}",cfg.label()))?
         .next().ok_or_else(||format!("{}: address not found",cfg.label()))?;
     let tcp=TcpStream::connect_timeout(&addr,Duration::from_secs(10)).map_err(|e| if e.kind()==io::ErrorKind::ConnectionRefused {
@@ -221,11 +245,85 @@ fn open(cfg:&KiwiConfig)->Result<WebSocket<TcpStream>,String> {
     } else { format!("{}: {e}",cfg.label()) })?;
     tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
     tcp.set_nodelay(true).ok();
-    let ts=SystemTime::now().duration_since(UNIX_EPOCH).map_or(0,|d|d.as_secs());
-    let url=format!("ws://{}:{}/{ts}/SND",cfg.host,cfg.port);
+    let url=format!("ws://{}:{}/{ts}/{kind}",cfg.host,cfg.port);
     let (ws,_)=client(url.as_str(),tcp).map_err(|e|format!("{}: not a KiwiSDR or not reachable ({e})",cfg.label()))?;
     ws.get_ref().set_read_timeout(Some(Duration::from_millis(200))).ok();
     Ok(ws)
+}
+
+/// Opens the waterfall when the app wants it and closes it when it doesn't. After a refusal or a lost connection it
+/// waits until the app asks again (a new request), so a Kiwi is never hammered.
+fn wf_manager(cfg:&KiwiConfig,ts:u64,wf:&Mutex<WfState>,stop:&AtomicBool) {
+    let mut blocked_gen:Option<u64>=None;
+    while !stop.load(Ordering::Relaxed) {
+        let (want,generation)={ let w=wf.lock().unwrap(); (w.want,w.generation) };
+        if want.is_none() || blocked_gen==Some(generation) { thread::sleep(Duration::from_millis(200)); continue; }
+        let result=open(cfg,ts,"W/F").and_then(|ws|wf_session(ws,cfg,wf,stop));
+        if let Err(e)=result {
+            eprintln!("KiwiSDR waterfall: {e}");
+            let mut w=wf.lock().unwrap(); w.error=Some(e); blocked_gen=Some(w.generation);
+        }
+    }
+}
+
+/// Decodes one binary waterfall frame ("W/F", a skipped byte, x_bin, flags|zoom and sequence as little-endian
+/// u32s, then 8-bit levels) into a row, given the Kiwi's bandwidth.
+pub fn wf_row(data:&[u8],bandwidth_hz:f64)->Option<WfRow> {
+    if data.len()<4+12+16 || &data[..3]!=b"W/F" { return None; }
+    let body=&data[4..];
+    let x_bin=u32::from_le_bytes(body[0..4].try_into().ok()?);
+    let zoom=(u32::from_le_bytes(body[4..8].try_into().ok()?) & 0xFFFF) as i32;
+    if !(0..=WF_MAX_ZOOM).contains(&zoom) { return None; }
+    let per_bin=bandwidth_hz/(WF_BINS*f64::from(1u32<<WF_MAX_ZOOM));
+    Some(WfRow{ start_hz:f64::from(x_bin)*per_bin, span_hz:bandwidth_hz/f64::from(1u32<<zoom), bins:body[12..].to_vec() })
+}
+
+fn wf_session(mut ws:WebSocket<TcpStream>,cfg:&KiwiConfig,wf:&Mutex<WfState>,stop:&AtomicBool)->Result<(),String> {
+    let send=|ws:&mut WebSocket<TcpStream>,c:&str|ws.send(Message::text(c.to_string())).map_err(|e|format!("connection lost: {e}"));
+    send(&mut ws,&format!("SET auth t=kiwi p={}",cfg.password))?;
+    let opened=Instant::now();
+    let mut bandwidth=30e6;
+    let mut sent:Option<(u8,f64)>=None;
+    let mut configured=false;
+    let mut last_keepalive=Instant::now();
+    let mut last_row=Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) { let _=ws.close(None); return Ok(()); }
+        let want=wf.lock().unwrap().want;
+        let Some(w)=want else { let _=ws.close(None); return Ok(()); };
+        // Set up once the Kiwi has had a moment to answer the login.
+        if !configured && opened.elapsed()>Duration::from_millis(1000) {
+            for c in ["SET maxdb=0 mindb=-100","SET wf_speed=3","SET wf_comp=0",&format!("SET ident_user={}",cfg.ident),"SET keepalive"] { send(&mut ws,c)?; }
+            configured=true; last_row=Instant::now();
+        }
+        if configured && sent!=Some(w) {
+            send(&mut ws,&format!("SET zoom={} cf={:.3}",w.0.min(WF_MAX_ZOOM as u8),w.1))?;
+            sent=Some(w);
+        }
+        if configured && last_keepalive.elapsed()>=Duration::from_secs(1) { send(&mut ws,"SET keepalive")?; last_keepalive=Instant::now(); }
+        if configured && last_row.elapsed()>Duration::from_secs(15) { return Err("the KiwiSDR sent no waterfall".into()); }
+        let msg=match ws.read() {
+            Ok(m)=>m,
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)=>continue,
+            Err(e)=>return Err(format!("connection lost: {e}")),
+        };
+        let data:Vec<u8>=match msg { Message::Binary(b)=>b.to_vec(), Message::Text(t)=>t.as_bytes().to_vec(), Message::Close(_)=>return Err("the KiwiSDR closed the waterfall".into()), _=>continue };
+        if data.len()<3 { continue; }
+        if &data[..3]==b"MSG" {
+            let text=String::from_utf8_lossy(data.get(4..).unwrap_or(&[])).to_string();
+            for pair in text.split_whitespace() {
+                let (name,value)=pair.split_once('=').unwrap_or((pair,""));
+                if let Some(why)=kiwi_message(name,value) { let _=ws.close(None); return Err(why.replace("listener slots","waterfall slots")); }
+                if name=="bandwidth" { if let Ok(b)=value.parse::<f64>() { if b>1e6 { bandwidth=b; } } }
+            }
+        } else if let Some(row)=wf_row(&data,bandwidth) {
+            last_row=Instant::now();
+            let mut st=wf.lock().unwrap();
+            st.error=None;
+            st.rows.push_back(row);
+            while st.rows.len()>WF_ROWS_KEPT { st.rows.pop_front(); }
+        }
+    }
 }
 
 /// The Kiwi side: authenticate, set up the receiver once the Kiwi says its sample rate, then pass audio through,
@@ -312,6 +410,64 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use tungstenite::accept;
+    #[test] fn waterfall_session_against_a_fake_kiwi() {
+        let l=TcpListener::bind("127.0.0.1:0").unwrap(); let port=l.local_addr().unwrap().port();
+        let server=thread::spawn(move||{
+            let (tcp,_)=l.accept().unwrap();
+            let mut path=String::new();
+            let mut ws=tungstenite::accept_hdr(tcp,|req:&tungstenite::handshake::server::Request,resp|{ path=req.uri().path().to_string(); Ok(resp) }).unwrap();
+            ws.send(Message::binary(b"MSG\0bandwidth=30000000 wf_setup".to_vec())).unwrap();
+            ws.get_ref().set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            let mut cmds=Vec::new(); let t=Instant::now();
+            while t.elapsed()<Duration::from_secs(6) {
+                match ws.read() {
+                    Ok(Message::Text(c))=>{
+                        let c=c.to_string();
+                        if c.starts_with("SET zoom=") {
+                            let per_bin=30e6/(WF_BINS*16384.0);
+                            let mut f=b"W/F\0".to_vec();
+                            f.extend(((7_000_000.0/per_bin) as u32).to_le_bytes()); f.extend(7u32.to_le_bytes()); f.extend(1u32.to_le_bytes());
+                            f.extend([100u8;1024]);
+                            ws.send(Message::binary(f)).unwrap();
+                        }
+                        cmds.push(c);
+                    },
+                    Ok(Message::Close(_))=>break,
+                    Ok(_)=>{},
+                    Err(tungstenite::Error::Io(e)) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)=>{},
+                    Err(_)=>break,
+                }
+            }
+            (path,cmds)
+        });
+        let cfg=KiwiConfig::parse(&format!("127.0.0.1:{port}"),"KB0NDD","").unwrap();
+        let wf=Arc::new(Mutex::new(WfState{want:Some((7,7100.0)),..Default::default()}));
+        let stop=Arc::new(AtomicBool::new(false));
+        let (w2,s2,c2)=(wf.clone(),stop.clone(),cfg.clone());
+        let mgr=thread::spawn(move||wf_manager(&c2,1234,&w2,&s2));
+        let t=Instant::now(); while t.elapsed()<Duration::from_secs(5) && wf.lock().unwrap().rows.is_empty() { thread::sleep(Duration::from_millis(20)); }
+        let row=wf.lock().unwrap().rows.front().cloned().expect("a waterfall row");
+        assert!((row.start_hz-7_000_000.0).abs()<3.0 && (row.span_hz-30e6/128.0).abs()<0.01);
+        wf.lock().unwrap().want=None;                      // the app leaves the Tuner: the waterfall closes
+        let (path,cmds)=server.join().unwrap();
+        stop.store(true,Ordering::Relaxed); mgr.join().unwrap();
+        assert_eq!(path,"/1234/W/F","same session timestamp as the audio");
+        assert!(cmds.iter().any(|c|c=="SET zoom=7 cf=7100.000"),"{cmds:?}");
+        assert!(cmds.iter().any(|c|c=="SET wf_comp=0") && cmds.iter().any(|c|c.starts_with("SET auth t=kiwi")));
+    }
+    #[test] fn waterfall_frame_decodes_to_frequency_span_and_levels() {
+        // Zoom 6 (30 MHz / 64 = 468.75 kHz) starting at 14.0 MHz.
+        let per_bin=30e6/(WF_BINS*16384.0);
+        let x_bin=(14_000_000.0/per_bin).round() as u32;
+        let mut f=b"W/F\0".to_vec();
+        f.extend(x_bin.to_le_bytes()); f.extend((6u32 | 0x1_0000).to_le_bytes()); f.extend(7u32.to_le_bytes());
+        f.extend((0..1024).map(|i|(i%256) as u8));
+        let r=wf_row(&f,30e6).unwrap();
+        assert!((r.start_hz-14_000_000.0).abs()<2.0,"{}",r.start_hz);
+        assert!((r.span_hz-468_750.0).abs()<0.01);
+        assert_eq!(r.bins.len(),1024); assert_eq!(r.bins[300],44);
+        assert!(wf_row(b"SND....",30e6).is_none());
+    }
 
     #[test] fn addresses_and_idents() {
         let c=KiwiConfig::parse("http://kiwi.example.net:8074/?f=14074usb","KB0NDD","").unwrap();

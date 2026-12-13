@@ -10,6 +10,7 @@ struct EngineStatus: Decodable {
     var simulated: Bool
     var kiwi: String?
     var kiwiError: String?
+    var wfError: String?
     // Packet modem / KISS TNC (engine 0.7)
     var kissPort: Int?
     var kissClients: Int?
@@ -677,6 +678,7 @@ final class Engine {
         guard running, useKiwi, let k = kiwi, k.address == kiwiSelected else { return }
         send(k.password.isEmpty ? "KIWI \(k.address)" : "KIWI \(k.address) \(k.password)")
         note("Switching to KiwiSDR \(k.name)", .app)
+        tuner.wide.clear()
     }
     func removeKiwi(_ k: KiwiSite) { kiwis.removeAll { $0.address == k.address }; if kiwiSelected == k.address { kiwiSelected = kiwis.first?.address ?? "" } }
     var engineURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bierwave-engine") }
@@ -957,6 +959,7 @@ final class Engine {
                     phase = .running; exitNote = s.kiwi.map { "Running · KiwiSDR \($0)" } ?? (s.simulated ? "Running · simulated radio" : "Running · physical radio")
                     applyMonitor(); applyFieldMode(); checkClock(); desk.engineStarted()
                     if soundLink.running { send("DATA on") } else if soundLinkOn { applySoundLink() }   // remembered from last time
+                    if tuner.active && useKiwi { tuner.wideFit() }
                 }
             } else { note(line, .warning) }
         } else if line.hasPrefix("TRUSDX_AUDIO ") {
@@ -969,6 +972,10 @@ final class Engine {
                     if sec != soundLinkSeconds { soundLinkSeconds = sec }
                 }
                 desk.audio(bytes)
+            }
+        } else if line.hasPrefix("TRUSDX_WF ") {
+            if let m = decode(WfMsg.self, line, "TRUSDX_WF "), let d = Data(base64Encoded: m.bins), tuner.active {
+                tuner.wide.add(start: m.start, span: m.span, bins: [UInt8](d), palette: Engine.palettes[max(0, min(palette, Engine.palettes.count - 1))])
             }
         } else if line.hasPrefix("TRUSDX_CW ") {
             if let m = decode(CwMsg.self, line, "TRUSDX_CW ") { desk.cw(m) }
@@ -1107,7 +1114,7 @@ final class Engine {
         [(0, 0, 0), (1, 1, 1)],
         [(0.02, 0.03, 0.14), (0.04, 0.10, 0.42), (0.05, 0.30, 0.85), (0.10, 0.78, 0.95), (0.35, 0.95, 0.40), (1.0, 0.92, 0.20), (1.0, 0.42, 0.10), (1, 1, 1)],
     ]
-    private static let palettes: [[(UInt8, UInt8, UInt8)]] = paletteStops.map { stops in
+    static let palettes: [[(UInt8, UInt8, UInt8)]] = paletteStops.map { stops in
         (0..<256).map { i in
             let t = Double(i) / 255 * Double(stops.count - 1)
             let k = min(Int(t), stops.count - 2); let f = t - Double(k)

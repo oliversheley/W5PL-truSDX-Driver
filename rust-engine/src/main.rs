@@ -2,7 +2,7 @@
 use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}}, thread, time::{Duration,Instant}};
 use std::collections::VecDeque;
 use std::net::{SocketAddr,UdpSocket};
-use bierwave_engine::{cw::CwDecoder,packet,kiwi::{KiwiConfig,KiwiRadio},capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
+use bierwave_engine::{cw::CwDecoder,packet,kiwi::{self,KiwiConfig,KiwiRadio},capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
     safety::{Safety,RadioState,Fault},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,sntp,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ,phone_allowed},
     health::{self,Firmware,ToneMeter,DriftTracker},rigctl,ports};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
@@ -83,6 +83,8 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
     no_fw_check:bool,
     /// KiwiSDR source: a Kiwi to switch to (app command KIWI), the one connected now, why the last one ended (full,
     /// down...), the callsign we identify as, and the dial to resume on across a reconnect or switch.
+    /// The Kiwi's wide waterfall for the Tuner (asked for with the WF command; rows go to the app).
+    kiwi_wf:Arc<Mutex<kiwi::WfState>>,
     kiwi_next:Option<KiwiConfig>, kiwi_now:Option<String>, kiwi_error:Option<String>, kiwi_ident:String, resume_hz:Option<u64>,
     /// Packet modem (KISS TNC): the demodulator, frames heard for KISS clients, frames from clients to send, the
     /// TNC parameters they set, and counts.
@@ -120,7 +122,7 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
 impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
-    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,cw:None,no_fw_check:false,kiwi_next:None,kiwi_now:None,kiwi_error:None,kiwi_ident:String::new(),resume_hz:None,packet:None,kiss_out:Vec::new(),kiss_tx:VecDeque::new(),kiss:KissParams::default(),kiss_clients:0,packet_tx:0,packet_dropped:0,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
+    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,cw:None,no_fw_check:false,kiwi_wf:Arc::new(Mutex::new(kiwi::WfState::default())),kiwi_next:None,kiwi_now:None,kiwi_error:None,kiwi_ident:String::new(),resume_hz:None,packet:None,kiss_out:Vec::new(),kiss_tx:VecDeque::new(),kiss:KissParams::default(),kiss_clients:0,packet_tx:0,packet_dropped:0,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
         cat_out:Vec::new(),radio_mode:None,mode_unconfirmed:false,tuner:false,mode_touched:false,rate_restart:false,rx_restarts:0,firmware:Firmware::Unknown,radio_up:None,tune_target:None,drift:DriftTracker::new(),port_name:None,driver_warning:None,volume:None,agc:None,rigctl_clients:0,fa_pending:0,fw_samples:0,fw_secs:0.0,port_serial:None,trust_ng:None,fw_trusted:false} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
@@ -1109,7 +1111,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         "\"firmware\":{},\"firmware_tx_block\":{},\"rx_restarts\":{},\"radio_up_s\":{},\"warming_up\":{},\"drift_hz_min\":{},\"drift_n\":{},",
         "\"tx_pitch_hz\":{},\"tx_pitch_max_hz\":{},\"tx_clip_pct\":{},\"tx_warnings\":{},\"radio_refused\":{},",
         "\"port\":{},\"driver_warning\":{},\"volume\":{},\"agc\":{},\"rigctld_port\":{},\"rigctld_clients\":{},",
-        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{},\"phone\":{},\"phone_keyed\":{},\"phone_block\":{},\"port_serial\":{},\"fw_trusted\":{},\"data_link\":{},\"data_keyed\":{},\"kiwi_error\":{},\"kiss_port\":{},\"kiss_clients\":{},\"packet_rx\":{},\"packet_tx\":{},\"packet_dropped\":{},\"packet_busy\":{}}}"),
+        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{},\"phone\":{},\"phone_keyed\":{},\"phone_block\":{},\"port_serial\":{},\"fw_trusted\":{},\"data_link\":{},\"data_keyed\":{},\"kiwi_error\":{},\"kiss_port\":{},\"kiss_clients\":{},\"packet_rx\":{},\"packet_tx\":{},\"packet_dropped\":{},\"packet_busy\":{},\"wf_error\":{}}}"),
         uptime.as_secs_f64(),m.simulate,json_opt(rx.kiwi_now.clone().or_else(||if rx.kiwi_error.is_some() {None} else {m.kiwi.clone()}).as_deref().map(json_str)),m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
         rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,
         json_str(&policy),m.max_tx,json_str(&format!("{:?}",rx.tx.safety.state)),rx.tx.keyed,json_opt(rx.tx.safety.last_fault.map(|f|json_str(&format!("{f:?}")))),
@@ -1129,7 +1131,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         json_opt(m.rigctld),rx.rigctl_clients,
         json_opt(rx.radio_mode.map(|c|json_str(mode_name(c)))),rx.mode_unconfirmed,rx.tuner,
         rx.tx.phone,rx.tx.phone_req && rx.tx.keyed,json_opt(phone_allowed(rx.tx.policy,rx.radio_hz,rx.radio_mode).err().map(|e|json_str(&e))),
-        json_opt(rx.port_serial.as_deref().map(json_str)),rx.fw_trusted,rx.tx.data_link,rx.tx.data_req && rx.tx.keyed,json_opt(rx.kiwi_error.as_deref().map(json_str)),json_opt(m.kiss),rx.kiss_clients,rx.packet.as_ref().map_or(0,|d|d.frames),rx.packet_tx,rx.packet_dropped,rx.packet.as_ref().is_some_and(packet::Demod::busy))
+        json_opt(rx.port_serial.as_deref().map(json_str)),rx.fw_trusted,rx.tx.data_link,rx.tx.data_req && rx.tx.keyed,json_opt(rx.kiwi_error.as_deref().map(json_str)),json_opt(m.kiss),rx.kiss_clients,rx.packet.as_ref().map_or(0,|d|d.frames),rx.packet_tx,rx.packet_dropped,rx.packet.as_ref().is_some_and(packet::Demod::busy),json_opt(rx.kiwi_wf.lock().unwrap().error.as_deref().map(json_str)))
 }
 /// The WSJT-X instance last heard on UDP: where to send replies, its id, and when it was heard.
 type WsjtxPeer=(SocketAddr,String,Instant);
@@ -1273,6 +1275,24 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
             }
         },
         "TXAUDIO"=>app_audio(shared,rest,true),
+        // WF <zoom 0-14> <centre Hz> | WF off: the Kiwi's wide waterfall for the Tuner (KiwiSDR source only).
+        "WF"=>{
+            let rx=shared.lock().unwrap();
+            if !rx.no_fw_check { return ack(cmd,false,"the wide waterfall needs a KiwiSDR source"); }
+            let mut wf=rx.kiwi_wf.lock().unwrap();
+            let a:Vec<&str>=rest.split_whitespace().collect();
+            match a.as_slice() {
+                ["off"]=>{ wf.want=None; wf.rows.clear(); ack(cmd,true,"waterfall off") },
+                [z,hz]=>match (z.parse::<u8>(),hz.parse::<f64>()) {
+                    (Ok(z),Ok(hz)) if z<=kiwi::WF_MAX_ZOOM as u8 && (0.0..=32e6).contains(&hz)=>{
+                        if wf.want.is_none() { wf.generation+=1; wf.error=None; }
+                        wf.want=Some((z,hz/1000.0)); String::new()
+                    },
+                    _=>ack(cmd,false,"expected WF <zoom 0-14> <centre Hz> or WF off"),
+                },
+                _=>ack(cmd,false,"expected WF <zoom 0-14> <centre Hz> or WF off"),
+            }
+        },
         // KIWI host[:port] [password]: switch the KiwiSDR source live (ports and clients stay connected).
         "KIWI"=>{
             let mut rx=shared.lock().unwrap();
@@ -1280,7 +1300,7 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
             let mut parts=rest.trim().splitn(2,' ');
             let spec=parts.next().unwrap_or("");
             match KiwiConfig::parse(spec,&rx.kiwi_ident.clone(),parts.next().unwrap_or("").trim()) {
-                Ok(k)=>{ let l=k.label(); rx.kiwi_next=Some(k); ack(cmd,true,&format!("switching to KiwiSDR {l}")) },
+                Ok(k)=>{ let l=k.label(); rx.kiwi_next=Some(k); rx.kiwi_wf.lock().unwrap().error=None; ack(cmd,true,&format!("switching to KiwiSDR {l}")) },
                 Err(e)=>ack(cmd,false,&e),
             }
         },
@@ -1439,6 +1459,8 @@ fn run(o:Options)->Result<()> {
                     match KiwiRadio::connect(current.clone(),hz) {
                         Ok(mut r)=>{
                             r.report_end_to(ended.clone());
+                            let wf=dial.lock().unwrap().kiwi_wf.clone();
+                            r.attach_waterfall(wf);
                             let mut rx=dial.lock().unwrap(); rx.kiwi_now=Some(current.label()); rx.kiwi_error=None;
                             worked=true; retries=0;
                             return Ok(r);
@@ -1528,6 +1550,8 @@ fn run(o:Options)->Result<()> {
               if app {
                   if let Some((seq,bins))=rx.spectrum.as_ref().filter(|(n,_)|*n!=sent) { sent = *seq; lines.push(format!("TRUSDX_SPECTRUM {}",spectrum::hex(bins))); }
                   if let Some(m)=rx.monitor.as_mut().filter(|m|!m.is_empty()) { lines.push(format!("TRUSDX_AUDIO {}",base64(m))); m.clear(); }
+                  { let mut wf=rx.kiwi_wf.lock().unwrap();
+                    for r in wf.rows.drain(..) { lines.push(format!("TRUSDX_WF {{\"start\":{:.1},\"span\":{:.1},\"bins\":\"{}\"}}",r.start_hz,r.span_hz,base64(&r.bins))); } }
                   if let Some(d)=rx.cw.as_mut() { let text=d.take_text(); if !text.is_empty() || tick.is_multiple_of(10) { lines.push(cw_json(d,&text)); } }
               }
               if tick.is_multiple_of(10) { lines.push(if app { format!("TRUSDX_STATUS {}",status_json(&rx,&meta,started.elapsed())) } else { status_text(&rx) }); }
@@ -2354,8 +2378,16 @@ mod tx_end_to_end {
         let shared=Mutex::new(Rx::with_tx(None,Duration::from_secs(150)));
         let peer=Mutex::new(None);
         assert!(app_command("KIWI sdr.example.org:8074",&shared,None,&peer).contains("\"ok\":false"),"only for a Kiwi source");
+        assert!(app_command("WF 6 14175000",&shared,None,&peer).contains("\"ok\":false"),"waterfall only for a Kiwi");
         { let mut rx=shared.lock().unwrap(); rx.no_fw_check=true; rx.kiwi_ident="KB0NDD".into(); }
         assert!(app_command("KIWI sdr.example.org:8074",&shared,None,&peer).contains("\"ok\":true"));
+        // The wide waterfall: asked for, re-aimed without a new request, and closed.
+        assert!(app_command("WF 6 14175000",&shared,None,&peer).is_empty());
+        { let rx=shared.lock().unwrap(); let wf=rx.kiwi_wf.lock().unwrap(); assert_eq!((wf.want,wf.generation),(Some((6,14175.0)),1)); }
+        app_command("WF 8 14074000",&shared,None,&peer);
+        { let rx=shared.lock().unwrap(); let wf=rx.kiwi_wf.lock().unwrap(); assert_eq!((wf.want,wf.generation),(Some((8,14074.0)),1)); }
+        assert!(app_command("WF off",&shared,None,&peer).contains("\"ok\":true"));
+        assert!(app_command("WF 15 1",&shared,None,&peer).contains("\"ok\":false"));
         let next=shared.lock().unwrap().kiwi_next.clone().unwrap();
         assert_eq!((next.label(),next.ident),("sdr.example.org:8074".to_string(),"KB0NDD".to_string()));
         // Not connected (switching): Hamlib tuning is remembered for the next Kiwi, and read back.
