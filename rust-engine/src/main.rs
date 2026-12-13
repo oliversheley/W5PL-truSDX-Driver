@@ -676,7 +676,7 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
             rx.tx.safety.key_write_completed();
             rx.tx.keyed=true; rx.tx.transmissions+=1; rx.tx.tone=ToneMeter::new(); rx.tx.radio_refused=None; rx.tx.voice_over=phone;
             if phone { rx.tx.voice_at=Some(Instant::now()); eprintln!("Voice: transmitting at {} Hz {}",rx.radio_hz.unwrap_or(0),mode_name(rx.radio_mode.unwrap_or(0))); }
-            if data { rx.tx.voice_at=Some(Instant::now()); eprintln!("Data (Hamlib PTT, BierWave TX audio): transmitting at {} Hz",rx.radio_hz.unwrap_or(0)); }
+            if data { rx.tx.voice_at=Some(Instant::now()); eprintln!("Data over (packet modem or Hamlib PTT): transmitting at {} Hz",rx.radio_hz.unwrap_or(0)); }
             let streaming=rx.streaming; rx.set_streaming(streaming);   // drop queued receive audio: none while keyed
             return (bytes,Some(TxEvent::Keyed));
         }
