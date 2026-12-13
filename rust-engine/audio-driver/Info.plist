@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>English</string>
+	<key>CFBundleExecutable</key><string>BierWaveAudio</string>
+	<key>CFBundleIdentifier</key><string>io.github.oliversheley.bierwave.audio</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>BierWave Audio</string>
+	<key>CFBundlePackageType</key><string>BNDL</string>
+	<key>CFBundleShortVersionString</key><string>0.1.0</string>
+	<key>CFBundleSignature</key><string>????</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>CFPlugInDynamicRegistration</key><string>NO</string>
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>86F2BAB9-2079-4D33-B9B3-F611AD64A00B</key><string>BierWave_Create</string>
+	</dict>
+	<key>CFPlugInTypes</key>
+	<dict>
+		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+		<array><string>86F2BAB9-2079-4D33-B9B3-F611AD64A00B</string></array>
+	</dict>
+	<key>LSMinimumSystemVersion</key><string>13.0</string>
+</dict>
+</plist>
