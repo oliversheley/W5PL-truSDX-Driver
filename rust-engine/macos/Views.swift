@@ -1955,7 +1955,7 @@ struct SettingsTab: View {
                             Spacer()
                             Text(e.driverInstalled ? "Driver installed" : "Driver not installed").foregroundStyle(e.driverInstalled ? Theme.green : Theme.amber).font(.system(size: 11))
                         }
-                        if !e.soundLinkNote.isEmpty { note(e.soundLinkNote) }
+                        if !e.soundLinkNote.isEmpty { note(e.soundLinkOn ? "\(e.soundLinkNote) · \(e.soundLinkSeconds) s of receive audio delivered" : e.soundLinkNote) }
                         note("In the program: input BierWave RX, output BierWave TX, rig Hamlib NET rigctl at 127.0.0.1:\(e.status?.rigctldPort ?? 4532), PTT by CAT. Transmit gets the same checks as WSJT-X. Not available on a KiwiSDR.")
                     }
                     Panel(title: "Reference data (offline)", icon: "externaldrive", iconColor: Theme.cyan) {

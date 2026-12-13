@@ -508,6 +508,8 @@ final class Engine {
     var soundLinkOn = false { didSet { if soundLinkOn != oldValue { applySoundLink() } } }
     var soundLinkNote = ""
     var soundLinkLevel: Float = 0
+    /// Seconds of receive audio delivered into BierWave RX since the link started.
+    var soundLinkSeconds = 0
     var driverInstalled = SoundLink.installed
     /// Manual logging, lookups, recording, transcription and CW (Station.swift). Observable on its own.
     @ObservationIgnored let desk = LogDesk()
@@ -936,7 +938,11 @@ final class Engine {
             if let data = Data(base64Encoded: String(line.dropFirst(13))) {
                 let bytes = [UInt8](data)
                 if monitorOn { monitor.play(bytes) }
-                if soundLink.running { soundLink.play(bytes) }
+                if soundLink.running {
+                    soundLink.play(bytes)
+                    let sec = soundLink.fed / 48000
+                    if sec != soundLinkSeconds { soundLinkSeconds = sec }
+                }
                 desk.audio(bytes)
             }
         } else if line.hasPrefix("TRUSDX_CW ") {

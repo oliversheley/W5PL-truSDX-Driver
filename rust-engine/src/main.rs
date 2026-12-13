@@ -326,8 +326,9 @@ impl rigctl::Rig for HamlibRig<'_> {
     fn freq(&self)->Option<u64> { let rx=self.0.lock().unwrap(); rx.radio_hz.or(rx.tune_target) }
     fn tune(&mut self,hz:u64)->std::result::Result<(),i32> {
         let mut rx=self.0.lock().unwrap();
-        if rx.tx.keyed || rx.tx.key_req==Some(true) || rx.tuner { return Err(rigctl::RIG_ENAVAIL); }
-        if !rx.connected { return Err(rigctl::RIG_EIO); }
+        if rx.tuner { eprintln!("Hamlib: tune to {hz} Hz refused: the Tuner tab has the radio (open Operate)"); return Err(rigctl::RIG_ENAVAIL); }
+        if rx.tx.keyed || rx.tx.key_req==Some(true) { eprintln!("Hamlib: tune to {hz} Hz refused while transmitting"); return Err(rigctl::RIG_ENAVAIL); }
+        if !rx.connected { eprintln!("Hamlib: tune to {hz} Hz refused: the radio isn't connected yet"); return Err(rigctl::RIG_EIO); }
         rx.tune=Some(hz); rx.radio_hz=None; rx.tune_target=Some(hz); Ok(())
     }
     fn transmitting(&self)->bool { self.0.lock().unwrap().tx.keyed }
