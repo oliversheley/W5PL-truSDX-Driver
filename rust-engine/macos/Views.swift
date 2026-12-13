@@ -1843,7 +1843,7 @@ struct SettingsTab: View {
                             GridRow {
                                 Text("Connection").foregroundStyle(Theme.text2)
                                 Picker("", selection: sourceBinding) { Text("Simulated").tag(0); Text("Physical radio").tag(1); Text("KiwiSDR").tag(2) }.pickerStyle(.segmented).labelsHidden()
-                            }
+                            }.disabled(e.running)
                             if e.useKiwi {
                                 GridRow {
                                     Text("KiwiSDR").foregroundStyle(Theme.text2)
@@ -1874,14 +1874,16 @@ struct SettingsTab: View {
                                         Button { e.refreshPorts() } label: { Image(systemName: "arrow.clockwise") }.help("Rescan")
                                     }
                                     .disabled(e.simulate)
-                                }
+                                }.disabled(e.running)
                             }
-                            GridRow { Text("Start dial").foregroundStyle(Theme.text2); HStack { TextField("", value: $e.dialHz, format: .number.grouping(.never)).frame(width: 110); Text("Hz").foregroundStyle(Theme.text2) } }
-                            GridRow { Text("RX sample rate").foregroundStyle(Theme.text2); HStack { TextField("", value: $e.rxRate, format: .number.grouping(.never)).frame(width: 70); Text("Hz (nG: 7812)").foregroundStyle(Theme.text2) } }
+                            GridRow { Text("Start dial").foregroundStyle(Theme.text2); HStack { TextField("", value: $e.dialHz, format: .number.grouping(.never)).frame(width: 110); Text("Hz").foregroundStyle(Theme.text2) } }.disabled(e.running)
+                            GridRow { Text("RX sample rate").foregroundStyle(Theme.text2); HStack { TextField("", value: $e.rxRate, format: .number.grouping(.never)).frame(width: 70); Text("Hz (nG: 7812)").foregroundStyle(Theme.text2) } }.disabled(e.running)
                         }
-                        .disabled(e.running)
+                        if e.useKiwi, e.running, let err = e.status?.kiwiError {
+                            Text("KiwiSDR: \(err). Pick another one above; JS8Call and WSJT-X stay connected.").foregroundStyle(Theme.amber).font(.system(size: 11))
+                        }
                         if e.useKiwi {
-                            note("A KiwiSDR stands in for the radio, receive only: tuning and mode changes in BierWave (and WSJT-X) retune it, and the waterfall, decoders, recording and transcription all work on its audio. Transmit is off. It connects as \(e.myCall.isEmpty ? "BierWave (set your callsign under Station)" : e.myCall.uppercased()), takes one of the Kiwi's few listener slots and leaves when you press Stop; a Kiwi that's full or has a time limit isn't retried. Paste the address from the Kiwi's web page, e.g. sdr.example.org:8073.")
+                            note("A KiwiSDR stands in for the radio, receive only: tuning and mode changes in BierWave (and WSJT-X) retune it, and the waterfall, decoders, recording and transcription all work on its audio. Transmit is off. It connects as \(e.myCall.isEmpty ? "BierWave (set your callsign under Station)" : e.myCall.uppercased()), takes one of the Kiwi's few listener slots and leaves when you press Stop; a Kiwi that's full or has a time limit isn't retried. Picking another Kiwi while running switches over live, without closing the ports JS8Call and WSJT-X use. Paste the address from the Kiwi's web page, e.g. sdr.example.org:8073.")
                         } else {
                         note("Opening the port resets the radio (DTR is wired to its reset). If the cable drops, the engine waits for the radio and resumes receiving only. Automatic picks the radio's CH340 USB chip. Use Apple's built-in driver (port named usbserial); WCH's own driver (wchusbserial) is a known cause of dropped CAT and audio. BierWave supports nG firmware; it measures the firmware from the receive rate and keeps transmit off on anything else.")
                         }

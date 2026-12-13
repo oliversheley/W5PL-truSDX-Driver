@@ -9,6 +9,7 @@ struct EngineStatus: Decodable {
     var uptimeS: Double
     var simulated: Bool
     var kiwi: String?
+    var kiwiError: String?
     var tciPort: Int
     var startDialHz: UInt64
     var connected: Bool
@@ -390,7 +391,7 @@ final class Engine {
     /// Receive from a KiwiSDR instead of the radio (receive only).
     var useKiwi: Bool { didSet { save() } }
     var kiwis: [KiwiSite] { didSet { save() } }
-    var kiwiSelected: String { didSet { save() } }
+    var kiwiSelected: String { didSet { save(); if kiwiSelected != oldValue { switchKiwiLive() } } }
     var port: String { didSet { save() } }
     var dialHz: Int { didSet { save() } }
     var rxRate: Int { didSet { save() } }
@@ -656,6 +657,12 @@ final class Engine {
         kiwis.removeAll { $0.address == addr }
         kiwis.append(KiwiSite(name: name.isEmpty ? addr : name, address: addr, password: kiwiDraftPassword))
         kiwiSelected = addr; kiwiDraftAddress = ""; kiwiDraftName = ""; kiwiDraftPassword = ""
+    }
+    /// A running KiwiSDR engine changes Kiwi in place, so Hamlib, TCI and WSJT-X UDP clients stay connected.
+    func switchKiwiLive() {
+        guard running, useKiwi, let k = kiwi, k.address == kiwiSelected else { return }
+        send(k.password.isEmpty ? "KIWI \(k.address)" : "KIWI \(k.address) \(k.password)")
+        note("Switching to KiwiSDR \(k.name)", .app)
     }
     func removeKiwi(_ k: KiwiSite) { kiwis.removeAll { $0.address == k.address }; if kiwiSelected == k.address { kiwiSelected = kiwis.first?.address ?? "" } }
     var engineURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bierwave-engine") }
