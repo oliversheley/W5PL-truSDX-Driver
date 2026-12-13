@@ -1945,6 +1945,19 @@ struct SettingsTab: View {
                         }
                         note("Used for macros, messages to you, distances, the map and PSK Reporter. Filled from WSJT-X if empty.")
                     }
+                    Panel(title: "Sound devices (JS8Call and other programs)", icon: "hifispeaker.2", iconColor: Theme.cyan) {
+                        HStack {
+                            Toggle("Link BierWave RX / TX", isOn: $e.soundLinkOn).toggleStyle(.switch).disabled(!e.driverInstalled)
+                            if e.soundLinkOn {
+                                ProgressView(value: Double(min(e.soundLinkLevel, 1))).frame(width: 80)
+                                if e.status?.dataKeyed == true { Text("TX").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.red) }
+                            }
+                            Spacer()
+                            Text(e.driverInstalled ? "Driver installed" : "Driver not installed").foregroundStyle(e.driverInstalled ? Theme.green : Theme.amber).font(.system(size: 11))
+                        }
+                        if !e.soundLinkNote.isEmpty { note(e.soundLinkNote) }
+                        note("In the program: input BierWave RX, output BierWave TX, rig Hamlib NET rigctl at 127.0.0.1:\(e.status?.rigctldPort ?? 4532), PTT by CAT. Transmit gets the same checks as WSJT-X. Not available on a KiwiSDR.")
+                    }
                     Panel(title: "Reference data (offline)", icon: "externaldrive", iconColor: Theme.cyan) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {

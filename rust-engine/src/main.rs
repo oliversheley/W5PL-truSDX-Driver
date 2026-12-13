@@ -39,6 +39,10 @@ struct TxShared {
     /// Voice from the app's Tuner tab: armed (PHONE on), this request or over is push-to-talk (not TCI), when the
     /// last microphone block arrived, and the converter for it.
     phone:bool, phone_req:bool, voice_at:Option<Instant>, voice_down:Downsampler,
+    /// Data from a sound-device program (JS8Call...) through the BierWave TX device: the app is capturing it
+    /// (DATA on), and this request or over was keyed through the Hamlib port. Its audio arrives like voice
+    /// (voice_at, voice_down) but it gets the same checks as WSJT-X: data segments, USB, not in the Tuner.
+    data_link:bool, data_req:bool,
     /// The over in progress (or the last one) was voice: its checks are about drive, not WSJT-X tones.
     voice_over:bool,
 }
@@ -48,15 +52,20 @@ fn voice_warnings(t:&ToneMeter)->Vec<String> {
     else if t.samples>=48000 && t.peak>0.0 && t.peak<0.1 { vec!["Voice drive was low (below -20 dBFS): raise Mic gain or speak closer to the microphone".into()] }
     else { Vec::new() }
 }
-/// Safety-watchdog owner for push-to-talk overs (TCI sessions count up from 1).
+/// Safety-watchdog owners for push-to-talk and Hamlib data overs (TCI sessions count up from 1).
 const PHONE_OWNER:u64=u64::MAX;
+const DATA_OWNER:u64=u64::MAX-1;
+impl TxShared {
+    /// The over (or request) belongs to the app (voice or Hamlib data), not to a TCI client.
+    fn app_owned(&self)->bool { self.phone_req || self.data_req }
+}
 /// Push-to-talk un-keys when microphone audio stops arriving for this long (app hung or mic lost).
 const VOICE_STALL:Duration=Duration::from_millis(700);
 impl TxShared {
     fn new(policy:Option<TxPolicy>,max_tx:Duration)->Self {
         Self{policy,safety:Safety::new(policy.is_none(),max_tx),key_req:None,keyed:false,refused:None,
             queue:VecDeque::new(),client:None,underrun_bytes:0,dropped_bytes:0,transmissions:0,dial_asked:None,sent_bytes:0,level:None,tone:ToneMeter::new(),last_tone:None,radio_refused:None,
-            phone:false,phone_req:false,voice_at:None,voice_down:Downsampler::new(),voice_over:false}
+            phone:false,phone_req:false,voice_at:None,voice_down:Downsampler::new(),voice_over:false,data_link:false,data_req:false}
     }
 }
 struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64, primed:bool, epoch:u64, source_epoch:u64, rate_start:Option<Instant>, rate_samples:u64, resample_clips:u64, rate_ppm:i32, queue_error:f64, frames:u32,
@@ -322,10 +331,24 @@ impl rigctl::Rig for HamlibRig<'_> {
         rx.tune=Some(hz); rx.radio_hz=None; rx.tune_target=Some(hz); Ok(())
     }
     fn transmitting(&self)->bool { self.0.lock().unwrap().tx.keyed }
+    /// PTT from a Hamlib program (JS8Call...). Its audio must be coming from the BierWave TX device through the
+    /// app; the over then gets every check WSJT-X's do (licence data segments for the dial the radio reports, USB,
+    /// not in the Tuner, firmware, safety state, time limit) in the radio worker.
+    fn set_ptt(&mut self,on:bool)->std::result::Result<(),i32> {
+        let mut rx=self.0.lock().unwrap();
+        if !on { if rx.tx.data_req { rx.tx.key_req=Some(false); } return Ok(()); }
+        if rx.tx.policy.is_none() { eprintln!("Hamlib PTT refused: transmit is disabled"); return Err(rigctl::RIG_ENAVAIL); }
+        if !rx.tx.data_link { eprintln!("Hamlib PTT refused: BierWave isn't capturing the BierWave TX device"); return Err(rigctl::RIG_ENAVAIL); }
+        if rx.tuner { eprintln!("Hamlib PTT refused: the Tuner tab has the radio"); return Err(rigctl::RIG_ENAVAIL); }
+        if (rx.tx.keyed || rx.tx.key_req==Some(true)) && !rx.tx.data_req { eprintln!("Hamlib PTT refused: another transmission is on the air"); return Err(rigctl::RIG_ENAVAIL); }
+        rx.tx.data_req=true; rx.tx.key_req=Some(true); rx.tx.refused=None;
+        rx.tx.voice_at=Some(Instant::now()); rx.tx.voice_down=Downsampler::new();
+        Ok(())
+    }
 }
 const RIGCTL_MAX_CLIENTS:u32=8;
 const RIGCTL_IDLE:Duration=Duration::from_secs(600);
-/// Hamlib rigctld-compatible server: frequency and mode for loggers and Hamlib programs. Never keys the radio.
+/// Hamlib rigctld-compatible server: frequency, mode and (with the BierWave TX audio link) PTT for Hamlib programs.
 fn serve_rigctl(listener:TcpListener,shared:Arc<Mutex<Rx>>,stop:Arc<AtomicBool>) {
     while !stopped(&stop) {
         match listener.accept() {
@@ -620,7 +643,8 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
             RadioState::LockedOut|RadioState::TxUncertain=>Some("transmit is locked out after a safety trip: check the radio, then restart the engine".to_string()),
             _=>Some("the radio is not streaming receive audio".to_string()),
         });
-        let client=if phone {Some(PHONE_OWNER)} else {rx.tx.client};
+        let data=rx.tx.data_req;
+        let client=if phone {Some(PHONE_OWNER)} else if data {Some(DATA_OWNER)} else {rx.tx.client};
         if reason.is_none() && rx.tx.safety.request_tx(now,client.unwrap_or(0)) {
             if rx.tx.policy==Some(TxPolicy::AnyFrequency) {   // every such transmission is on record
                 eprintln!("NOTICE: transmitting at {} with frequency checks disabled (--allow-any-frequency): the control operator is responsible",
@@ -631,19 +655,21 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
             rx.tx.safety.key_write_completed();
             rx.tx.keyed=true; rx.tx.transmissions+=1; rx.tx.tone=ToneMeter::new(); rx.tx.radio_refused=None; rx.tx.voice_over=phone;
             if phone { rx.tx.voice_at=Some(Instant::now()); eprintln!("Voice: transmitting at {} Hz {}",rx.radio_hz.unwrap_or(0),mode_name(rx.radio_mode.unwrap_or(0))); }
+            if data { rx.tx.voice_at=Some(Instant::now()); eprintln!("Data (Hamlib PTT, BierWave TX audio): transmitting at {} Hz",rx.radio_hz.unwrap_or(0)); }
             let streaming=rx.streaming; rx.set_streaming(streaming);   // drop queued receive audio: none while keyed
             return (bytes,Some(TxEvent::Keyed));
         }
         let why=reason.unwrap_or_else(||"refused by the safety state".to_string());
         eprintln!("TX refused: {why}");
-        rx.tx.refused=Some(why); rx.tx.phone_req=false;
+        rx.tx.refused=Some(why); rx.tx.phone_req=false; rx.tx.data_req=false;
         return (Vec::new(),None);
     }
     let phone=rx.tx.phone_req;
-    let client=if phone {Some(PHONE_OWNER)} else {rx.tx.client};
+    let data=rx.tx.data_req;
+    let client=if phone {Some(PHONE_OWNER)} else if data {Some(DATA_OWNER)} else {rx.tx.client};
     let fault=rx.tx.safety.watchdog(now,client);
-    let stalled=phone && !pacer.as_ref().is_some_and(|p|p.unkeying()) && rx.tx.voice_at.is_none_or(|t|t.elapsed()>VOICE_STALL);
-    if stalled { eprintln!("Voice: microphone audio stopped; un-keying"); }
+    let stalled=(phone || data) && !pacer.as_ref().is_some_and(|p|p.unkeying()) && rx.tx.voice_at.is_none_or(|t|t.elapsed()>VOICE_STALL);
+    if stalled { eprintln!("{}: audio stopped arriving; un-keying",if phone {"Voice"} else {"Data"}); }
     let p=pacer.as_mut().unwrap();
     // The watchdog keeps reporting the fault until the tail is out; say so once.
     if let (Some(f),false)=(fault,p.unkeying()) {
@@ -660,7 +686,10 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
             // Pitch limits are for WSJT-X tones; for a voice, only drive matters.
             for w in voice_warnings(&tone) { eprintln!("TX check: {w}"); }
             rx.tx.phone_req=false; rx.tx.voice_at=None;
-        } else { for w in tone.warnings() { eprintln!("TX check: {w}"); } }
+        } else {
+            for w in tone.warnings() { eprintln!("TX check: {w}"); }
+            if data { rx.tx.data_req=false; rx.tx.voice_at=None; }
+        }
         rx.tx.last_tone=Some(tone);
         *pacer=None;
         return (bytes,Some(TxEvent::Unkeyed));
@@ -772,11 +801,11 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner
                 }
                 if let Some(want)=s.ptt_request.take() {
                     let mut rx=shared.lock().unwrap();
-                    if rx.tx.phone_req && (rx.tx.keyed || rx.tx.key_req.is_some()) {
-                        // Push-to-talk owns this over: a TCI request neither keys nor un-keys it.
-                        eprintln!("TCI PTT ignored: push-to-talk is on the air");
-                        if want { rx.tx.refused=Some("push-to-talk is on the air".into()); }
-                    } else { rx.tx.key_req=Some(want); rx.tx.refused=None; rx.tx.phone_req=false; }
+                    if rx.tx.app_owned() && (rx.tx.keyed || rx.tx.key_req.is_some()) {
+                        // Push-to-talk or a Hamlib data over owns this: a TCI request neither keys nor un-keys it.
+                        eprintln!("TCI PTT ignored: another program's transmission is on the air");
+                        if want { rx.tx.refused=Some("another program's transmission is on the air".into()); }
+                    } else { rx.tx.key_req=Some(want); rx.tx.refused=None; rx.tx.phone_req=false; rx.tx.data_req=false; }
                     pending_ptt=Some((want,Instant::now()));
                 }
                 if let Some(want)=s.tune_request.take() {
@@ -834,7 +863,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner
         }
         // PTT: confirm only what the radio worker actually did.
         // A push-to-talk over is not this client's: it is never reported as keyed to TCI (WSJT-X would send audio).
-        let (keyed,refused)={ let mut rx=shared.lock().unwrap(); (rx.tx.keyed && !rx.tx.phone_req,rx.tx.refused.take()) };
+        let (keyed,refused)={ let mut rx=shared.lock().unwrap(); (rx.tx.keyed && !rx.tx.app_owned(),rx.tx.refused.take()) };
         if let Some((want,since))=pending_ptt {
             let done=if want { keyed || refused.is_some() } else { !keyed };
             let expired=since.elapsed()>TX_CONFIRM_TIMEOUT;
@@ -843,7 +872,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner
                     // Too slow: cancel the request unless the worker keyed meanwhile (checked under the lock).
                     let mut rx=shared.lock().unwrap(); if !rx.tx.keyed { rx.tx.key_req=None; }
                 }
-                let state={ let rx=shared.lock().unwrap(); rx.tx.keyed && !rx.tx.phone_req };
+                let state={ let rx=shared.lock().unwrap(); rx.tx.keyed && !rx.tx.app_owned() };
                 pending_ptt=None;
                 if state && !s.transmitting { down=Downsampler::new(); chrono=0; }
                 s.transmitting=state;
@@ -882,6 +911,27 @@ fn status_text(rx:&Rx)->String {
 }
 /// Fixed engine settings echoed in every app status line.
 struct StatusMeta { listen:u16, simulate:bool, kiwi:Option<String>, policy:Option<TxPolicy>, max_tx:u64, dial:u64, wsjtx_port:Option<u16>, wsjtx_seen:Arc<Mutex<Option<WsjtxPeer>>>, rigctld:Option<u16> }
+/// Transmit audio from the app (Tuner voice, or a program's BierWave TX audio): base64 float32 little-endian mono
+/// at 48 kHz, ~20 ms a line. Taken only while that kind of over is requested or keyed; never acknowledged.
+fn app_audio(shared:&Mutex<Rx>,b64:&str,data:bool)->String {
+    let Some(bytes)=base64_decode(b64.trim()) else { return String::new() };
+    let samples:Vec<f32>=bytes.chunks_exact(4).map(|b|f32::from_le_bytes([b[0],b[1],b[2],b[3]])).collect();
+    if samples.is_empty() || samples.len()>9600 || samples.iter().any(|v|!v.is_finite()) { return String::new(); }
+    let mut rx=shared.lock().unwrap();
+    let mine=if data { rx.tx.data_req } else { rx.tx.phone_req };
+    if !(mine && (rx.tx.keyed || rx.tx.key_req==Some(true))) { return String::new(); }
+    rx.tx.voice_at=Some(Instant::now());
+    if !rx.tx.keyed { return String::new(); }   // still asking the radio for its dial and mode
+    let peak=samples.iter().fold(0.0f32,|m,v|m.max(v.abs()));
+    let mut out=Vec::with_capacity(samples.len()/9+2);
+    rx.tx.voice_down.push(&samples,|v|out.push(tx::encode(v)));
+    rx.tx.level=Some((peak,Instant::now()));
+    rx.tx.tone.push(&samples);
+    rx.tx.queue.extend(out);
+    let max=(NG_TX_HZ*tx::MAX_QUEUED_MS as f64/1000.0) as usize;
+    while rx.tx.queue.len()>max { rx.tx.queue.pop_front(); rx.tx.dropped_bytes+=1; }
+    String::new()
+}
 /// Morse decoder output for the app: new text (may be empty), the tone, speed and whether a signal is held.
 fn cw_json(d:&CwDecoder,text:&str)->String {
     format!("TRUSDX_CW {{\"text\":{},\"hz\":{:.0},\"wpm\":{:.1},\"locked\":{}}}",json_str(text),d.tone_hz(),d.wpm(),d.locked())
@@ -901,7 +951,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         "\"firmware\":{},\"firmware_tx_block\":{},\"rx_restarts\":{},\"radio_up_s\":{},\"warming_up\":{},\"drift_hz_min\":{},\"drift_n\":{},",
         "\"tx_pitch_hz\":{},\"tx_pitch_max_hz\":{},\"tx_clip_pct\":{},\"tx_warnings\":{},\"radio_refused\":{},",
         "\"port\":{},\"driver_warning\":{},\"volume\":{},\"agc\":{},\"rigctld_port\":{},\"rigctld_clients\":{},",
-        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{},\"phone\":{},\"phone_keyed\":{},\"phone_block\":{},\"port_serial\":{},\"fw_trusted\":{}}}"),
+        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{},\"phone\":{},\"phone_keyed\":{},\"phone_block\":{},\"port_serial\":{},\"fw_trusted\":{},\"data_link\":{},\"data_keyed\":{}}}"),
         uptime.as_secs_f64(),m.simulate,json_opt(m.kiwi.as_deref().map(json_str)),m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
         rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,
         json_str(&policy),m.max_tx,json_str(&format!("{:?}",rx.tx.safety.state)),rx.tx.keyed,json_opt(rx.tx.safety.last_fault.map(|f|json_str(&format!("{f:?}")))),
@@ -921,7 +971,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         json_opt(m.rigctld),rx.rigctl_clients,
         json_opt(rx.radio_mode.map(|c|json_str(mode_name(c)))),rx.mode_unconfirmed,rx.tuner,
         rx.tx.phone,rx.tx.phone_req && rx.tx.keyed,json_opt(phone_allowed(rx.tx.policy,rx.radio_hz,rx.radio_mode).err().map(|e|json_str(&e))),
-        json_opt(rx.port_serial.as_deref().map(json_str)),rx.fw_trusted)
+        json_opt(rx.port_serial.as_deref().map(json_str)),rx.fw_trusted,rx.tx.data_link,rx.tx.data_req && rx.tx.keyed)
 }
 /// The WSJT-X instance last heard on UDP: where to send replies, its id, and when it was heard.
 type WsjtxPeer=(SocketAddr,String,Instant);
@@ -1044,7 +1094,7 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
             match rest.trim() {
                 "on"=>{
                     if !rx.tx.phone { return ack(cmd,false,"voice is not armed"); }
-                    if rx.tx.keyed && !rx.tx.phone_req { return ack(cmd,false,"another transmission is on the air"); }
+                    if (rx.tx.keyed || rx.tx.key_req==Some(true)) && !rx.tx.phone_req { return ack(cmd,false,"another transmission is on the air"); }
                     rx.tx.phone_req=true; rx.tx.key_req=Some(true); rx.tx.refused=None;
                     rx.tx.voice_at=Some(Instant::now()); rx.tx.voice_down=Downsampler::new();
                     ack(cmd,true,"keying")
@@ -1053,24 +1103,18 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
                 _=>ack(cmd,false,"expected on or off"),
             }
         },
-        "VOICE"=>{
-            let Some(bytes)=base64_decode(rest.trim()) else { return String::new() };
-            let samples:Vec<f32>=bytes.chunks_exact(4).map(|b|f32::from_le_bytes([b[0],b[1],b[2],b[3]])).collect();
-            if samples.is_empty() || samples.len()>9600 || samples.iter().any(|v|!v.is_finite()) { return String::new(); }
+        "VOICE"=>app_audio(shared,rest,false),
+        // Data from a sound-device program (JS8Call, fldigi, a modem): DATA on/off says the app is capturing the
+        // BierWave TX device; TXAUDIO carries that audio (same format as VOICE). Keying is by the Hamlib port.
+        "DATA"=>{
             let mut rx=shared.lock().unwrap();
-            if !(rx.tx.phone_req && (rx.tx.keyed || rx.tx.key_req==Some(true))) { return String::new(); }
-            rx.tx.voice_at=Some(Instant::now());
-            if !rx.tx.keyed { return String::new(); }   // still asking the radio for its dial and mode
-            let peak=samples.iter().fold(0.0f32,|m,v|m.max(v.abs()));
-            let mut out=Vec::with_capacity(samples.len()/9+2);
-            rx.tx.voice_down.push(&samples,|v|out.push(tx::encode(v)));
-            rx.tx.level=Some((peak,Instant::now()));
-            rx.tx.tone.push(&samples);
-            rx.tx.queue.extend(out);
-            let max=(NG_TX_HZ*tx::MAX_QUEUED_MS as f64/1000.0) as usize;
-            while rx.tx.queue.len()>max { rx.tx.queue.pop_front(); rx.tx.dropped_bytes+=1; }
-            String::new()
+            match rest.trim() {
+                "on"=>{ rx.tx.data_link=true; ack(cmd,true,"data audio link on: Hamlib PTT can key with BierWave TX audio") },
+                "off"=>{ rx.tx.data_link=false; if rx.tx.data_req { rx.tx.key_req=Some(false); } ack(cmd,true,"data audio link off") },
+                _=>ack(cmd,false,"expected on or off"),
+            }
         },
+        "TXAUDIO"=>app_audio(shared,rest,true),
         // After a safety trip (time limit, lost client, transport error): re-arm without restarting, once the radio is
         // seen receiving again (fresh receive audio is the evidence it is not transmitting).
         "REARM"=>{

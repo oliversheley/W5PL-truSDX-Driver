@@ -78,6 +78,9 @@ struct EngineStatus: Decodable {
     // Emergency fast start: the radio's USB serial, and whether nG is trusted from an earlier session (unconfirmed).
     var portSerial: String?
     var fwTrusted: Bool?
+    // Sound-device link (engine 0.7): BierWave TX audio is being captured, and a Hamlib PTT over is on the air.
+    var dataLink: Bool?
+    var dataKeyed: Bool?
 }
 
 struct ClockMsg: Decodable { var server: String; var ok: Bool; var offsetMs: Double?; var rttMs: Double?; var error: String?; var answered: Int?; var asked: Int? }
@@ -500,6 +503,12 @@ final class Engine {
     var onBattery = false
     var uploading = false
     @ObservationIgnored let monitor = Monitor()
+    @ObservationIgnored let soundLink = SoundLink()
+    /// Sound-device link to the BierWave RX/TX devices, for JS8Call and other sound-card programs.
+    var soundLinkOn = false { didSet { if soundLinkOn != oldValue { applySoundLink() } } }
+    var soundLinkNote = ""
+    var soundLinkLevel: Float = 0
+    var driverInstalled = SoundLink.installed
     /// Manual logging, lookups, recording, transcription and CW (Station.swift). Observable on its own.
     @ObservationIgnored let desk = LogDesk()
     @ObservationIgnored private var notified: [String: Date] = [:]
@@ -920,12 +929,14 @@ final class Engine {
                 if phase == .starting {
                     phase = .running; exitNote = s.kiwi.map { "Running · KiwiSDR \($0)" } ?? (s.simulated ? "Running · simulated radio" : "Running · physical radio")
                     applyMonitor(); applyFieldMode(); checkClock(); desk.engineStarted()
+                    if soundLink.running { send("DATA on") }
                 }
             } else { note(line, .warning) }
         } else if line.hasPrefix("TRUSDX_AUDIO ") {
             if let data = Data(base64Encoded: String(line.dropFirst(13))) {
                 let bytes = [UInt8](data)
                 if monitorOn { monitor.play(bytes) }
+                if soundLink.running { soundLink.play(bytes) }
                 desk.audio(bytes)
             }
         } else if line.hasPrefix("TRUSDX_CW ") {
@@ -1166,7 +1177,35 @@ final class Engine {
     func applyMonitor() {
         guard running else { if !monitorOn { monitor.stop() }; return }
         if monitorOn { monitor.start(); monitor.volume = Float(monitorVolume) } else { monitor.stop() }
-        send("MONITOR \((monitorOn || desk.needsAudio) ? 1 : 0)")
+        send("MONITOR \((monitorOn || desk.needsAudio || soundLink.running) ? 1 : 0)")
+    }
+    /// Start or stop the sound-device link. Capturing BierWave TX needs macOS microphone permission (asked once).
+    func applySoundLink() {
+        driverInstalled = SoundLink.installed
+        guard soundLinkOn else {
+            soundLink.stop(); soundLinkLevel = 0
+            if running { send("DATA off") }
+            soundLinkNote = "Off"; applyMonitor(); return
+        }
+        guard driverInstalled else { soundLinkOn = false; soundLinkNote = "BierWave Audio driver isn't installed"; return }
+        SoundLink.requestCapture { [weak self] ok in
+            guard let self = self, self.soundLinkOn else { return }
+            guard ok else {
+                self.soundLinkOn = false
+                self.soundLinkNote = "Microphone permission is off for BierWave (System Settings > Privacy & Security > Microphone)"
+                return
+            }
+            self.soundLink.onLine = { [weak self] line in DispatchQueue.main.async { self?.send(line) } }
+            self.soundLink.onLevel = { [weak self] v in DispatchQueue.main.async { self?.soundLinkLevel = v } }
+            do {
+                try self.soundLink.start()
+                self.soundLinkNote = "On: receive audio in BierWave RX, transmit audio from BierWave TX"
+                if self.running { self.send("DATA on") }
+                self.applyMonitor()
+            } catch {
+                self.soundLinkOn = false; self.soundLinkNote = error.localizedDescription
+            }
+        }
     }
     /// Field mode: on battery (or forced), spectra every 600 ms instead of 200 ms and a slower waterfall.
     var fieldActive: Bool { fieldMode == 1 || (fieldMode == 0 && onBattery) }

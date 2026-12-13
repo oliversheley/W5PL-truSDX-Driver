@@ -138,6 +138,15 @@ add these repository secrets; the workflow then signs, notarises and staples aut
 CI also runs the app in snapshot mode (`TRUSDX_SNAPSHOT_DIR=dir`) against the simulated radio, a TCI client and
 a demo WSJT-X feed labelled `DEMO` with example callsigns (`macos/ci/`), and uploads a PNG of every tab.
 
+## JS8Call and other sound-card programs
+
+`audio-driver/` builds **BierWave Audio**, two virtual sound devices (BierWave RX, BierWave TX). Turn on
+Settings > Sound devices in the app, then set the program to: input BierWave RX, output BierWave TX, rig
+Hamlib NET rigctl at 127.0.0.1:4532, PTT by CAT. The app plays receive audio into BierWave RX and sends what the
+program plays into BierWave TX to the engine (`DATA on|off`, `TXAUDIO <base64 f32le 48 kHz>`). A Hamlib `T 1`
+keys only while that link is on, and the over gets the same checks as WSJT-X's (data segments for the dial the
+radio reports, USB, not in the Tuner, firmware, time limit); it un-keys if the audio stops. Never on a KiwiSDR.
+
 ## Capture and replay
 
     cargo run --locked --release -- --port /dev/cu.YOUR_RADIO --dial-hz 7038600 --capture ng-rx.bin
