@@ -1414,19 +1414,22 @@ fn run(o:Options)->Result<()> {
                 open_serial(&name,stop_bits,first,stop)
             },cfg,&worker_shared,&worker_stop,true)
         } else if let Some(k)=kiwi {
-            // The engine (and its TCI, Hamlib and WSJT-X ports) stays up whatever the Kiwi does: a dropped link is
-            // reopened every 10 s; a Kiwi that is full, needs a password, is down or ended the session is not retried
-            // but waited on until the app picks another (KIWI command), which also switches a working one live.
+            // The engine (and its TCI, Hamlib and WSJT-X ports) stays up whatever the Kiwi does. Kiwis are other
+            // people's receivers, so they are never hammered: a Kiwi that can't be reached, sends no audio, is full,
+            // needs a password, is down or ends the session is not retried; only a link that was working and dropped
+            // is reopened, at 10, 30 and 60 s, then left. The app picks another (KIWI command) to switch live.
             let ended=Arc::new(Mutex::new(None::<String>));
             let dial=worker_shared.clone();
             let mut current=k;
             let mut gave_up=false;
+            let mut worked=false;      // this Kiwi delivered audio since it was picked
+            let mut retries=0u32;
             supervise(|_first,stop| {
                 let mut wait_until:Option<Instant>=None;
                 loop {
                     if stopped(stop) { return Err("stopped".into()); }
                     let next=dial.lock().unwrap().kiwi_next.take();
-                    if let Some(n)=next { eprintln!("KiwiSDR: switching to {}",n.label()); current=n; gave_up=false; wait_until=None; ended.lock().unwrap().take(); }
+                    if let Some(n)=next { eprintln!("KiwiSDR: switching to {}",n.label()); current=n; gave_up=false; worked=false; retries=0; wait_until=None; ended.lock().unwrap().take(); }
                     if let Some(why)=ended.lock().unwrap().take() {
                         eprintln!("KiwiSDR {} ended: {why}; pick another KiwiSDR (ports stay open)",current.label());
                         let mut rx=dial.lock().unwrap(); rx.kiwi_error=Some(why); rx.kiwi_now=None; gave_up=true;
@@ -1437,13 +1440,15 @@ fn run(o:Options)->Result<()> {
                         Ok(mut r)=>{
                             r.report_end_to(ended.clone());
                             let mut rx=dial.lock().unwrap(); rx.kiwi_now=Some(current.label()); rx.kiwi_error=None;
+                            worked=true; retries=0;
                             return Ok(r);
                         },
                         Err(e)=>{
-                            let fin=KiwiRadio::is_final(&e);
-                            eprintln!("KiwiSDR {}: {e}{}",current.label(),if fin {"; pick another KiwiSDR (ports stay open)"} else {"; trying again in 10 s"});
+                            let retry=worked && !KiwiRadio::is_final(&e) && retries<3;
+                            let wait=[10,30,60][retries.min(2) as usize];
+                            eprintln!("KiwiSDR {}: {e}{}",current.label(),if retry {format!("; trying again in {wait} s")} else {"; not retried: pick another KiwiSDR (ports stay open)".into()});
                             let mut rx=dial.lock().unwrap(); rx.kiwi_error=Some(e.replace(" (not retried)","")); rx.kiwi_now=None;
-                            if fin { gave_up=true; } else { wait_until=Some(Instant::now()+Duration::from_secs(10)); }
+                            if retry { retries+=1; wait_until=Some(Instant::now()+Duration::from_secs(wait)); } else { gave_up=true; }
                         },
                     }
                 }
