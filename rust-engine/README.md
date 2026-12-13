@@ -147,6 +147,30 @@ program plays into BierWave TX to the engine (`DATA on|off`, `TXAUDIO <base64 f3
 keys only while that link is on, and the over gets the same checks as WSJT-X's (data segments for the dial the
 radio reports, USB, not in the Tuner, firmware, time limit); it un-keys if the audio stops. Never on a KiwiSDR.
 
+## Packet modem and KISS TNC (Reticulum, APRS)
+
+`--kiss 8001` (on by default in the app) runs a built-in HF packet modem: 300 baud AFSK, mark 1600 Hz and space
+1800 Hz in the USB passband, HDLC framing with CRC-16/X.25, five decoders spread ±60 Hz for mistuned stations.
+It serves KISS over TCP on 127.0.0.1:8001 (Dire Wolf's port), so no other software sits between the radio and
+the client. Frames are carried as-is: AX.25 for APRS, raw packets for Reticulum.
+
+Reticulum (`~/.reticulum/config`):
+
+```
+  [[BierWave HF Packet]]
+    type = TCPClientInterface
+    interface_enabled = true
+    target_host = 127.0.0.1
+    target_port = 8001
+    kiss_framing = True
+    bitrate = 300
+```
+
+Transmit waits for a clear channel (carrier detect plus KISS p-persistence and slot time, which clients may set),
+then keys through the same path as WSJT-X: licence data segments for the dial the radio reports, USB, not while
+the Tuner has the radio, the time limit and the safety state. With a KiwiSDR, or without `--tx`, it receives
+only and counts frames it could not send.
+
 ## Capture and replay
 
     cargo run --locked --release -- --port /dev/cu.YOUR_RADIO --dial-hz 7038600 --capture ng-rx.bin

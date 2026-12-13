@@ -2,7 +2,7 @@
 use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}}, thread, time::{Duration,Instant}};
 use std::collections::VecDeque;
 use std::net::{SocketAddr,UdpSocket};
-use bierwave_engine::{cw::CwDecoder,kiwi::{KiwiConfig,KiwiRadio},capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
+use bierwave_engine::{cw::CwDecoder,packet,kiwi::{KiwiConfig,KiwiRadio},capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
     safety::{Safety,RadioState,Fault},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,sntp,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ,phone_allowed},
     health::{self,Firmware,ToneMeter,DriftTracker},rigctl,ports};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
@@ -84,6 +84,9 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
     /// KiwiSDR source: a Kiwi to switch to (app command KIWI), the one connected now, why the last one ended (full,
     /// down...), the callsign we identify as, and the dial to resume on across a reconnect or switch.
     kiwi_next:Option<KiwiConfig>, kiwi_now:Option<String>, kiwi_error:Option<String>, kiwi_ident:String, resume_hz:Option<u64>,
+    /// Packet modem (KISS TNC): the demodulator, frames heard for KISS clients, frames from clients to send, the
+    /// TNC parameters they set, and counts.
+    packet:Option<packet::Demod>, kiss_out:Vec<Vec<u8>>, kiss_tx:VecDeque<Vec<u8>>, kiss:KissParams, kiss_clients:u32, packet_tx:u64, packet_dropped:u64,
     /// TCI session activity, for diagnostics: loop passes, text and binary messages received.
     tci_loops:u64, tci_text:u64, tci_binary:u64,
     /// Radio commands from the app or Hamlib clients, written by the worker when not transmitting.
@@ -117,7 +120,7 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
 impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
-    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,cw:None,no_fw_check:false,kiwi_next:None,kiwi_now:None,kiwi_error:None,kiwi_ident:String::new(),resume_hz:None,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
+    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,cw:None,no_fw_check:false,kiwi_next:None,kiwi_now:None,kiwi_error:None,kiwi_ident:String::new(),resume_hz:None,packet:None,kiss_out:Vec::new(),kiss_tx:VecDeque::new(),kiss:KissParams::default(),kiss_clients:0,packet_tx:0,packet_dropped:0,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
         cat_out:Vec::new(),radio_mode:None,mode_unconfirmed:false,tuner:false,mode_touched:false,rate_restart:false,rx_restarts:0,firmware:Firmware::Unknown,radio_up:None,tune_target:None,drift:DriftTracker::new(),port_name:None,driver_warning:None,volume:None,agc:None,rigctl_clients:0,fa_pending:0,fw_samples:0,fw_secs:0.0,port_serial:None,trust_ng:None,fw_trusted:false} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
@@ -146,10 +149,10 @@ impl Rx {
     }
 }
 struct Options { port:Option<String>, simulate:bool, kiwi:Option<KiwiConfig>, kiwi_spec:Option<String>, kiwi_ident:String, kiwi_password:String, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64>, capture:Option<String>, stop_bits:u8,
-    tx:bool, license:Option<License>, any_frequency:bool, max_tx:u64, app:bool, wsjtx_port:Option<u16>, rigctld:Option<u16>, trust_ng:Option<String> }
+    tx:bool, license:Option<License>, any_frequency:bool, max_tx:u64, app:bool, wsjtx_port:Option<u16>, rigctld:Option<u16>, trust_ng:Option<String>, kiss:Option<u16> }
 fn parse(args:impl Iterator<Item=String>)->Result<Options> {
     let mut o=Options {port:None,simulate:false,kiwi:None,kiwi_spec:None,kiwi_ident:String::new(),kiwi_password:String::new(),hz:0,rate:7812,listen:50001,framing:Framing::Strict,seconds:None,capture:None,stop_bits:1,
-        tx:false,license:None,any_frequency:false,max_tx:150,app:false,wsjtx_port:None,rigctld:None,trust_ng:None};
+        tx:false,license:None,any_frequency:false,max_tx:150,app:false,wsjtx_port:None,rigctld:None,trust_ng:None,kiss:None};
     let mut it=args;
     while let Some(key)=it.next() {
         match key.as_str() {
@@ -173,6 +176,7 @@ fn parse(args:impl Iterator<Item=String>)->Result<Options> {
             "--allow-any-frequency"=>o.any_frequency=true,
             "--trust-ng"=>o.trust_ng=Some(it.next().filter(|v|!v.is_empty() && v.len()<=64).ok_or("--trust-ng needs the radio's USB serial")?),
             "--rigctld"=>o.rigctld=Some(it.next().ok_or("missing rigctld port")?.parse()?),
+            "--kiss"=>o.kiss=Some(it.next().ok_or("missing KISS port")?.parse()?),
             "--max-tx-seconds"=>o.max_tx=it.next().ok_or("missing seconds")?.parse()?,
             _=>return Err(format!("unknown argument {key}").into()),
         }
@@ -255,6 +259,13 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     rx.level+=(ms-rx.level)*k;
     if let Some(m)=rx.monitor.as_mut() { if m.len()<16_000 { m.extend_from_slice(bytes); } }
     if let Some(d)=rx.cw.as_mut() { d.push(bytes); }
+    if let Some(d)=rx.packet.as_mut() {
+        let frames=d.push(bytes);
+        if !frames.is_empty() {
+            for f in &frames { eprintln!("Packet: received {} bytes",f.len()); }
+            if rx.kiss_clients>0 { rx.kiss_out.extend(frames); }
+        }
+    }
     if let Some(bins)=rx.analyzer.push(bytes) { let seq=rx.spectrum.as_ref().map_or(1,|(n,_)|n+1); rx.spectrum=Some((seq,bins)); }
     rx.samples+=bytes.len() as u64;
     rx.last=Some(now);
@@ -920,7 +931,7 @@ fn status_text(rx:&Rx)->String {
     format!("RX connected={} fresh={} streaming={} input_samples={} idle_samples={} malformed={} queue={} dropped={} missing={} prefill_silence={} resample_clips={} rate_trim_ppm={} radio_dial_hz={} observed_hz={} tx_state={:?} tx_keyed={} tx_count={} tx_underrun_bytes={} tx_dropped_bytes={}",rx.connected,fresh,rx.streaming,rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,rx.radio_hz.map_or("unknown".to_string(),|h|h.to_string()),rx.observed_rate().map_or("unknown".to_string(),|v|format!("{v:.2}")),rx.tx.safety.state,rx.tx.keyed,rx.tx.transmissions,rx.tx.underrun_bytes,rx.tx.dropped_bytes)
 }
 /// Fixed engine settings echoed in every app status line.
-struct StatusMeta { listen:u16, simulate:bool, kiwi:Option<String>, policy:Option<TxPolicy>, max_tx:u64, dial:u64, wsjtx_port:Option<u16>, wsjtx_seen:Arc<Mutex<Option<WsjtxPeer>>>, rigctld:Option<u16> }
+struct StatusMeta { listen:u16, simulate:bool, kiwi:Option<String>, policy:Option<TxPolicy>, max_tx:u64, dial:u64, wsjtx_port:Option<u16>, wsjtx_seen:Arc<Mutex<Option<WsjtxPeer>>>, rigctld:Option<u16>, kiss:Option<u16> }
 /// Transmit audio from the app (Tuner voice, or a program's BierWave TX audio): base64 float32 little-endian mono
 /// at 48 kHz, ~20 ms a line. Taken only while that kind of over is requested or keyed; never acknowledged.
 fn app_audio(shared:&Mutex<Rx>,b64:&str,data:bool)->String {
@@ -932,15 +943,152 @@ fn app_audio(shared:&Mutex<Rx>,b64:&str,data:bool)->String {
     if !(mine && (rx.tx.keyed || rx.tx.key_req==Some(true))) { return String::new(); }
     rx.tx.voice_at=Some(Instant::now());
     if !rx.tx.keyed { return String::new(); }   // still asking the radio for its dial and mode
+    queue_tx_audio(&mut rx,&samples);
+    String::new()
+}
+/// 48 kHz mono transmit audio into the radio's transmit queue (voice, sound-device data or the packet modem).
+fn queue_tx_audio(rx:&mut Rx,samples:&[f32]) {
     let peak=samples.iter().fold(0.0f32,|m,v|m.max(v.abs()));
     let mut out=Vec::with_capacity(samples.len()/9+2);
-    rx.tx.voice_down.push(&samples,|v|out.push(tx::encode(v)));
+    rx.tx.voice_down.push(samples,|v|out.push(tx::encode(v)));
     rx.tx.level=Some((peak,Instant::now()));
-    rx.tx.tone.push(&samples);
+    rx.tx.tone.push(samples);
     rx.tx.queue.extend(out);
     let max=(NG_TX_HZ*tx::MAX_QUEUED_MS as f64/1000.0) as usize;
     while rx.tx.queue.len()>max { rx.tx.queue.pop_front(); rx.tx.dropped_bytes+=1; }
-    String::new()
+}
+
+/// KISS TNC parameters, in KISS units (10 ms; persistence 0..255).
+#[derive(Clone,Copy,Debug)]
+struct KissParams { txdelay:u8, persist:u8, slot:u8, txtail:u8 }
+impl Default for KissParams { fn default()->Self { KissParams{txdelay:40,persist:63,slot:20,txtail:3} } }
+const KISS_MAX_CLIENTS:u32=4;
+const KISS_MAX_QUEUE:usize=32;
+
+/// KISS TCP server (Dire Wolf's interface): Reticulum's TCPClientInterface with kiss_framing, APRS clients, etc.
+/// Frames heard go to every client; frames from any client are queued for the packet transmitter.
+fn serve_kiss(listener:TcpListener,shared:Arc<Mutex<Rx>>,stop:Arc<AtomicBool>) {
+    let mut clients:Vec<(TcpStream,packet::KissDecoder)>=Vec::new();
+    let mut buf=[0u8;2048];
+    while !stopped(&stop) {
+        match listener.accept() {
+            Ok((c,addr))=>{
+                if clients.len() as u32>=KISS_MAX_CLIENTS { eprintln!("KISS: refused {addr} (client limit)"); }
+                else if c.set_nonblocking(true).is_ok() { let _=c.set_nodelay(true); eprintln!("KISS: client connected ({addr})"); clients.push((c,packet::KissDecoder::default())); }
+            },
+            Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{},
+            Err(e)=>{ eprintln!("KISS listener failed: {e}"); return; },
+        }
+        let mut dead=Vec::new();
+        for (i,(c,dec)) in clients.iter_mut().enumerate() {
+            loop {
+                match c.read(&mut buf) {
+                    Ok(0)=>{ dead.push(i); break; },
+                    Ok(n)=>for k in dec.push(&buf[..n]) {
+                        let mut rx=shared.lock().unwrap();
+                        match k {
+                            packet::Kiss::Data(d) if !d.is_empty() && d.len()<=packet::MAX_FRAME=>{
+                                if rx.kiss_tx.len()<KISS_MAX_QUEUE { rx.kiss_tx.push_back(d); } else { rx.packet_dropped+=1; eprintln!("Packet: transmit queue full; frame dropped"); }
+                            },
+                            packet::Kiss::TxDelay(v)=>rx.kiss.txdelay=v,
+                            packet::Kiss::Persist(v)=>rx.kiss.persist=v,
+                            packet::Kiss::SlotTime(v)=>rx.kiss.slot=v,
+                            packet::Kiss::TxTail(v)=>rx.kiss.txtail=v,
+                            _=>{},
+                        }
+                    },
+                    Err(e) if e.kind()==io::ErrorKind::WouldBlock=>break,
+                    Err(_)=>{ dead.push(i); break; },
+                }
+            }
+        }
+        let out=std::mem::take(&mut shared.lock().unwrap().kiss_out);
+        for f in out {
+            let wire=packet::kiss_encode(&f);
+            for (i,(c,_)) in clients.iter_mut().enumerate() {
+                c.set_nonblocking(false).ok(); c.set_write_timeout(Some(Duration::from_secs(2))).ok();
+                if c.write_all(&wire).is_err() { dead.push(i); }
+                c.set_nonblocking(true).ok();
+            }
+        }
+        dead.sort_unstable(); dead.dedup();
+        for i in dead.into_iter().rev() { clients.remove(i); eprintln!("KISS: client disconnected"); }
+        shared.lock().unwrap().kiss_clients=clients.len() as u32;
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Packet transmitter: waits for a clear channel (carrier sense plus p-persistence, as KISS TNCs do), keys the radio
+/// through the same checks as WSJT-X (licence data segments, USB, not in the Tuner, time limit, safety state),
+/// sends the queued frames as one AFSK burst, and un-keys.
+fn packet_transmitter(shared:Arc<Mutex<Rx>>,stop:Arc<AtomicBool>) {
+    let mut seed=0x9E37_79B9_7F4A_7C15u64 ^ u64::from(std::process::id());
+    let mut rand=move||{ seed^=seed<<13; seed^=seed>>7; seed^=seed<<17; (seed>>56) as u8 };
+    let mut told_off=false;
+    while !stopped(&stop) {
+        thread::sleep(Duration::from_millis(20));
+        let params={
+            let mut rx=shared.lock().unwrap();
+            if rx.kiss_tx.is_empty() { continue; }
+            if rx.tx.policy.is_none() {
+                let n=rx.kiss_tx.len() as u64; rx.kiss_tx.clear(); rx.packet_dropped+=n;
+                if !told_off { eprintln!("Packet: transmit is off (receive only{}); frames are not sent",if rx.no_fw_check {": KiwiSDR"} else {""}); told_off=true; }
+                continue;
+            }
+            let busy=rx.packet.as_ref().is_some_and(packet::Demod::busy);
+            if busy || rx.tuner || rx.tx.keyed || rx.tx.key_req.is_some() || !rx.connected { None } else { Some(rx.kiss) }
+        };
+        let Some(p)=params else { thread::sleep(Duration::from_millis(100)); continue; };
+        // p-persistence: transmit now with probability (P+1)/256, else wait a slot and listen again.
+        if rand()>p.persist { thread::sleep(Duration::from_millis(u64::from(p.slot).max(1)*10)); continue; }
+        let frames:Vec<Vec<u8>>={
+            let mut rx=shared.lock().unwrap();
+            let mut v=Vec::new(); let mut bytes=0;
+            while let Some(f)=rx.kiss_tx.front() { if !v.is_empty() && bytes+f.len()>1500 { break; } bytes+=f.len(); v.push(rx.kiss_tx.pop_front().unwrap()); if v.len()>=4 { break; } }
+            v
+        };
+        let audio=packet::modulate(&frames,u32::from(p.txdelay)*10,u32::from(p.txtail)*10,0.5);
+        { let mut rx=shared.lock().unwrap();
+          rx.tx.data_req=true; rx.tx.key_req=Some(true); rx.tx.refused=None;
+          rx.tx.voice_at=Some(Instant::now()); rx.tx.voice_down=Downsampler::new(); }
+        // Wait for the radio worker to key (it re-reads the dial for the licence check first).
+        let t=Instant::now();
+        let keyed=loop {
+            thread::sleep(Duration::from_millis(10));
+            let mut rx=shared.lock().unwrap();
+            rx.tx.voice_at=Some(Instant::now());
+            if rx.tx.keyed { break true; }
+            if let Some(why)=rx.tx.refused.clone() { eprintln!("Packet: not sent ({why})"); break false; }
+            if !rx.tx.data_req || t.elapsed()>Duration::from_secs(3) { rx.tx.key_req=None; rx.tx.data_req=false; eprintln!("Packet: not sent (the radio didn't key)"); break false; }
+        };
+        if !keyed { shared.lock().unwrap().packet_dropped+=frames.len() as u64; continue; }
+        eprintln!("Packet: sending {} frame(s), {:.1} s",frames.len(),audio.len() as f64/packet::TX_RATE);
+        let ahead=(NG_TX_HZ*0.15) as usize;
+        let mut ok=true;
+        for block in audio.chunks(960) {
+            loop {
+                let rx=shared.lock().unwrap();
+                if !rx.tx.keyed || !rx.tx.data_req { ok=false; break; }
+                if rx.tx.queue.len()<ahead { break; }
+                drop(rx); thread::sleep(Duration::from_millis(5));
+            }
+            if !ok { break; }
+            let mut rx=shared.lock().unwrap();
+            rx.tx.voice_at=Some(Instant::now());
+            queue_tx_audio(&mut rx,block);
+        }
+        // Let the queue drain to the radio, then un-key.
+        while ok && !stopped(&stop) {
+            let mut rx=shared.lock().unwrap();
+            if !rx.tx.keyed { break; }
+            rx.tx.voice_at=Some(Instant::now());
+            if rx.tx.queue.is_empty() { break; }
+            drop(rx); thread::sleep(Duration::from_millis(10));
+        }
+        let mut rx=shared.lock().unwrap();
+        if rx.tx.data_req { rx.tx.key_req=Some(false); }
+        if ok { rx.packet_tx+=frames.len() as u64; } else { rx.packet_dropped+=frames.len() as u64; eprintln!("Packet: burst cut short (transmit stopped)"); }
+    }
 }
 /// Morse decoder output for the app: new text (may be empty), the tone, speed and whether a signal is held.
 fn cw_json(d:&CwDecoder,text:&str)->String {
@@ -961,7 +1109,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         "\"firmware\":{},\"firmware_tx_block\":{},\"rx_restarts\":{},\"radio_up_s\":{},\"warming_up\":{},\"drift_hz_min\":{},\"drift_n\":{},",
         "\"tx_pitch_hz\":{},\"tx_pitch_max_hz\":{},\"tx_clip_pct\":{},\"tx_warnings\":{},\"radio_refused\":{},",
         "\"port\":{},\"driver_warning\":{},\"volume\":{},\"agc\":{},\"rigctld_port\":{},\"rigctld_clients\":{},",
-        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{},\"phone\":{},\"phone_keyed\":{},\"phone_block\":{},\"port_serial\":{},\"fw_trusted\":{},\"data_link\":{},\"data_keyed\":{},\"kiwi_error\":{}}}"),
+        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{},\"phone\":{},\"phone_keyed\":{},\"phone_block\":{},\"port_serial\":{},\"fw_trusted\":{},\"data_link\":{},\"data_keyed\":{},\"kiwi_error\":{},\"kiss_port\":{},\"kiss_clients\":{},\"packet_rx\":{},\"packet_tx\":{},\"packet_dropped\":{},\"packet_busy\":{}}}"),
         uptime.as_secs_f64(),m.simulate,json_opt(rx.kiwi_now.clone().or_else(||if rx.kiwi_error.is_some() {None} else {m.kiwi.clone()}).as_deref().map(json_str)),m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
         rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,
         json_str(&policy),m.max_tx,json_str(&format!("{:?}",rx.tx.safety.state)),rx.tx.keyed,json_opt(rx.tx.safety.last_fault.map(|f|json_str(&format!("{f:?}")))),
@@ -981,7 +1129,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         json_opt(m.rigctld),rx.rigctl_clients,
         json_opt(rx.radio_mode.map(|c|json_str(mode_name(c)))),rx.mode_unconfirmed,rx.tuner,
         rx.tx.phone,rx.tx.phone_req && rx.tx.keyed,json_opt(phone_allowed(rx.tx.policy,rx.radio_hz,rx.radio_mode).err().map(|e|json_str(&e))),
-        json_opt(rx.port_serial.as_deref().map(json_str)),rx.fw_trusted,rx.tx.data_link,rx.tx.data_req && rx.tx.keyed,json_opt(rx.kiwi_error.as_deref().map(json_str)))
+        json_opt(rx.port_serial.as_deref().map(json_str)),rx.fw_trusted,rx.tx.data_link,rx.tx.data_req && rx.tx.keyed,json_opt(rx.kiwi_error.as_deref().map(json_str)),json_opt(m.kiss),rx.kiss_clients,rx.packet.as_ref().map_or(0,|d|d.frames),rx.packet_tx,rx.packet_dropped,rx.packet.as_ref().is_some_and(packet::Demod::busy))
 }
 /// The WSJT-X instance last heard on UDP: where to send replies, its id, and when it was heard.
 type WsjtxPeer=(SocketAddr,String,Instant);
@@ -1317,6 +1465,20 @@ fn run(o:Options)->Result<()> {
         },
         None=>None,
     };
+    let kiss_port=match o.kiss {
+        Some(port)=>match TcpListener::bind(("127.0.0.1",port)) {
+            Ok(l)=>{
+                l.set_nonblocking(true)?;
+                shared.lock().unwrap().packet=Some(packet::Demod::new());
+                let (sh,st)=(shared.clone(),stop.clone()); thread::spawn(move||serve_kiss(l,sh,st));
+                let (sh,st)=(shared.clone(),stop.clone()); thread::spawn(move||packet_transmitter(sh,st));
+                println!("KISS TNC: 127.0.0.1:{port} (300 baud AFSK 1600/1800 Hz; {})",if o.tx {"transmits through the same checks as WSJT-X"} else {"receive only"});
+                Some(port)
+            },
+            Err(e)=>{ eprintln!("WARNING: KISS port {port} unavailable ({e}); is Dire Wolf running? Continuing without the packet modem"); None },
+        },
+        None=>None,
+    };
     let peer:Arc<Mutex<Option<WsjtxPeer>>>=Arc::new(Mutex::new(None));
     let udp=match o.wsjtx_port {
         Some(port)=>{
@@ -1351,7 +1513,7 @@ fn run(o:Options)->Result<()> {
         });
     }
     let status_shared=shared.clone(); let status_stop=stop.clone();
-    let status_worker={ let meta=StatusMeta{listen:o.listen,simulate:o.simulate,kiwi:o.kiwi.as_ref().map(KiwiConfig::label),policy,max_tx:o.max_tx,dial:o.hz,wsjtx_port:o.wsjtx_port,wsjtx_seen:peer.clone(),rigctld:rigctld_port}; let app=o.app;
+    let status_worker={ let meta=StatusMeta{listen:o.listen,simulate:o.simulate,kiwi:o.kiwi.as_ref().map(KiwiConfig::label),policy,max_tx:o.max_tx,dial:o.hz,wsjtx_port:o.wsjtx_port,wsjtx_seen:peer.clone(),rigctld:rigctld_port,kiss:kiss_port}; let app=o.app;
       thread::spawn(move|| {
         let mut tick=0u32; let mut sent=0u64;
         while !stopped(&status_stop) {
@@ -1422,7 +1584,7 @@ fn main()->Result<()> {
         return Ok(());
     }
     if args.is_empty() || args==["--help"] {
-        println!("Experimental (tr)uSDX nG TCI engine. Receive only unless --tx is given.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --kiwi HOST[:PORT] --kiwi-user CALLSIGN [--kiwi-password P] --dial-hz HZ   (a KiwiSDR as a receive-only test source)\n  --port DEVICE|auto --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--rigctld 4532] [--capture NEWFILE]\n       [--tx (--license technician|general|extra | --allow-any-frequency) [--max-tx-seconds 150]] [--app [--wsjtx-udp 2237]]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nTransmit uses the nG firmware format and only inside your licence's data segments, unless\n--allow-any-frequency (no frequency check; the control operator is responsible). A safety trip locks TX out\nuntil restart. Software is not a hardware interlock. Ctrl+C stops.");
+        println!("Experimental (tr)uSDX nG TCI engine. Receive only unless --tx is given.\n  --list\n  --simulate --dial-hz 7038600 [--seconds 10]\n  --kiwi HOST[:PORT] --kiwi-user CALLSIGN [--kiwi-password P] --dial-hz HZ   (a KiwiSDR as a receive-only test source)\n  --port DEVICE|auto --dial-hz HZ [--legacy] [--stop-bits 1|2] [--rx-rate HZ] [--listen PORT] [--rigctld 4532] [--kiss 8001] [--capture NEWFILE]\n       [--tx (--license technician|general|extra | --allow-any-frequency) [--max-tx-seconds 150]] [--app [--wsjtx-udp 2237]]\n  --replay CAPTURE NEW.wav RATE [--legacy]\nTransmit uses the nG firmware format and only inside your licence's data segments, unless\n--allow-any-frequency (no frequency check; the control operator is responsible). A safety trip locks TX out\nuntil restart. Software is not a hardware interlock. Ctrl+C stops.");
         return Ok(());
     }
     run(parse(args.into_iter())?)
@@ -1516,7 +1678,7 @@ mod tests {
         let mut rx=Rx::with_tx(Some(TxPolicy::Segments(License::Extra)),Duration::from_secs(150));
         rx.tx.refused=Some("dial 7300000 Hz is \"outside\" data\nsegments \\ x".into());
         rx.radio_hz=Some(7_074_000);
-        let m=StatusMeta{listen:50001,simulate:true,kiwi:None,policy:Some(TxPolicy::Segments(License::Extra)),max_tx:150,dial:7_074_000,wsjtx_port:None,wsjtx_seen:Arc::new(Mutex::new(None)),rigctld:Some(4532)};
+        let m=StatusMeta{listen:50001,simulate:true,kiwi:None,policy:Some(TxPolicy::Segments(License::Extra)),max_tx:150,dial:7_074_000,wsjtx_port:None,wsjtx_seen:Arc::new(Mutex::new(None)),rigctld:Some(4532),kiss:None};
         let line=status_json(&rx,&m,Duration::from_millis(1500));
         assert!(!line.contains('\n'));
         for part in ["\"tx_policy\":\"extra\"","\"radio_dial_hz\":7074000","\"observed_hz\":null","\"tx_fault\":null","\"tci_port\":50001",
@@ -2021,7 +2183,7 @@ mod tx_end_to_end {
         assert!(out.starts_with("TRUSDX_DECODE {") && out.contains("\"message\":\"CQ WA9ABC EN50\""),"{out}");
     }
     // ---- Field-notes features (nG health checks, radio controls, Hamlib) ----
-    fn meta()->StatusMeta { StatusMeta{listen:50001,simulate:true,kiwi:None,policy:None,max_tx:150,dial:14_074_000,wsjtx_port:None,wsjtx_seen:Arc::new(Mutex::new(None)),rigctld:None} }
+    fn meta()->StatusMeta { StatusMeta{listen:50001,simulate:true,kiwi:None,policy:None,max_tx:150,dial:14_074_000,wsjtx_port:None,wsjtx_seen:Arc::new(Mutex::new(None)),rigctld:None,kiss:None} }
     #[test] fn stalled_receive_stream_is_restarted_and_counted() {
         let st=Station::start(14_074_000,Some(License::Extra),Duration::from_secs(150));
         st.radio.stall();
@@ -2139,6 +2301,49 @@ mod tx_end_to_end {
         let line=status_json(&st.shared.lock().unwrap(),&meta(),Duration::ZERO);
         assert!(line.contains("roll-off") && line.contains("\"tx_pitch_max_hz\":23"),"{line}");
         let (_,r)=st.finish(); r.unwrap();
+    }
+    #[test] fn packet_frame_goes_out_through_the_radio_and_decodes_back() {
+        let st=Station::start(14_105_000,Some(License::Extra),Duration::from_secs(150));
+        assert!(st.wait(|s|s.shared.lock().unwrap().radio_mode==Some(2),3.0),"radio in USB");
+        let frame:Vec<u8>=(0..120u32).map(|i|(i*29+7) as u8).collect();
+        { let mut rx=st.shared.lock().unwrap(); rx.packet=Some(packet::Demod::new()); rx.kiss_tx.push_back(frame.clone()); }
+        let (sh,stp)=(st.shared.clone(),st.stop.clone());
+        let txer=thread::spawn(move||packet_transmitter(sh,stp));
+        assert!(st.wait(|s|s.shared.lock().unwrap().packet_tx==1,20.0),"burst sent");
+        assert!(st.wait(|s|{ let rx=s.shared.lock().unwrap(); !rx.tx.keyed && !rx.tx.data_req },3.0),"un-keyed afterwards");
+        let sent=st.radio.log().transmissions.last().cloned().unwrap();
+        // What the radio transmitted (8-bit audio at the nG transmit rate), heard back at the receive rate.
+        let step=tx::NG_TX_HZ/packet::RX_RATE; let mut heard=vec![128u8;3000]; let mut t=0.0;
+        while (t as usize)+1<sent.len() { let i=t as usize; let f=t-i as f64; heard.push((f64::from(sent[i])*(1.0-f)+f64::from(sent[i+1])*f).round() as u8); t+=step; }
+        heard.extend([128u8;3000]);
+        assert_eq!(packet::Demod::new().push(&heard),vec![frame]);
+        st.stop.store(true,Ordering::Relaxed); txer.join().unwrap();
+    }
+    #[test] fn kiss_tcp_server_passes_frames_both_ways() {
+        let shared=Arc::new(Mutex::new(Rx::with_tx(None,Duration::from_secs(150))));
+        let stop=Arc::new(AtomicBool::new(false));
+        let l=TcpListener::bind(("127.0.0.1",0)).unwrap(); let port=l.local_addr().unwrap().port(); l.set_nonblocking(true).unwrap();
+        let (sh,st)=(shared.clone(),stop.clone()); let h=thread::spawn(move||serve_kiss(l,sh,st));
+        let mut c=TcpStream::connect(("127.0.0.1",port)).unwrap(); c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let data=vec![0x42,packet::FEND,0x43];
+        c.write_all(&packet::kiss_encode(&data)).unwrap();
+        c.write_all(&[packet::FEND,0x01,25,packet::FEND]).unwrap();
+        let t=Instant::now(); while t.elapsed()<Duration::from_secs(3) && (shared.lock().unwrap().kiss_tx.is_empty() || shared.lock().unwrap().kiss.txdelay!=25) { thread::sleep(Duration::from_millis(10)); }
+        { let rx=shared.lock().unwrap(); assert_eq!(rx.kiss_tx.front(),Some(&data)); assert_eq!(rx.kiss.txdelay,25); assert_eq!(rx.kiss_clients,1); }
+        shared.lock().unwrap().kiss_out.push(vec![7,packet::FEND,8]);
+        let mut got=[0u8;16]; let n=c.read(&mut got).unwrap();
+        assert_eq!(&got[..n],&packet::kiss_encode(&[7,packet::FEND,8])[..]);
+        stop.store(true,Ordering::Relaxed); h.join().unwrap();
+    }
+    #[test] fn packet_is_not_sent_without_transmit() {
+        let shared=Arc::new(Mutex::new(Rx::with_tx(None,Duration::from_secs(150))));
+        let stop=Arc::new(AtomicBool::new(false));
+        { let mut rx=shared.lock().unwrap(); rx.connected=true; rx.kiss_tx.push_back(vec![1;20]); }
+        let (sh,st)=(shared.clone(),stop.clone());
+        let h=thread::spawn(move||packet_transmitter(sh,st));
+        let t=Instant::now(); while t.elapsed()<Duration::from_secs(1) && shared.lock().unwrap().packet_dropped==0 { thread::sleep(Duration::from_millis(10)); }
+        let rx=shared.lock().unwrap(); assert_eq!((rx.packet_dropped,rx.packet_tx,rx.tx.key_req),(1,0,None)); drop(rx);
+        stop.store(true,Ordering::Relaxed); h.join().unwrap();
     }
     #[test] fn kiwi_switch_command_and_hamlib_between_sessions() {
         let shared=Mutex::new(Rx::with_tx(None,Duration::from_secs(150)));

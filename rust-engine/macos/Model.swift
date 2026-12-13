@@ -10,6 +10,13 @@ struct EngineStatus: Decodable {
     var simulated: Bool
     var kiwi: String?
     var kiwiError: String?
+    // Packet modem / KISS TNC (engine 0.7)
+    var kissPort: Int?
+    var kissClients: Int?
+    var packetRx: Int?
+    var packetTx: Int?
+    var packetDropped: Int?
+    var packetBusy: Bool?
     var tciPort: Int
     var startDialHz: UInt64
     var connected: Bool
@@ -513,6 +520,13 @@ final class Engine {
     var soundLinkLevel: Float = 0
     /// Seconds of receive audio delivered into BierWave RX since the link started.
     var soundLinkSeconds = 0
+    /// Built-in packet modem and KISS TNC (Reticulum, APRS): applies at the next engine start.
+    var packetEnabled = UserDefaults.standard.object(forKey: "packetEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(packetEnabled, forKey: "packetEnabled") }
+    }
+    var kissPort = UserDefaults.standard.object(forKey: "kissPort") as? Int ?? 8001 {
+        didSet { UserDefaults.standard.set(kissPort, forKey: "kissPort") }
+    }
     var driverInstalled = SoundLink.installed
     /// Manual logging, lookups, recording, transcription and CW (Station.swift). Observable on its own.
     @ObservationIgnored let desk = LogDesk()
@@ -675,10 +689,12 @@ final class Engine {
             a += ["--kiwi", k.address, "--kiwi-user", myCall.trimmingCharacters(in: .whitespaces).uppercased()]
             if !k.password.isEmpty { a += ["--kiwi-password", k.password] }
             if rigctldEnabled { a += ["--rigctld", String(rigctldPort)] }
+            if packetEnabled { a += ["--kiss", String(kissPort)] }
             return a
         }
         if simulate { a.append("--simulate") } else { a += ["--port", port] }
         if rigctldEnabled { a += ["--rigctld", String(rigctldPort)] }
+        if packetEnabled { a += ["--kiss", String(kissPort)] }
         if captureEnabled, !simulate, let url = captureURL { a += ["--capture", url.path] }
         if txEnabled {
             a.append("--tx")

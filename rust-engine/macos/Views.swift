@@ -1960,6 +1960,19 @@ struct SettingsTab: View {
                         if !e.soundLinkNote.isEmpty { note(e.soundLinkOn ? "\(e.soundLinkNote) · \(e.soundLinkSeconds) s of receive audio delivered" : e.soundLinkNote) }
                         note("In the program: input BierWave RX, output BierWave TX, rig Hamlib NET rigctl at 127.0.0.1:\(e.status?.rigctldPort ?? 4532), PTT by CAT. Transmit gets the same checks as WSJT-X. Not available on a KiwiSDR.")
                     }
+                    Panel(title: "Packet modem (Reticulum, APRS)", icon: "point.3.connected.trianglepath.dotted", iconColor: Theme.cyan) {
+                        HStack {
+                            Toggle("KISS TNC on 127.0.0.1 port", isOn: $e.packetEnabled).toggleStyle(.switch)
+                            TextField("", value: $e.kissPort, format: .number.grouping(.never)).frame(width: 60).disabled(!e.packetEnabled)
+                            Spacer()
+                            if let s = e.status, s.kissPort != nil {
+                                if s.packetBusy == true { Text("channel busy").foregroundStyle(Theme.amber).font(.system(size: 11)) }
+                                Text("\(s.kissClients ?? 0) client\(s.kissClients == 1 ? "" : "s") · heard \(s.packetRx ?? 0) · sent \(s.packetTx ?? 0)\((s.packetDropped ?? 0) > 0 ? " · not sent \(s.packetDropped ?? 0)" : "")")
+                                    .foregroundStyle(Theme.text2).font(.system(size: 11)).monospacedDigit()
+                            }
+                        }.disabled(e.running)
+                        note("300 baud AFSK, tones 1600/1800 Hz in USB (HF packet; 30 m APRS is 10.1476 MHz dial). Reticulum: a TCPClientInterface to 127.0.0.1:\(e.kissPort) with kiss_framing = True. Waits for a clear channel; transmit gets the same checks as WSJT-X and is off on a KiwiSDR. Changes apply at the next Start.")
+                    }
                     Panel(title: "Reference data (offline)", icon: "externaldrive", iconColor: Theme.cyan) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
