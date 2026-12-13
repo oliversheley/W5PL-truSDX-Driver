@@ -296,8 +296,9 @@ fn property(obj: ObjectId, a: &PropertyAddress) -> Option<Value> {
             _ if sel(b"clkd") => Some(U32(0)),
             _ if sel(b"livn") => Some(U32(1)),
             _ if sel(b"goin") => Some(U32(u32::from(lock(i).clients > 0))),
-            _ if sel(b"dflt") => Some(U32(1)),
-            _ if sel(b"sflt") => Some(U32(0)),
+            // Never eligible as the Mac's default or alert device: macOS could otherwise move everyday sound (Chrome,
+            // music) onto a loopback nobody hears, e.g. when AirPods reconnect. Programs still pick these by name or UID.
+            _ if sel(b"dflt") || sel(b"sflt") => Some(U32(0)),
             _ if sel(b"ltnc") || sel(b"saft") => Some(U32(0)),
             _ if sel(b"ctrl") => Some(Ids(Vec::new())),
             _ if sel(b"nsrt") => Some(F64(SAMPLE_RATE)),
