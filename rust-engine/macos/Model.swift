@@ -8,6 +8,16 @@ import Observation
 struct EngineStatus: Decodable {
     var uptimeS: Double
     var simulated: Bool
+    var kiwi: String?
+    var kiwiError: String?
+    var wfError: String?
+    // Packet modem / KISS TNC (engine 0.7)
+    var kissPort: Int?
+    var kissClients: Int?
+    var packetRx: Int?
+    var packetTx: Int?
+    var packetDropped: Int?
+    var packetBusy: Bool?
     var tciPort: Int
     var startDialHz: UInt64
     var connected: Bool
@@ -77,6 +87,9 @@ struct EngineStatus: Decodable {
     // Emergency fast start: the radio's USB serial, and whether nG is trusted from an earlier session (unconfirmed).
     var portSerial: String?
     var fwTrusted: Bool?
+    // Sound-device link (engine 0.7): BierWave TX audio is being captured, and a Hamlib PTT over is on the air.
+    var dataLink: Bool?
+    var dataKeyed: Bool?
 }
 
 struct ClockMsg: Decodable { var server: String; var ok: Bool; var offsetMs: Double?; var rttMs: Double?; var error: String?; var answered: Int?; var asked: Int? }
@@ -215,6 +228,9 @@ struct QSO: Codable, Identifiable {
     var myGrid: String
     var qrzLogId: String? = nil
     var lotwSent: Bool? = nil
+    /// Receive recording made during the contact (a WAV file on this Mac) and what the transcriber heard.
+    var recording: String? = nil
+    var transcript: String? = nil
 }
 
 enum Callsign {
@@ -312,6 +328,14 @@ struct BandMarker: Identifiable {
 
 enum Phase { case stopped, starting, running, stopping }
 enum TxMode: String { case segments, anyFrequency }
+
+/// A KiwiSDR used as a receive-only test source in place of the radio.
+struct KiwiSite: Codable, Identifiable, Hashable {
+    var id: String { address }
+    var name: String
+    var address: String      // host or host:port
+    var password: String = ""
+}
 /// US licence class; the engine enforces its HF data segments (47 CFR 97.301, 97.305(c), ITU Region 2).
 enum LicenseClass: String, CaseIterable, Identifiable {
     case technician, general, extra
@@ -368,10 +392,14 @@ final class Engine {
     static let bins = 512
     static let rowsShown = 300
     static let spanHz = 3906.25
-    static let version = "0.6.0"
+    static let version = "0.7.0"
 
     // Persisted settings
     var simulate: Bool { didSet { save() } }
+    /// Receive from a KiwiSDR instead of the radio (receive only).
+    var useKiwi: Bool { didSet { save() } }
+    var kiwis: [KiwiSite] { didSet { save() } }
+    var kiwiSelected: String { didSet { save(); if kiwiSelected != oldValue { switchKiwiLive() } } }
     var port: String { didSet { save() } }
     var dialHz: Int { didSet { save() } }
     var rxRate: Int { didSet { save() } }
@@ -416,11 +444,15 @@ final class Engine {
     var rxVolume: Int { didSet { save() } }
 
     // Session state
-    /// The expert Tuner tab takes the radio while it is open and hands it back when another tab is chosen.
+    /// The expert Tuner tab takes the radio and keeps it, frequency and mode, while you look at the Logbook, Map,
+    /// Tools or Settings. Only Operate (WSJT-X) hands it back: WSJT-X transmits on its own dial in USB, so the radio
+    /// must be back there, in USB, before WSJT-X may key it.
     var tab: Tab = .operate {
         didSet {
             guard tab != oldValue else { return }
-            if tab == .tuner { tuner.enter() } else if oldValue == .tuner { tuner.exit() }
+            if tab == .tuner { tuner.enter() }
+            else if tab == .operate { tuner.exit() }
+            else if oldValue == .tuner { tuner.leaveTab() }
         }
     }
     @ObservationIgnored let tuner = Tuner()
@@ -464,6 +496,9 @@ final class Engine {
     var bandMapHoverHz: UInt64?
     var bandMapRows = 2
     var macroDraft = ""
+    var kiwiDraftAddress = ""
+    var kiwiDraftName = ""
+    var kiwiDraftPassword = ""
     var qrzDraft = ""
     var confirmAnyFrequency = false
     var spots: [Spot] = []
@@ -477,6 +512,25 @@ final class Engine {
     var onBattery = false
     var uploading = false
     @ObservationIgnored let monitor = Monitor()
+    @ObservationIgnored let soundLink = SoundLink()
+    /// Sound-device link to the BierWave RX/TX devices, for JS8Call and other sound-card programs.
+    var soundLinkOn = UserDefaults.standard.bool(forKey: "soundLinkOn") {
+        didSet { UserDefaults.standard.set(soundLinkOn, forKey: "soundLinkOn"); if soundLinkOn != oldValue { applySoundLink() } }
+    }
+    var soundLinkNote = ""
+    var soundLinkLevel: Float = 0
+    /// Seconds of receive audio delivered into BierWave RX since the link started.
+    var soundLinkSeconds = 0
+    /// Built-in packet modem and KISS TNC (Reticulum, APRS): applies at the next engine start.
+    var packetEnabled = UserDefaults.standard.object(forKey: "packetEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(packetEnabled, forKey: "packetEnabled") }
+    }
+    var kissPort = UserDefaults.standard.object(forKey: "kissPort") as? Int ?? 8001 {
+        didSet { UserDefaults.standard.set(kissPort, forKey: "kissPort") }
+    }
+    var driverInstalled = SoundLink.installed
+    /// Manual logging, lookups, recording, transcription and CW (Station.swift). Observable on its own.
+    @ObservationIgnored let desk = LogDesk()
     @ObservationIgnored private var notified: [String: Date] = [:]
     @ObservationIgnored private var lookupPending: Set<String> = []
     @ObservationIgnored private var wfContext: CGContext?
@@ -506,7 +560,8 @@ final class Engine {
         func b(_ k: String, _ v: Bool) -> Bool { d.object(forKey: k) as? Bool ?? v }
         func i(_ k: String, _ v: Int) -> Int { d.object(forKey: k) as? Int ?? v }
         func f(_ k: String, _ v: Double) -> Double { d.object(forKey: k) as? Double ?? v }
-        simulate = b("simulate", true); port = { let p = d.string(forKey: "port") ?? ""; return p.isEmpty ? "auto" : p }()
+        simulate = b("simulate", true); useKiwi = b("useKiwi", false); kiwiSelected = d.string(forKey: "kiwiSelected") ?? ""
+        kiwis = (d.data(forKey: "kiwis")).flatMap { try? JSONDecoder().decode([KiwiSite].self, from: $0) } ?? []; port = { let p = d.string(forKey: "port") ?? ""; return p.isEmpty ? "auto" : p }()
         dialHz = i("dialHz", 14_074_000); rxRate = i("rxRate", 7812); strict = true; listenPort = i("listenPort", 50001)
         txEnabled = b("txEnabled", false); txMode = TxMode(rawValue: d.string(forKey: "txMode") ?? "") ?? .segments; license = LicenseClass(rawValue: d.string(forKey: "license") ?? "") ?? .extra; maxTx = i("maxTx", 150)
         wsjtxEnabled = b("wsjtxEnabled", true); wsjtxPort = i("wsjtxPort", 2237)
@@ -535,13 +590,15 @@ final class Engine {
         timers.append(Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in self?.healthNote() })
         if notifyCalls { Notify.authorize() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refreshSolar(); self?.refreshSpots() }
-        tuner.e = self
+        tuner.e = self; desk.e = self
     }
 
     private func save() {
         guard !snapshot, !loading else { return }
         let d = defaults
-        d.set(simulate, forKey: "simulate"); d.set(port, forKey: "port"); d.set(dialHz, forKey: "dialHz"); d.set(rxRate, forKey: "rxRate")
+        d.set(simulate, forKey: "simulate"); d.set(useKiwi, forKey: "useKiwi"); d.set(kiwiSelected, forKey: "kiwiSelected")
+        if let k = try? JSONEncoder().encode(kiwis) { d.set(k, forKey: "kiwis") }
+        d.set(port, forKey: "port"); d.set(dialHz, forKey: "dialHz"); d.set(rxRate, forKey: "rxRate")
         d.set(strict, forKey: "strict"); d.set(listenPort, forKey: "listenPort"); d.set(txEnabled, forKey: "txEnabled")
         d.set(txMode.rawValue, forKey: "txMode"); d.set(license.rawValue, forKey: "license"); d.set(maxTx, forKey: "maxTx"); d.set(wsjtxEnabled, forKey: "wsjtxEnabled")
         d.set(wsjtxPort, forKey: "wsjtxPort"); d.set(myCall, forKey: "myCall"); d.set(myGrid, forKey: "myGrid"); d.set(macros, forKey: "macros")
@@ -596,20 +653,50 @@ final class Engine {
         if !(7000...9000).contains(rxRate) { return "RX sample rate must be 7000 to 9000 Hz" }
         if !(1...65535).contains(listenPort) { return "TCI port must be 1 to 65535" }
         if wsjtxEnabled && (!(1...65535).contains(wsjtxPort) || wsjtxPort == listenPort) { return "WSJT-X UDP port must be 1 to 65535 and differ from TCI" }
-        if !simulate && port.isEmpty { return "Choose the radio's serial device in Settings" }
+        if useKiwi && kiwi == nil { return "Choose a KiwiSDR in Settings" }
+        if !useKiwi && !simulate && port.isEmpty { return "Choose the radio's serial device in Settings" }
         if rigctldEnabled && (!(1...65535).contains(rigctldPort) || rigctldPort == listenPort || (wsjtxEnabled && rigctldPort == wsjtxPort)) { return "Hamlib port must be 1 to 65535 and differ from the TCI and WSJT-X ports" }
         if txEnabled && !(1...300).contains(maxTx) { return "Maximum transmission must be 1 to 300 s" }
-        if captureEnabled && simulate { return "Capture records a physical radio" }
+        if captureEnabled && (simulate || useKiwi) { return "Capture records a physical radio" }
         if captureEnabled && captureURL == nil { return "Choose where to save the capture" }
         return nil
     }
+    var kiwi: KiwiSite? { kiwis.first { $0.address == kiwiSelected } ?? kiwis.first }
+    var sourceName: String { useKiwi ? "KiwiSDR \(kiwi?.name ?? "")" : (simulate ? "simulated radio" : port) }
+    func addKiwi() {
+        var addr = kiwiDraftAddress.trimmingCharacters(in: .whitespaces)
+        for p in ["http://", "https://", "ws://"] where addr.lowercased().hasPrefix(p) { addr = String(addr.dropFirst(p.count)) }
+        addr = String(addr.split(whereSeparator: { "/?#".contains($0) }).first ?? "")
+        guard !addr.isEmpty, !addr.contains(" ") else { flash("Enter the KiwiSDR's address, like sdr.example.org:8073"); return }
+        let name = kiwiDraftName.trimmingCharacters(in: .whitespaces)
+        kiwis.removeAll { $0.address == addr }
+        kiwis.append(KiwiSite(name: name.isEmpty ? addr : name, address: addr, password: kiwiDraftPassword))
+        kiwiSelected = addr; kiwiDraftAddress = ""; kiwiDraftName = ""; kiwiDraftPassword = ""
+    }
+    /// A running KiwiSDR engine changes Kiwi in place, so Hamlib, TCI and WSJT-X UDP clients stay connected.
+    func switchKiwiLive() {
+        guard running, useKiwi, let k = kiwi, k.address == kiwiSelected else { return }
+        send(k.password.isEmpty ? "KIWI \(k.address)" : "KIWI \(k.address) \(k.password)")
+        note("Switching to KiwiSDR \(k.name)", .app)
+        tuner.wide.clear()
+    }
+    func removeKiwi(_ k: KiwiSite) { kiwis.removeAll { $0.address == k.address }; if kiwiSelected == k.address { kiwiSelected = kiwis.first?.address ?? "" } }
     var engineURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bierwave-engine") }
 
     func arguments() -> [String] {
         var a = ["--app", "--listen", String(listenPort), "--dial-hz", String(dialHz), "--rx-rate", String(rxRate)]
         if wsjtxEnabled { a += ["--wsjtx-udp", String(wsjtxPort)] }
+        if let k = kiwi, useKiwi {
+            // A Kiwi is a receiver: no capture and no transmit arguments. It's told who is listening (your callsign).
+            a += ["--kiwi", k.address, "--kiwi-user", myCall.trimmingCharacters(in: .whitespaces).uppercased()]
+            if !k.password.isEmpty { a += ["--kiwi-password", k.password] }
+            if rigctldEnabled { a += ["--rigctld", String(rigctldPort)] }
+            if packetEnabled { a += ["--kiss", String(kissPort)] }
+            return a
+        }
         if simulate { a.append("--simulate") } else { a += ["--port", port] }
         if rigctldEnabled { a += ["--rigctld", String(rigctldPort)] }
+        if packetEnabled { a += ["--kiss", String(kissPort)] }
         if captureEnabled, !simulate, let url = captureURL { a += ["--capture", url.path] }
         if txEnabled {
             a.append("--tx")
@@ -656,7 +743,7 @@ final class Engine {
                 if !self.pending.isEmpty { self.consume(Data([10])) }
                 if !self.pendingErr.isEmpty { self.consume(Data([10]), stderr: true) }
                 self.process = nil; self.input = nil; self.phase = .stopped; self.status = nil; self.stale = false
-                self.cpu = nil; self.memMB = nil; self.monitor.stop()
+                self.cpu = nil; self.memMB = nil; self.monitor.stop(); self.desk.engineStopped()
                 self.endActivity()
                 self.exitNote = "Engine stopped (exit \(finished.terminationStatus))"
                 self.note(self.exitNote, .app)
@@ -667,7 +754,7 @@ final class Engine {
         }
         do {
             note(txEnabled ? "Starting engine with transmit enabled (\(txMode == .anyFrequency ? "any frequency" : "\(license.name) data segments"))..."
-                 : "Starting receive engine (\(simulate ? "simulated radio" : port))...", .app)
+                 : "Starting receive engine (\(sourceName))...", .app)
             if wsjtxEnabled { note("WSJT-X UDP listener on 127.0.0.1:\(wsjtxPort)", .app) }
             try p.run()
             process = p; input = inp; phase = .starting; exitNote = "Starting"
@@ -869,12 +956,29 @@ final class Engine {
                     UserDefaults.standard.set(serial, forKey: "confirmedNgSerial")   // measured, not trusted: remember it
                 }
                 if phase == .starting {
-                    phase = .running; exitNote = s.simulated ? "Running · simulated radio" : "Running · physical radio"
-                    applyMonitor(); applyFieldMode(); checkClock()
+                    phase = .running; exitNote = s.kiwi.map { "Running · KiwiSDR \($0)" } ?? (s.simulated ? "Running · simulated radio" : "Running · physical radio")
+                    applyMonitor(); applyFieldMode(); checkClock(); desk.engineStarted()
+                    if soundLink.running { send("DATA on") } else if soundLinkOn { applySoundLink() }   // remembered from last time
+                    if tuner.active && useKiwi { tuner.wideFit() }
                 }
             } else { note(line, .warning) }
         } else if line.hasPrefix("TRUSDX_AUDIO ") {
-            if monitorOn, let data = Data(base64Encoded: String(line.dropFirst(13))) { monitor.play([UInt8](data)) }
+            if let data = Data(base64Encoded: String(line.dropFirst(13))) {
+                let bytes = [UInt8](data)
+                if monitorOn { monitor.play(bytes) }
+                if soundLink.running {
+                    soundLink.play(bytes)
+                    let sec = soundLink.fed / 48000
+                    if sec != soundLinkSeconds { soundLinkSeconds = sec }
+                }
+                desk.audio(bytes)
+            }
+        } else if line.hasPrefix("TRUSDX_WF ") {
+            if let m = decode(WfMsg.self, line, "TRUSDX_WF "), let d = Data(base64Encoded: m.bins), tuner.active {
+                tuner.wide.add(start: m.start, span: m.span, bins: [UInt8](d), palette: Engine.palettes[max(0, min(palette, Engine.palettes.count - 1))])
+            }
+        } else if line.hasPrefix("TRUSDX_CW ") {
+            if let m = decode(CwMsg.self, line, "TRUSDX_CW ") { desk.cw(m) }
         } else if line.hasPrefix("TRUSDX_CLOCK ") {
             if let c = decode(ClockMsg.self, line, "TRUSDX_CLOCK ") {
                 clockChecked = Date()
@@ -1010,7 +1114,7 @@ final class Engine {
         [(0, 0, 0), (1, 1, 1)],
         [(0.02, 0.03, 0.14), (0.04, 0.10, 0.42), (0.05, 0.30, 0.85), (0.10, 0.78, 0.95), (0.35, 0.95, 0.40), (1.0, 0.92, 0.20), (1.0, 0.42, 0.10), (1, 1, 1)],
     ]
-    private static let palettes: [[(UInt8, UInt8, UInt8)]] = paletteStops.map { stops in
+    static let palettes: [[(UInt8, UInt8, UInt8)]] = paletteStops.map { stops in
         (0..<256).map { i in
             let t = Double(i) / 255 * Double(stops.count - 1)
             let k = min(Int(t), stops.count - 2); let f = t - Double(k)
@@ -1107,10 +1211,39 @@ final class Engine {
 
     // MARK: monitor, field mode, clock, network services
 
-    private func applyMonitor() {
+    /// The engine sends receive audio when the speaker monitor, a recording or the transcriber needs it.
+    func applyMonitor() {
         guard running else { if !monitorOn { monitor.stop() }; return }
         if monitorOn { monitor.start(); monitor.volume = Float(monitorVolume) } else { monitor.stop() }
-        send("MONITOR \(monitorOn ? 1 : 0)")
+        send("MONITOR \((monitorOn || desk.needsAudio || soundLink.running) ? 1 : 0)")
+    }
+    /// Start or stop the sound-device link. Capturing BierWave TX needs macOS microphone permission (asked once).
+    func applySoundLink() {
+        driverInstalled = SoundLink.installed
+        guard soundLinkOn else {
+            soundLink.stop(); soundLinkLevel = 0
+            if running { send("DATA off") }
+            soundLinkNote = "Off"; applyMonitor(); return
+        }
+        guard driverInstalled else { soundLinkOn = false; soundLinkNote = "BierWave Audio driver isn't installed"; return }
+        SoundLink.requestCapture { [weak self] ok in
+            guard let self = self, self.soundLinkOn else { return }
+            guard ok else {
+                self.soundLinkOn = false
+                self.soundLinkNote = "Microphone permission is off for BierWave (System Settings > Privacy & Security > Microphone)"
+                return
+            }
+            self.soundLink.onLine = { [weak self] line in DispatchQueue.main.async { self?.send(line) } }
+            self.soundLink.onLevel = { [weak self] v in DispatchQueue.main.async { self?.soundLinkLevel = v } }
+            do {
+                try self.soundLink.start()
+                self.soundLinkNote = "On: receive audio in BierWave RX, transmit audio from BierWave TX"
+                if self.running { self.send("DATA on") }
+                self.applyMonitor()
+            } catch {
+                self.soundLinkOn = false; self.soundLinkNote = error.localizedDescription
+            }
+        }
     }
     /// Field mode: on battery (or forced), spectra every 600 ms instead of 200 ms and a slower waterfall.
     var fieldActive: Bool { fieldMode == 1 || (fieldMode == 0 && onBattery) }
@@ -1138,7 +1271,10 @@ final class Engine {
         Task { @MainActor in if let s = try? await SolarService.fetch() { solar = s } }
     }
     func lookup(_ call: String) {
-        guard lookupEnabled, !snapshot, lookups[call] == nil, !lookupPending.contains(call), Callsign.looksLike(call) else { return }
+        guard !snapshot, lookups[call] == nil, !lookupPending.contains(call), Callsign.looksLike(call) else { return }
+        // The offline FCC database first: no network needed, and no request leaves the Mac.
+        if let info = desk.fcc?.lookup(call) { lookups[call] = info; return }
+        guard lookupEnabled else { return }
         lookupPending.insert(call)
         Task { @MainActor in
             if let info = await Lookup.callook(call) { lookups[call] = info }
@@ -1303,6 +1439,28 @@ final class Engine {
         note("QSO logged: \(q.call) \(q.mode) \(Band.of(q.freqHz)?.name ?? "")", .app)
     }
     func deleteQso(_ q: QSO) { qsos.removeAll { $0.id == q.id }; saveQsos() }
+    /// A contact logged by hand (voice, CW) from the Logbook tab.
+    func addQso(_ q: QSO) {
+        qsos.insert(q, at: 0); saveQsos(); flash("Logged \(q.call)")
+        note("QSO logged: \(q.call) \(q.mode) \(Band.of(q.freqHz)?.name ?? "")", .app)
+        if qrzAuto { uploadQRZ([q]) }
+    }
+    func updateQso(_ q: QSO) {
+        guard let i = qsos.firstIndex(where: { $0.id == q.id }) else { return }
+        qsos[i] = q; saveQsos(); flash("Saved \(q.call)")
+    }
+    /// Adds the contacts that aren't already in the log (same call, band and mode within two minutes). Returns how many.
+    func importQsos(_ list: [QSO]) -> Int {
+        var added = 0
+        for q in list {
+            let band = Band.of(q.freqHz)?.name
+            let dup = qsos.contains { $0.call == q.call && Band.of($0.freqHz)?.name == band && $0.mode == q.mode && abs($0.timeOn.timeIntervalSince(q.timeOn)) < 120 }
+            if !dup { qsos.append(q); added += 1 }
+        }
+        qsos.sort { $0.timeOn > $1.timeOn }
+        if added > 0 { saveQsos() }
+        return added
+    }
 
     func adif() -> String { adif(only: qsos) }
     func adif(only list: [QSO]) -> String {
@@ -1318,6 +1476,7 @@ final class Engine {
             out += f("QSO_DATE_OFF", date.string(from: q.timeOff)) + f("TIME_OFF", time.string(from: q.timeOff))
             out += f("FREQ", String(format: "%.6f", Double(q.freqHz) / 1e6)) + f("BAND", Band.of(q.freqHz)?.name.uppercased() ?? "")
             out += f("RST_SENT", q.rstSent) + f("RST_RCVD", q.rstRcvd) + f("TX_PWR", q.txPower) + f("NAME", q.name) + f("COMMENT", q.comments)
+            if let x = desk.entity(q.call) { out += f("COUNTRY", x.name) + f("CQZ", String(x.cq)) + f("ITUZ", String(x.itu)) + f("CONT", x.continent) }
             out += f("STATION_CALLSIGN", q.myCall) + f("MY_GRIDSQUARE", q.myGrid) + "<EOR>\n"
         }
         return out

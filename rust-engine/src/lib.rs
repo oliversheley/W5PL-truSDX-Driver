@@ -13,3 +13,6 @@ pub mod sntp;
 pub mod health;
 pub mod rigctl;
 pub mod ports;
+pub mod cw;
+pub mod packet;
+pub mod kiwi;

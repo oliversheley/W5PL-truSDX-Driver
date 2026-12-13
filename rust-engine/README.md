@@ -70,7 +70,7 @@ Remaining gates: full byte-level nG qualification, actual WSJT-X reception, hard
 
 Tabs: **Operate** (frequency, band and mode presets, transmit with HALT TX, audio meters and monitor; spectrum /
 waterfall / combined scope; Decode, Messages and Band Activity with a detail card to call, log or copy),
-**Logbook** (ADIF export, QRZ and LoTW upload), **Map** (stations heard, PSK Reporter "who hears me", grey line,
+**Logbook** (voice and CW logging, search and edit, ADIF import and export, QRZ and LoTW upload, recording, transcription and the CW decoder), **Map** (stations heard, PSK Reporter "who hears me", grey line,
 solar conditions), **Tools** (DT timing, clock check, capture and replay, diagnostics, log) and **Settings**.
 A menu-bar item shows `BierWave · Off / RX / TX / LOCK / ?`.
 
@@ -95,6 +95,39 @@ Field mode (automatic on battery) slows the spectrum to every 600 ms.
 Performance: the app uses macOS 14 Observation, so panels redraw only for data they show; the waterfall colours
 only each new line. The engine needs well under 1% of one core.
 
+### KiwiSDR as a test source
+
+Settings > Radio > Connection > **KiwiSDR** receives from a KiwiSDR instead of the radio: add Kiwis by name and
+address (host:port, as in the Kiwi's web address; a password only if the Kiwi needs one) and pick one. The engine
+(`src/kiwi.rs`, `--kiwi HOST[:PORT] --kiwi-user CALLSIGN`) opens the Kiwi's audio WebSocket, identifies as your
+callsign, converts its 12 kHz audio to the radio's 7812.5 Hz format and serves it through the same path as the radio,
+so the waterfall, Tuner, CW decoder, transcription, recording and WSJT-X all work on it, and tuning or changing mode
+in BierWave retunes the Kiwi. It is receive only: transmit arguments are never passed and `TX` is refused. One
+listener slot is used, with the keepalive the Kiwi expects; a Kiwi that is full, needs a password, is down or ends the
+session is not retried. `--capture` works with `--kiwi` for off-air test recordings (`--replay` makes a WAV).
+
+### Logbook tab: voice and CW contacts
+
+- **Log a contact:** type the call and press Return. Frequency and mode (SSB for either sideband) come from the radio,
+  the start time from when you typed the call, the end time from when you log; reports default to 59 or 599.
+  Double-click a row to edit it (times in UTC), or search by call, name, country, band or mode.
+- **Offline lookups** (Settings > Reference data, downloaded once): AD1C's cty.dat gives country, continent, CQ and
+  ITU zones and the beam heading and distance (set your grid) for any callsign, including portable forms such as
+  VP2E/K0ABC; the FCC's weekly amateur file, kept as a small SQLite database, gives US licensees' name, class and
+  location. The FCC database is used before callook.info, so lookups work with no network. Exports add COUNTRY, CQZ,
+  ITUZ and CONT.
+- **ADIF import** adds contacts not already in the log (same call, band and mode within 2 minutes).
+- **Record** writes the receive audio exactly as the radio sends it (8-bit, 7812 Hz WAV) to Music > BierWave
+  Recordings; contacts logged while recording link to the file.
+- **Transcribe (experimental):** Apple's on-device speech recogniser (no audio leaves the Mac; needs Dictation's
+  on-device model). It does well on strong, clear SSB and poorly near the noise. Callsigns it hears in phonetics
+  ("Kilo Zero Alpha Bravo Charlie") are offered as candidates; nothing is logged until you press Log. Transcripts
+  are kept as one text file per UTC day.
+- **CW decoder** (engine, `src/cw.rs`; app command `CW auto|<Hz>|0`, output `TRUSDX_CW {...}`): finds the strongest
+  steady tone between 300 and 1200 Hz (or uses the one you pick), tracks the sender's speed (5-50 WPM) and decodes
+  to text. Tested on synthetic CW: clean copy down to about 4 dB SNR in its 200 Hz filter, garbage below; like any
+  machine decoder it struggles with QRM, deep fading and irregular hand-sending. Receive only.
+
 ### Signing
 
 CI builds an ad-hoc signed app (first launch: right-click, Open). For a Developer ID signed and notarised build,
@@ -104,6 +137,39 @@ add these repository secrets; the workflow then signs, notarises and staples aut
 
 CI also runs the app in snapshot mode (`TRUSDX_SNAPSHOT_DIR=dir`) against the simulated radio, a TCI client and
 a demo WSJT-X feed labelled `DEMO` with example callsigns (`macos/ci/`), and uploads a PNG of every tab.
+
+## JS8Call and other sound-card programs
+
+`audio-driver/` builds **BierWave Audio**, two virtual sound devices (BierWave RX, BierWave TX). Turn on
+Settings > Sound devices in the app, then set the program to: input BierWave RX, output BierWave TX, rig
+Hamlib NET rigctl at 127.0.0.1:4532, PTT by CAT. The app plays receive audio into BierWave RX and sends what the
+program plays into BierWave TX to the engine (`DATA on|off`, `TXAUDIO <base64 f32le 48 kHz>`). A Hamlib `T 1`
+keys only while that link is on, and the over gets the same checks as WSJT-X's (data segments for the dial the
+radio reports, USB, not in the Tuner, firmware, time limit); it un-keys if the audio stops. Never on a KiwiSDR.
+
+## Packet modem and KISS TNC (Reticulum, APRS)
+
+`--kiss 8001` (on by default in the app) runs a built-in HF packet modem: 300 baud AFSK, mark 1600 Hz and space
+1800 Hz in the USB passband, HDLC framing with CRC-16/X.25, five decoders spread ±60 Hz for mistuned stations.
+It serves KISS over TCP on 127.0.0.1:8001 (Dire Wolf's port), so no other software sits between the radio and
+the client. Frames are carried as-is: AX.25 for APRS, raw packets for Reticulum.
+
+Reticulum (`~/.reticulum/config`):
+
+```
+  [[BierWave HF Packet]]
+    type = TCPClientInterface
+    interface_enabled = true
+    target_host = 127.0.0.1
+    target_port = 8001
+    kiss_framing = True
+    bitrate = 300
+```
+
+Transmit waits for a clear channel (carrier detect plus KISS p-persistence and slot time, which clients may set),
+then keys through the same path as WSJT-X: licence data segments for the dial the radio reports, USB, not while
+the Tuner has the radio, the time limit and the safety state. With a KiwiSDR, or without `--tx`, it receives
+only and counts frames it could not send.
 
 ## Capture and replay
 
