@@ -1,12 +1,12 @@
 #!/bin/bash
-# Developer ID signing and notarisation for build/BierWave.app. Used by CI only when these are set:
+# Developer ID signing and notarisation for build/app.noindex/BierWave.app. Used by CI only when these are set:
 #   MACOS_CERT_P12        base64 of the "Developer ID Application" certificate + key exported as .p12
 #   MACOS_CERT_PASSWORD   password of that .p12
 #   AC_API_KEY_P8         base64 of an App Store Connect API key (.p8) with Developer access
 #   AC_API_KEY_ID, AC_API_ISSUER   that key's ID and issuer ID
 set -euo pipefail
 cd "$(dirname "$0")/.."
-APP="build/BierWave.app"
+APP="build/app.noindex/BierWave.app"
 KC="$RUNNER_TEMP/signing.keychain-db"; KCPASS="$(uuidgen)"
 security create-keychain -p "$KCPASS" "$KC"
 security set-keychain-settings -lut 3600 "$KC"

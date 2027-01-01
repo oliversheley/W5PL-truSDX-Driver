@@ -6,8 +6,9 @@ cd "$(dirname "$0")/.."
 if ! command -v cargo >/dev/null && [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
 command -v cargo >/dev/null || { echo "Rust is not installed: see https://rustup.rs"; exit 1; }
 cargo build --locked --release
-APP="build/BierWave.app"
-rm -rf "$APP"
+# Built inside a ".noindex" folder so Spotlight lists only the installed copy in /Applications.
+APP="build/app.noindex/BierWave.app"
+rm -rf "$APP" build/BierWave.app
 mkdir -p "$APP/Contents/MacOS"
 # Newer SDKs implement parts of SwiftUI (e.g. @State) as compiler plugins that ship inside the SDK. Xcode passes
 # their location automatically; a plain swiftc run from the Command Line Tools must be told.
