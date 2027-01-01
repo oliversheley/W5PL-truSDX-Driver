@@ -402,7 +402,7 @@ struct TopBar: View {
                 (Text("Bier").foregroundColor(.white) + Text("Wave").foregroundColor(Theme.amber)
                  + Text("  v\(String(Engine.version.prefix(3)))").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text2))
                     .font(.system(size: 18, weight: .bold))
-                Text("for (tr)uSDX / nG  ·  FT8  ·  WSPR  ·  JS8Call  ·  TCI").font(.system(size: 11)).foregroundStyle(Theme.text2)
+                Text("for (tr)uSDX / nG  ·  FT8  ·  WSPR  ·  CW  ·  JS8Call").font(.system(size: 11)).foregroundStyle(Theme.text2)
             }
             .fixedSize()
             Spacer(minLength: 10)
@@ -413,7 +413,7 @@ struct TopBar: View {
                             Image(systemName: t.icon).font(.system(size: 17))
                             Text(t.rawValue).font(.system(size: 12, weight: .medium))
                         }
-                        .frame(width: 82, height: 50)
+                        .frame(width: t == .cw ? 98 : 74, height: 50)
                         .foregroundStyle(e.tab == t ? Color.white : Theme.text2)
                         .background(RoundedRectangle(cornerRadius: 9).fill(e.tab == t ? Theme.blue.opacity(0.3) : Color.clear))
                         .overlay(RoundedRectangle(cornerRadius: 9).stroke(e.tab == t ? Theme.blue.opacity(0.85) : Color.clear))
@@ -1704,6 +1704,7 @@ struct EditQsoSheet: View {
                 GridRow { label("Frequency MHz"); TextField("", text: $d.editFreqMHz).frame(width: 150); label("Mode"); TextField("", text: bind(\.mode)).frame(width: 90) }
                 GridRow { label("RST sent"); TextField("", text: bind(\.rstSent)).frame(width: 150); label("RST rcvd"); TextField("", text: bind(\.rstRcvd)).frame(width: 90) }
                 GridRow { label("Name"); TextField("", text: bind(\.name)).frame(width: 150); label("Power"); TextField("", text: bind(\.txPower)).frame(width: 90) }
+                GridRow { label("QTH"); TextField("", text: bind(\.qthText)).gridCellColumns(3) }
                 GridRow { label("Comments"); TextField("", text: bind(\.comments)).gridCellColumns(3) }
             }
             .environment(\.timeZone, TimeZone(identifier: "UTC")!)
@@ -2063,6 +2064,7 @@ struct ContentView: View {
                 Group {
                     switch e.tab {
                     case .operate: OperateTab(e: e)
+                    case .cw: CwTab(e: e, c: e.cw)
                     case .tuner: TunerTab(e: e)
                     case .logbook: LogbookTab(e: e)
                     case .map: MapTab(e: e)

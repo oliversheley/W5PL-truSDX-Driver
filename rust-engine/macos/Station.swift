@@ -260,6 +260,7 @@ enum Adif {
                     rstSent: r["RST_SENT"] ?? "", rstRcvd: r["RST_RCVD"] ?? "", txPower: r["TX_PWR"] ?? "", name: r["NAME"] ?? "",
                     comments: r["COMMENT"] ?? r["NOTES"] ?? "", myCall: r["STATION_CALLSIGN"] ?? r["OPERATOR"] ?? myCall,
                     myGrid: r["MY_GRIDSQUARE"] ?? myGrid)
+        q.qth = r["QTH"]
         if r["LOTW_QSL_SENT"]?.uppercased() == "Y" { q.lotwSent = true }
         if let id = r["QRZCOM_QSO_UPLOAD_STATUS"], id.uppercased() == "Y" { q.qrzLogId = "imported" }
         return q

@@ -173,7 +173,8 @@ final class Tuner {
         if e.running { e.note("Tuner keeps the radio on \(Tuner.mhz(e.dial)) MHz \(e.status?.radioMode ?? ""); open Operate to hand it back to WSJT-X", .app) }
     }
 
-    func exit() {
+    /// `keepDial`: stay on this frequency (the CW Messenger took the radio) instead of going back to WSJT-X's.
+    func exit(keepDial: Bool = false) {
         guard let e = e, active else { return }
         disarmVoice()
         stopAll()
@@ -182,9 +183,9 @@ final class Tuner {
         wantMode = "USB"
         if e.running {
             e.send("TUNER off")   // the engine sets USB and refuses transmit until the radio confirms it
-            if let hz = savedHz { e.tune(hz) }
+            if let hz = savedHz, !keepDial { e.tune(hz) }
             e.applyFieldMode()
-            e.note("Tuner released the radio: USB, back to \(Tuner.mhz(savedHz ?? e.dial)) MHz", .app)
+            e.note("Tuner released the radio: USB, \(keepDial ? "staying on" : "back to") \(Tuner.mhz(keepDial ? e.dial : savedHz ?? e.dial)) MHz", .app)
         }
     }
 
