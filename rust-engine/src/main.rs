@@ -944,7 +944,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner
                 ws.send(Message::Text(format!("dds:0,{hz};").into()))?;
             }
         }
-        let tuner={ let rx=shared.lock().unwrap(); rx.tuner };
+        let tuner=shared.lock().unwrap().tuner;
         if pending_tune.is_none() && !tuner {   // while the Tuner scans, the client keeps its own dial
             let reported=shared.lock().unwrap().radio_hz;
             if let Some(hz)=reported.filter(|h|*h!=s.hz) {   // tuned by the app or the front panel
@@ -1457,7 +1457,10 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
                     else if rx.tx.keyed || rx.tx.key_req.is_some() { Err("another transmission is on the air".into()) }
                     else if rx.tx.safety.state==RadioState::LockedOut { Err("transmit is locked out after a safety trip: check the radio and re-arm first".into()) }
                     else { rx.tx.cw.armed=true; Ok("CW transmit enabled: audio tone in USB".into()) },
-                ("arm","off")=>{ rx.tx.cw.armed=false; rx.tx.cw.abort("CW transmit was turned off"); Ok("CW transmit off".into()) },
+                ("arm","off")=>{
+                    // A request still waiting goes with its text: left behind, it would key the radio for nobody.
+                    if rx.tx.cw.req && !rx.tx.keyed { rx.tx.key_req=None; rx.tx.dial_asked=None; }
+                    rx.tx.cw.armed=false; rx.tx.cw.abort("CW transmit was turned off"); Ok("CW transmit off".into()) },
                 ("send",_)=>if rx.tx.keyed || rx.tx.key_req.is_some() { Err("another transmission is on the air".into()) } else {
                     let r=rx.tx.cw.prepare(text,limit);
                     if r.is_ok() { rx.tx.key_req=Some(true); rx.tx.refused=None; rx.tx.phone_req=false; rx.tx.data_req=false; }
@@ -2794,6 +2797,18 @@ mod tx_end_to_end {
         assert!(text=="CQ DE N0XYZ <AR>" || text=="CQ DE N0XYZ +","{text}"); assert!((hz-650.0).abs()<2.0,"{hz}");
         assert!(log.starved_s<0.001 && !log.keyed && log.max_lead_s<0.09,"{} {}",log.starved_s,log.max_lead_s);
         assert!(!log.transmissions[0].contains(&b';') && !log.transmissions[0].iter().any(|b|*b>=250 || *b<=5),"no delimiter, no clipping");
+    }
+    #[test] fn cw_turned_off_before_keying_never_keys() {
+        let st=Station::start(7_030_000,Some(License::Extra),Duration::from_secs(60));
+        for how in ["CWX arm off","TUNER on","CWX abort","HALT"] {
+            cmd(&st,"CWX arm on");
+            // The worker first asks the radio for its dial and mode, so this lands while the request is waiting.
+            assert!(cmd(&st,"CWX send wpm=20\tCQ").contains("\"ok\":true")); cmd(&st,how); if how=="TUNER on" { cmd(&st,"CWX arm off"); }
+            assert!(st.wait(cw_over,1.0),"{how}"); thread::sleep(Duration::from_millis(300));
+            assert!(st.log().transmissions.is_empty() && !st.log().keyed && !st.log().commands.iter().any(|c|c.starts_with("TX")),"{how}");
+            cmd(&st,"TUNER off");
+        }
+        st.finish().1.unwrap();
     }
     #[test] fn cw_abort_and_halt_stop_within_a_moment() {
         for how in ["CWX abort","HALT"] {

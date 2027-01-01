@@ -56,7 +56,7 @@ App commands: `CWM on|off|key=value...` (receiver; see `cwio.rs`), `CWX arm on|o
 - While CW transmit is on, WSJT-X, Hamlib and packet cannot key, and WSJT-X cannot retune.
 - A message that would not fit the time limit is refused before it starts. The engine's own timer ends anything that
   runs over, and locks transmit out.
-- STOP or Esc fades the tone out in 6 ms and returns to receive, about 0.1 s in all.
+- STOP or Esc fades the tone out in 6 ms and returns to receive, within 0.25 s in the simulated tests.
 - If the computer falls more than 0.1 s behind, the message is ended rather than sent badly.
 - "Receiving" is shown only when receive audio has arrived. If the engine cannot tell, it says **UNKNOWN: may be
   transmitting**. These are software checks: with the cable out or the Mac frozen, only the radio's own controls or
