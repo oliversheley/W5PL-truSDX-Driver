@@ -57,7 +57,7 @@ struct Pill: View {
     var body: some View {
         HStack(spacing: 5) {
             if !filled { Dot(color: color, size: 6) }
-            Text(text).font(.system(size: 11.5, weight: .semibold))
+            Text(text).font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
         }
         .padding(.horizontal, 8).padding(.vertical, 3)
         .foregroundStyle(filled ? Color.black : color)
@@ -395,14 +395,19 @@ struct BierWaveLogo: View {
 
 struct TopBar: View {
     @Bindable var e: Engine
+    /// In a narrow window, or with more to show while connected, it gives up the tagline and then some width per tab.
     var body: some View {
+        ViewThatFits(in: .horizontal) { bar(tagline: true, tab: 74); bar(tagline: false, tab: 74); bar(tagline: false, tab: 62) }
+            .frame(height: 66)
+    }
+    func bar(tagline: Bool, tab width: CGFloat) -> some View {
         HStack(spacing: 12) {
             BierWaveLogo().frame(width: 38, height: 38)
             VStack(alignment: .leading, spacing: 2) {
                 (Text("Bier").foregroundColor(.white) + Text("Wave").foregroundColor(Theme.amber)
                  + Text("  v\(String(Engine.version.prefix(3)))").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text2))
                     .font(.system(size: 18, weight: .bold))
-                Text("for (tr)uSDX / nG  ·  FT8  ·  WSPR  ·  CW  ·  JS8Call").font(.system(size: 11)).foregroundStyle(Theme.text2)
+                if tagline { Text("for (tr)uSDX / nG  ·  FT8  ·  WSPR  ·  CW  ·  JS8Call").font(.system(size: 11)).foregroundStyle(Theme.text2) }
             }
             .fixedSize()
             Spacer(minLength: 10)
@@ -413,7 +418,7 @@ struct TopBar: View {
                             Image(systemName: t.icon).font(.system(size: 17))
                             Text(t.rawValue).font(.system(size: 12, weight: .medium))
                         }
-                        .frame(width: t == .cw ? 98 : 74, height: 50)
+                        .frame(width: t == .cw ? 98 : width, height: 50)
                         .foregroundStyle(e.tab == t ? Color.white : Theme.text2)
                         .background(RoundedRectangle(cornerRadius: 9).fill(e.tab == t ? Theme.blue.opacity(0.3) : Color.clear))
                         .overlay(RoundedRectangle(cornerRadius: 9).stroke(e.tab == t ? Theme.blue.opacity(0.85) : Color.clear))
@@ -438,7 +443,6 @@ struct TopBar: View {
             .keyboardShortcut("r", modifiers: .command)
         }
         .padding(.leading, 84).padding(.trailing, 14)
-        .frame(height: 66)
     }
     /// Your station at a glance; click to set callsign, grid and licence. Amber until a callsign is set.
     var station: some View {

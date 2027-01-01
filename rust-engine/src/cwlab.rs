@@ -24,7 +24,7 @@ impl Sending {
         for (k, v) in words(args) {
             match k {
                 "wpm" => s.wpm = number(v, morse::MIN_WPM, morse::MAX_WPM, "speed")?,
-                "overall" => s.overall = Some(number(v, 2.0, morse::MAX_WPM, "overall speed")?).filter(|_| v != "0"),
+                "overall" => s.overall = if v == "0" { None } else { Some(number(v, 2.0, morse::MAX_WPM, "overall speed")?) },   // 0: normal spacing
                 "tone" => s.tone = number(v, 200.0, 2000.0, "tone")?,
                 "level" => s.level = number(v, 0.05, 1.0, "drive")?,
                 _ => return Err(format!("unknown setting {k}")),
@@ -211,7 +211,8 @@ impl Lab {
             self.lines.push(format!("TRUSDX_AUDIO {}", base64(&mine)));
             if done {
                 let (text, answer, whole) = (e.text(), *answer, k.elapsed() >= k.end());
-                if *decode { self.console.push(&vec![128; (0.6 * RATE) as usize]); self.console.flush(); }
+                // Its last characters come before the line that says it is over, so the app keeps them with it.
+                if *decode { self.console.push(&vec![128; (0.6 * RATE) as usize]); self.console.flush(); let l = self.console.take(); self.lines.extend(l); }
                 self.own = None;
                 if let Some(reply) = self.partner.as_mut().filter(|_| answer && whole).and_then(|p| p.answer(&text)) { self.script.push_back(reply); self.reply_at = Some(self.samples + RATE as u64); }
                 self.state();
@@ -274,6 +275,8 @@ mod tests {
         assert!(p.contains("\"seq\":7") && p.contains("\"missing\":[\"HISCALL\"]") && p.contains("é\"]") , "{p}");
         let p = preview("1 wpm=20\tPARIS").unwrap(); assert!(p.contains("\"seconds\":2.6") && p.contains("\"chars\":5"), "{p}");    // 43 units of 60 ms
         assert!(preview("1 wpm=90\tX").is_err());
+        // What the app sends for normal spacing, and a stretched one.
+        assert_eq!(Sending::parse("wpm=18 overall=0 tone=600 level=0.70"), Ok(Sending::default())); assert_eq!(Sending::parse("overall=8").unwrap().overall, Some(8.0)); assert!(Sending::parse("overall=1").is_err());
     }
     #[test] fn highlights_what_is_being_sent() {
         let e = morse::encode("CQ DE <SK>", Unsupported::Reject);
@@ -292,6 +295,10 @@ mod tests {
         let call = cq.split(' ').nth(4).unwrap().to_string();
         l.command(&format!("SEND wpm=30 loop=1\t{call} DE N0XYZ N0XYZ K")).unwrap();
         let v = drive(&mut l, 12.0); assert!(text(&v).contains(&format!("{call} DE N0XYZ N0XYZ K")), "{}", text(&v));
+        let over = v.iter().rposition(|l| l.starts_with("TRUSDX_CWL") && !l.contains("\"own\":null")).unwrap(); let end = over + 1 + v[over + 1..].iter().position(|l| l.contains("\"own\":null")).unwrap();
+        assert!(text(&v[..end]).ends_with("N0XYZ K"), "the whole echo comes before the end of the over: {}", text(&v[..end]));
+        let states: Vec<bool> = v[..end].iter().filter(|l| l.starts_with("TRUSDX_CWM")).map(|l| l.contains("\"state\":\"decoding\"")).collect();
+        let first = states.iter().position(|s| *s).unwrap(); assert!(states[first..].iter().all(|s| *s), "steady while text is being read");
         let v = drive(&mut l, 40.0); let a = answer(&v); assert!(a.contains(&format!("N0XYZ DE {call} GA")), "{a}"); assert!(text(&v).contains("UR RST"), "{}", text(&v));
     }
     #[test] fn wav_out_and_in() {

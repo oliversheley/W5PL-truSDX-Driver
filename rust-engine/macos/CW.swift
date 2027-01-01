@@ -75,7 +75,10 @@ final class CwFall {
     static let height = 240
     var image: CGImage?
     var trace: [Double] = []
-    var lo = 300.0, step = 3.8, count = 0
+    // One variable to a line here and in CwDesk: @Observable refuses "var a = 1, b = 2".
+    var lo = 300.0
+    var step = 3.8
+    var count = 0
     /// Noise level of the latest rows, dB, which the colours are measured from.
     @ObservationIgnored private var floor = -90.0
     @ObservationIgnored private var rows: [[UInt8]] = []
@@ -163,7 +166,7 @@ final class CwDesk {
     var validated: Bool { didSet { keep(validated, "cwValidated") } }
     // Receiver
     var bandwidth: Double { didSet { keep(bandwidth, "cwBandwidth"); configure("bw=\(Int(bandwidth))") } }
-    var fixedWpm: Double { didSet { keep(fixedWpm, "cwFixedWpm"); configure(fixedWpm > 0 ? "wpm=\(Int(fixedWpm))" : "wpm=auto") } }
+    var fixedWpm: Double { didSet { keep(fixedWpm, "cwFixedWpm"); configure("wpm=\(fixedSpeed)") } }
     var sensitivity: Double { didSet { keep(sensitivity, "cwSensitivity"); configure("sens=\(Int(sensitivity))") } }
     var track: Bool { didSet { keep(track, "cwTrack"); configure("track=\(track ? 1 : 0)") } }
     var otherCount: Int { didSet { keep(otherCount, "cwOthers"); configure("others=\(otherCount)") } }
@@ -198,20 +201,38 @@ final class CwDesk {
     var preview: CwPreview?
     var labState: CwLabMsg?
     var listening = false              // the side tone of a preview is playing
-    var setupOpen = false, macrosOpen = false, logOpen = false, settingsOpen = false
+    var setupOpen = false
+    var macrosOpen = false
+    var logOpen = false
+    var settingsOpen = false
     var testArmed = false
     var testedOver = false
     // Contact
     var call = "" { didSet { let u = call.uppercased().filter { !$0.isWhitespace }; if u != call { call = u }; if oldValue.isEmpty && !call.isEmpty && started == nil { started = Date() }; refreshPreview() } }
     var rstSent = "599" { didSet { refreshPreview() } }
     var rstRcvd = ""
-    var name = "", qth = "", grid = "", notes = ""
+    var name = ""
+    var qth = ""
+    var grid = ""
+    var notes = ""
     var started: Date?
     var keepTranscript = true
     // Practice
-    var pKind = "partner", pText = "CQ CQ DE N0XYZ N0XYZ K"
-    var pWpm = 18.0, pOverall = 0.0, pTone = 600.0, pSnr = 15.0, pNoise = 0.02, pDrift = 0.0, pFade = 0.0, pJitter = 0.03, pCrashes = 0.0, pQrm = 0
-    var pHide = true, pLoop = true, pGuess = ""
+    var pKind = "partner"
+    var pText = "CQ CQ DE N0XYZ N0XYZ K"
+    var pWpm = 18.0
+    var pOverall = 0.0
+    var pTone = 600.0
+    var pSnr = 15.0
+    var pNoise = 0.02
+    var pDrift = 0.0
+    var pFade = 0.0
+    var pJitter = 0.03
+    var pCrashes = 0.0
+    var pQrm = 0
+    var pHide = true
+    var pLoop = true
+    var pGuess = ""
     var volume: Double { didSet { keep(volume, "cwVolume"); speaker.volume = Float(volume) } }
 
     @ObservationIgnored private var seq = 0
@@ -219,6 +240,7 @@ final class CwDesk {
     @ObservationIgnored private var lastHeard = Date.distantPast
     @ObservationIgnored private var freshLine = true
     @ObservationIgnored private var outLine: Int?
+    @ObservationIgnored private var inLine: Int?      // the received line being added to; your own may be below it
     @ObservationIgnored private var sentDraft = ""
     @ObservationIgnored private var txTone = 600.0
 
@@ -280,9 +302,11 @@ final class CwDesk {
     }
     private func settings(fall on: Bool) -> String {
         let me = (e?.myCall ?? "").uppercased().filter { $0.isLetter || $0.isNumber || $0 == "/" }
-        return "CWM fall=\(on ? 1 : 0) bw=\(Int(bandwidth)) wpm=\(fixedWpm > 0 ? String(Int(fixedWpm)) : "auto") sens=\(Int(sensitivity)) track=\(track ? 1 : 0) others=\(otherCount) "
+        return "CWM fall=\(on ? 1 : 0) bw=\(Int(bandwidth)) wpm=\(fixedSpeed) sens=\(Int(sensitivity)) track=\(track ? 1 : 0) others=\(otherCount) "
             + "lo=\(Int(lo)) hi=\(Int(hi)) fft=\(fft) row=\(rowMs) tone=\(selectedTone.map { String(Int($0)) } ?? "auto")" + (me.isEmpty ? "" : " mycall=\(me)")
     }
+    /// The slider shows Auto below 5 WPM, the slowest speed the receiver can be fixed at.
+    private var fixedSpeed: String { fixedWpm >= 5 ? String(Int(fixedWpm)) : "auto" }
     /// A receiver setting, for whichever receiver is in use.
     private func configure(_ s: String) {
         guard ready else { return }
@@ -325,7 +349,10 @@ final class CwDesk {
             let was = labState?.own; labState = m
             if listening { if was != nil && m.own == nil { stopListening() } }
             else if source == .practice {
-                if let o = m.own { writeOut(o.sent + o.now, hz: txTone) } else if was != nil { finishOut(aborting ? "stopped" : nil); aborting = false }
+                if let o = m.own { writeOut(o.sent + o.now, hz: txTone) } else if was != nil {
+                    if aborting && draft.isEmpty { draft = sentDraft }      // as on the radio: nothing typed is lost
+                    finishOut(aborting ? "stopped" : nil); aborting = false
+                }
             }
         } else if l.hasPrefix("TRUSDX_ACK ") { if let a = parse(AckMsg.self, l, 11), !a.ok { e?.flash(a.detail) } }
         else if source == .practice { receive(l) }
@@ -345,16 +372,17 @@ final class CwDesk {
         let now = Date()
         defer { lastHeard = now }
         let gap = now.timeIntervalSince(lastHeard)
-        if !freshLine, outLine == nil, let i = lines.indices.last, !lines[i].mine, gap < 6, !(c.t == " " && lines[i].chars.count > 260) {
+        if !freshLine, let id = inLine, let i = lines.lastIndex(where: { $0.id == id }), gap < 6, !(c.t == " " && lines[i].chars.count > 260) {
             if c.t == " " && lines[i].chars.last?.t == " " { return }
             lines[i].chars.append(c); return
         }
         guard c.t != " " else { return }
-        append(CwLine(id: nextId(), time: now, mine: false, hz: hz, chars: [c])); freshLine = false
+        let id = nextId(); inLine = id; freshLine = false
+        append(CwLine(id: id, time: now, mine: false, hz: hz, chars: [c]))
     }
     private func nextId() -> Int { lineId += 1; return lineId }
     private func append(_ l: CwLine) { lines.append(l); if lines.count > 600 { lines.removeFirst(lines.count - 600) } }
-    func clearConversation() { lines.removeAll(); outLine = nil; freshLine = true; background1 = [:] }
+    func clearConversation() { lines.removeAll(); outLine = nil; inLine = nil; freshLine = true; background1 = [:] }
 
     var transcript: String { transcript(since: .distantPast) }
     private func transcript(since t: Date) -> String {
@@ -413,7 +441,7 @@ final class CwDesk {
     private func clean(_ s: String) -> String { String(s.map { $0.isNewline || $0 == "\t" ? " " : $0 }) }
     var sending: String { "wpm=\(Int(wpm)) overall=\(Int(overall)) tone=\(Int(replyTone)) level=\(String(format: "%.2f", drive))" }
     /// Where the reply goes: on the other station's pitch, which puts both on one frequency, or on your own.
-    var replyTone: Double { if zeroBeat, let s = receiver?.signal, s.hz > 200, s.hz < 2300 { return s.hz.rounded() }; return ownTone }
+    var replyTone: Double { if zeroBeat, let s = receiver?.signal, s.hz > 200, s.hz < 2000 { return s.hz.rounded() }; return ownTone }
     func refreshPreview() {
         guard ready, open else { return }
         seq += 1; preview = nil
@@ -521,7 +549,10 @@ final class CwDesk {
         guard !t.isEmpty else { return }
         let chars = t.map { CwChar(id: 0, t: String($0), sure: true, code: "") }
         if let id = outLine, let i = lines.lastIndex(where: { $0.id == id }) { if lines[i].chars != chars { lines[i].chars = chars } }
-        else { let id = nextId(); outLine = id; append(CwLine(id: id, time: Date(), mine: true, hz: hz, chars: chars)) }
+        else {
+            let id = nextId(); outLine = id; append(CwLine(id: id, time: Date(), mine: true, hz: hz, chars: chars))
+            if source == .practice { freshLine = true }   // your own sending, read back, is a line of its own
+        }
     }
     private func finishOut(_ note: String?) {
         if let id = outLine, let n = note, let i = lines.lastIndex(where: { $0.id == id }) { lines[i].note = n }
@@ -556,10 +587,10 @@ final class CwDesk {
     func startPractice() {
         clearConversation(); facts = nil; newContact(); pGuess = ""; selectedTone = nil
         lab.send(settings(fall: true))
-        lab.send("SIM kind=\(pKind) wpm=\(Int(pWpm)) overall=\(Int(pOverall)) tone=\(Int(pTone)) snr=\(Int(pSnr)) noise=\(String(format: "%.3f", pNoise)) drift=\(Int(pDrift)) fade=\(Int(pFade)) period=6 "
+        lab.send("SIM kind=\(pKind) wpm=\(Int(pWpm)) overall=\(pOverall >= 2 ? Int(pOverall) : 0) tone=\(Int(pTone)) snr=\(Int(pSnr)) noise=\(String(format: "%.3f", pNoise)) drift=\(Int(pDrift)) fade=\(Int(pFade)) period=6 "
                  + "jitter=\(String(format: "%.2f", pJitter)) crashes=\(Int(pCrashes)) qrm=\(pQrm) hide=\(pHide ? 1 : 0)\t\(clean(pText).uppercased())")
     }
-    func stopPractice() { lab.send("STOP") }
+    func stopPractice() { if busy { aborting = true }; lab.send("STOP") }
     /// Play a recording through the decoder: a WAV file from the Logbook's recorder, or any other.
     func openWav(fast: Bool) {
         let p = NSOpenPanel(); p.title = "Decode a recording"; p.allowedContentTypes = [.wav]; p.allowsMultipleSelection = false

@@ -89,7 +89,7 @@ enum Snapshot {
         let engine = Engine.shared
         engine.snapshot = true
         engine.resetLogbookForSnapshot()
-        engine.simulate = true; engine.txEnabled = false; engine.captureEnabled = false
+        engine.simulate = true; engine.useKiwi = false; engine.txEnabled = false; engine.captureEnabled = false
         engine.listenPort = 50071; engine.wsjtxEnabled = true; engine.wsjtxPort = 2237; engine.dialHz = 14_074_000
         engine.myCall = ""; engine.myGrid = ""; engine.pskEnabled = false; engine.solarEnabled = true; engine.lookupEnabled = false; engine.notifyCalls = false
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -111,10 +111,12 @@ enum Snapshot {
                 steps.append((0.2, { engine.myCall = "N0XYZ"; let c = engine.cw; c.use(.practice); c.pKind = "qso"; c.pWpm = 25; c.pSnr = 10; c.pQrm = 2; c.pHide = false; c.startPractice() }))
                 steps.append((16, { let c = engine.cw; if let s = c.suggestions.first { c.accept(s) }; c.myName = "SAM"; c.insert(c.macros[2]) }))
                 steps.append((1, { capture(dir, "cw-practice") }))
-                steps.append((0.2, { engine.cw.wpm = 20; engine.cw.send() }))
-                steps.append((5, { capture(dir, "cw-practice-sending"); check("practice sends", engine.cw.busy && engine.cw.lines.last?.mine == true) }))
+                steps.append((0.2, { engine.cw.wpm = 20 }))
+                steps.append((0.5, { engine.cw.send() }))      // once the preview has been checked again at the new speed
+                steps.append((5, { capture(dir, "cw-practice-sending"); check("practice sends", engine.cw.busy && engine.cw.lines.contains { $0.mine })
+                    let after = engine.cw.lines.drop { !$0.mine }.dropFirst(); check("your own sending reads back on one line", after.count == 1 && after.first!.chars.count > 2) }))
                 steps.append((0.5, { engine.cw.abort() }))
-                steps.append((1.5, { check("abort stops it", !engine.cw.busy && engine.cw.lines.last(where: { $0.mine })?.note == "stopped"); checks(engine); engine.cw.use(.radio); engine.myCall = "" }))
+                steps.append((1.5, { check("abort stops it", !engine.cw.busy && engine.cw.lines.last(where: { $0.mine })?.note == "stopped" && !engine.cw.draft.isEmpty); checks(engine); engine.cw.use(.radio); engine.myCall = "" }))
             }
         }
         steps.append((0.5, { engine.txMode = .segments; engine.turnOnTransmit() }))

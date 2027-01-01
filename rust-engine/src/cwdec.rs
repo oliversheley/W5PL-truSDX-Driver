@@ -293,8 +293,8 @@ impl Decoder {
     pub fn expect_spacing(&mut self, gaps: VecDeque<f64>) { self.gaps = gaps; }
     /// Text is being shown as it comes (false once the sender has paused for long enough to be someone else).
     pub fn is_open(&self) -> bool { self.open }
-    /// Text is being copied now.
-    pub fn copying(&self) -> bool { self.open && self.quiet_for() < (20.0 * self.unit()).max(2.0) }
+    /// Text is being copied now. Not tied to `open`, which closes within a long character: this would flicker all through an over.
+    pub fn copying(&self) -> bool { self.quiet_for() < (20.0 * self.unit()).max(2.0) }
     /// Dot length, measured from the elements of the shown text (or the bank's speed before there is any).
     pub fn unit(&self) -> f64 {
         if self.lengths.len() < 4 { return self.members[self.active].unit_s; }
