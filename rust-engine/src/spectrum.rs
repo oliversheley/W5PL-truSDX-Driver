@@ -10,7 +10,7 @@ impl Analyzer {
     /// `every`: input samples between spectra (1562 = ~200 ms at 7812.5 Hz).
     pub fn new(every:usize)->Self {
         let window=(0..N).map(|i|(0.5-0.5*(std::f64::consts::TAU*i as f64/N as f64).cos()) as f32).collect();
-        let twiddle=(0..N/2).map(|k|{ let a=-std::f64::consts::TAU*k as f64/N as f64; (a.cos() as f32,a.sin() as f32) }).collect();
+        let twiddle=twiddles(N);
         Self{ring:vec![0.0;N],pos:0,filled:0,since:0,every:every.max(1),window,twiddle}
     }
     pub fn reset(&mut self) { self.filled=0; self.since=0; }
@@ -34,7 +34,10 @@ impl Analyzer {
         (0..BINS).map(|k|{ let m=(re[k]*re[k]+im[k]*im[k]).sqrt()*scale; quantise_db(20.0*(m.max(1e-9)).log10()) }).collect()
     }
 }
-fn fft(re:&mut [f32],im:&mut [f32],tw:&[(f32,f32)]) {
+/// Factors for an `n`-point `fft` (n a power of two).
+pub fn twiddles(n:usize)->Vec<(f32,f32)> { (0..n/2).map(|k|{ let a=-std::f64::consts::TAU*k as f64/n as f64; (a.cos() as f32,a.sin() as f32) }).collect() }
+/// In-place radix-2 FFT.
+pub fn fft(re:&mut [f32],im:&mut [f32],tw:&[(f32,f32)]) {
     let n=re.len();
     let mut j=0;
     for i in 1..n { let mut bit=n>>1; while j&bit!=0 { j^=bit; bit>>=1; } j|=bit; if i<j { re.swap(i,j); im.swap(i,j); } }
