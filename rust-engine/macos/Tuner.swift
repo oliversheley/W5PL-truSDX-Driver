@@ -5,8 +5,8 @@ import AVFoundation
 // MARK: - Tuner (expert receive): manual tuning, modes, band sweep and scanner
 //
 // While the Tuner tab is open it owns the radio: the engine refuses to transmit, WSJT-X gets no audio and no dial
-// changes (so it decodes and spots nothing wrong), and Hamlib cannot tune. Leaving the tab sets USB again and
-// tunes back to where WSJT-X was. The radio sends only ~3.9 kHz of audio, so a whole-band picture is built by
+// changes (so it decodes and spots nothing wrong), and Hamlib cannot tune. Other tabs (Logbook, Map, Tools,
+// Settings) leave the radio where it is; opening Operate sets USB again and tunes back to where WSJT-X was. The radio sends only ~3.9 kHz of audio, so a whole-band picture is built by
 // sweeping: tune, wait for the audio to settle, take a spectrum, move on.
 
 struct TunerMemory: Codable, Identifiable, Hashable {
@@ -121,6 +121,8 @@ final class Tuner {
     var micLevel: Float = 0
     var talkSince: Date?
     @ObservationIgnored let voice = VoiceCapture()
+    /// The Kiwi-style wide view (live Kiwi waterfall, or the sweep with the radio).
+    let wide = WideScope()
     @ObservationIgnored private var keyMonitor: Any?
     @ObservationIgnored private var resignObserver: Any?
     /// The push-to-talk key: ` (backtick, under Esc). keyCode 50 on ANSI and ISO keyboards.
@@ -156,13 +158,26 @@ final class Tuner {
             if e.wsjtxLive { e.send("WSJTX_HALT") }
             e.applyFieldMode()
             e.note("Tuner has the radio: transmit locked, WSJT-X paused", .app)
+            if e.useKiwi { wideFit() }
         }
+    }
+
+    /// Another tab than Operate opened: the radio stays where it is (frequency and mode), still receive only.
+    /// Voice is disarmed (its push-to-talk lives on this tab) and a scan or sweep stops, so nothing retunes or
+    /// transmits while you're looking elsewhere.
+    func leaveTab() {
+        guard let e = e, active else { return }
+        disarmVoice()
+        stopAll()
+        wideOff()
+        if e.running { e.note("Tuner keeps the radio on \(Tuner.mhz(e.dial)) MHz \(e.status?.radioMode ?? ""); open Operate to hand it back to WSJT-X", .app) }
     }
 
     func exit() {
         guard let e = e, active else { return }
         disarmVoice()
         stopAll()
+        wideOff()
         active = false
         wantMode = "USB"
         if e.running {
@@ -264,6 +279,7 @@ final class Tuner {
         guard let e = e else { return }
         guard (100_000...30_000_000).contains(hz) else { e.flash("The radio tunes 0.1 to 30 MHz"); return }
         e.tune(hz)
+        wideFollow(hz)
     }
     func nudge(_ steps: Int) {
         guard let e = e else { return }
@@ -602,31 +618,27 @@ struct TunerTab: View {
     var body: some View {
         VStack(spacing: 10) {
             banner
+            // Laid out like a KiwiSDR page: the wide waterfall across the top, the receiver's own audio below it,
+            // and the control panel on the right.
             HStack(alignment: .top, spacing: 12) {
+                VStack(spacing: 10) {
+                    TunerWide(e: e, t: t).frame(minHeight: 300).layoutPriority(1)
+                    TunerLive(e: e, t: t).frame(minHeight: 190, maxHeight: 250)
+                    TunerListen(e: e, t: t)
+                }
                 ScrollView {
                     VStack(spacing: 12) {
                         TunerDial(e: e, t: t)
-                        TunerBands(e: e, t: t)
                         TunerModes(e: e, t: t)
+                        TunerBands(e: e, t: t)
+                        TunerScanner(e: e, t: t)
+                        TunerMemories(e: e, t: t)
+                        TunerHits(t: t)
                         TunerTalk(e: e, t: t)
                     }
                 }
                 .scrollIndicators(.never)
                 .frame(width: 330)
-                VStack(spacing: 12) {
-                    TunerPanorama(e: e, t: t).frame(height: 200)
-                    TunerLive(e: e, t: t).frame(minHeight: 260)
-                    TunerListen(e: e, t: t)
-                }
-                ScrollView {
-                    VStack(spacing: 12) {
-                        TunerScanner(e: e, t: t)
-                        TunerHits(t: t)
-                        TunerMemories(e: e, t: t)
-                    }
-                }
-                .scrollIndicators(.never)
-                .frame(width: 340)
             }
         }
     }
@@ -635,10 +647,10 @@ struct TunerTab: View {
             Image(systemName: "dial.medium").foregroundStyle(Theme.amber)
             if e.running && t.voiceArmed {
                 Text("Tuner has the radio, voice armed.").fontWeight(.semibold)
-                + Text(" Only push-to-talk can transmit, inside your phone privileges. WSJT-X stays locked out; another tab disarms voice, sets USB and tunes back.")
+                + Text(" Only push-to-talk can transmit, inside your phone privileges. WSJT-X stays locked out. Other tabs disarm voice and keep the frequency; Operate sets USB and tunes back to \(Tuner.mhz(t.savedHz ?? e.dial)) MHz for WSJT-X.")
             } else if e.running {
                 Text("Tuner has the radio.").fontWeight(.semibold)
-                + Text(" Transmit is locked and WSJT-X gets no audio. Its frequency is saved (\(Tuner.mhz(t.savedHz ?? e.dial)) MHz); another tab sets USB and tunes back.")
+                + Text(" Transmit is locked and WSJT-X gets no audio. Logbook, Map, Tools and Settings keep this frequency; Operate sets USB and tunes back to WSJT-X's \(Tuner.mhz(t.savedHz ?? e.dial)) MHz.")
             } else {
                 Text("Start the engine to tune the radio from here.").fontWeight(.semibold)
             }
@@ -779,74 +791,6 @@ struct TunerModes: View {
                 .font(.system(size: 10.5)).foregroundStyle(Theme.text3).fixedSize(horizontal: false, vertical: true)
         }
         .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-struct TunerPanorama: View {
-    @Bindable var e: Engine
-    @Bindable var t: Tuner
-    var body: some View {
-        Panel(title: "Band panorama", icon: "chart.bar.xaxis", iconColor: Theme.cyan, accessory: AnyView(controls)) {
-            GeometryReader { g in
-                ZStack(alignment: .topLeading) {
-                    Canvas { ctx, size in
-                        let vals = t.sweep
-                        guard !vals.isEmpty else { return }
-                        // Scale from just under the noise floor (the median) so noise stays low and signals stand out.
-                        let finite = vals.filter { $0.isFinite }.sorted()
-                        guard !finite.isEmpty else { return }
-                        let lo = finite[finite.count / 2] - 4, hi = max(lo + 30, finite.last ?? lo + 30)
-                        let w = size.width / CGFloat(vals.count)
-                        for (i, v) in vals.enumerated() where v.isFinite {
-                            let frac = max(0, min(1, (v - lo) / (hi - lo)))
-                            let h = max(1, size.height * CGFloat(frac))
-                            let color = frac > 0.7 ? Theme.cyan : (frac > 0.4 ? Theme.blue : Theme.blue.opacity(0.45))
-                            ctx.fill(Path(CGRect(x: CGFloat(i) * w, y: size.height - h, width: max(1, w - 0.5), height: h)), with: .color(color))
-                        }
-                        let span = Double(vals.count) * Double(t.sweepColHz)
-                        let x = (Double(e.dial) - Double(t.sweepLo)) / span * size.width
-                        if x >= 0 && x <= size.width {
-                            ctx.stroke(Path { p in p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: size.height)) }, with: .color(.white), lineWidth: 1.5)
-                        }
-                    }
-                    if t.sweep.isEmpty {
-                        Text(e.running ? "Sweep the band to see where the signals are (about a minute for 20 m)." : "Start the engine, then sweep the band.")
-                            .font(.system(size: 12)).foregroundStyle(Theme.text2)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture { p in
-                    guard !t.sweep.isEmpty, g.size.width > 0 else { return }
-                    let span = Double(t.sweep.count) * Double(t.sweepColHz)
-                    let hz = Double(t.sweepLo) + Double(p.x / g.size.width) * span
-                    t.tune(UInt64(max(100_000, (hz / 100).rounded() * 100)))
-                }
-            }
-            HStack(spacing: 6) {
-                if !t.sweep.isEmpty {
-                    Text(Tuner.mhz(t.sweepLo)).font(Theme.mono)
-                    Spacer()
-                    ForEach(Array(t.peaks.prefix(5)).sorted { $0.hz < $1.hz }, id: \.self) { p in
-                        Button(Tuner.mhz(p.hz)) { t.tune(p.hz > 1_000 ? p.hz - 1_000 : p.hz) }.buttonStyle(.link).font(.system(size: 11).monospacedDigit())
-                    }
-                    Spacer()
-                    Text(Tuner.mhz(t.sweepLo + UInt64(t.sweep.count) * t.sweepColHz)).font(Theme.mono)
-                }
-            }
-            .foregroundStyle(Theme.text2)
-        }
-    }
-    var controls: some View {
-        HStack(spacing: 8) {
-            if t.sweeping {
-                ProgressView(value: t.sweepProgress).frame(width: 90).controlSize(.small)
-                Button("Stop") { t.stopAll() }.controlSize(.small)
-            } else {
-                if let d = t.lastSweep { Text("swept \(d.formatted(date: .omitted, time: .shortened))").font(.system(size: 11)).foregroundStyle(Theme.text3) }
-                Button("Sweep band") { t.startSweep() }.controlSize(.small).disabled(!e.running || t.scanning)
-            }
-        }
     }
 }
 
@@ -1108,5 +1052,400 @@ struct TunerTalk: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { if t.talking { t.talk(false) } else if !blocked { t.talk(true) } }
             .help(blocked ? (t.voiceBlock ?? "") : "Transmit your voice while held, or hold the ` key (with Latch: click or press to start and stop)")
+    }
+}
+
+// MARK: - Wide view (Kiwi-style)
+//
+// The Tuner's main picture, laid out like a KiwiSDR page: a frequency scale with the band plan and labels on top, a
+// spectrum line, and a waterfall you click to tune, drag to pan, scroll to tune and ⌘-scroll (or +/−) to zoom.
+// With a KiwiSDR source it is the Kiwi's own live wideband waterfall (zoom 0-14, as on its web page). The (tr)uSDX
+// only hands over ~3.9 kHz of audio, so with the radio the same view shows the band sweep instead.
+
+struct WfMsg: Decodable { let start: Double; let span: Double; let bins: String }
+
+@Observable
+final class WideScope {
+    static let width = 1024
+    static let height = 320
+    /// Kiwi zoom: span = bandwidth / 2^zoom (0 = the whole 0-30 MHz, 14 ≈ 1.8 kHz).
+    var zoom = 6
+    var centerHz = 14_175_000.0
+    var bandwidth = 30_000_000.0
+    var spanHz: Double { bandwidth / pow(2, Double(zoom)) }
+    var startHz: Double { centerHz - spanHz / 2 }
+    /// What the image holds (it may lag a zoom or pan until the next rows arrive).
+    var imageStart = 0.0
+    var imageSpan = 0.0
+    var image: CGImage?
+    /// The latest line, 0...1 over the display range, for the spectrum trace.
+    var trace: [Double] = []
+    var lastRow: Date?
+    // Pointer state for the view (kept here: the app's views hold no @State).
+    @ObservationIgnored var hovering = false
+    @ObservationIgnored var dragFrom: Double?
+    @ObservationIgnored var scrollMonitor: Any?
+    @ObservationIgnored var scrollAccum: CGFloat = 0
+    @ObservationIgnored private var pixels = [UInt32](repeating: 0xFF14_0804, count: WideScope.width * WideScope.height)
+    @ObservationIgnored private var floor: Double?
+
+    /// One row from the Kiwi: levels are dBm + 255.
+    func add(start: Double, span: Double, bins: [UInt8], palette: [(UInt8, UInt8, UInt8)]) {
+        guard bins.count >= 16, span > 0 else { return }
+        if abs(start - imageStart) > span / 2048 || abs(span - imageSpan) > span / 4096 {
+            imageStart = start; imageSpan = span
+            for i in 0..<pixels.count { pixels[i] = 0xFF14_0804 }
+        }
+        // Noise floor from the quieter part of the row, smoothed; 50 dB of range above it.
+        let sorted = bins.sorted()
+        let p = Double(sorted[sorted.count / 5])
+        floor = floor.map { $0 * 0.85 + p * 0.15 } ?? p
+        let lo = (floor ?? p) - 6, range = 56.0
+        let w = WideScope.width
+        // Scroll down one line, newest on top.
+        pixels.withUnsafeMutableBufferPointer { buf in
+            let base = buf.baseAddress!
+            memmove(base + w, base, (WideScope.height - 1) * w * 4)
+        }
+        var t = [Double](repeating: 0, count: w)
+        for x in 0..<w {
+            let b = Double(bins[min(bins.count - 1, x * bins.count / w)])
+            let v = max(0, min(1, (b - lo) / range))
+            t[x] = v
+            let c = palette[Int(v * 255)]
+            pixels[x] = 0xFF00_0000 | UInt32(c.2) << 16 | UInt32(c.1) << 8 | UInt32(c.0)
+        }
+        trace = t
+        lastRow = Date()
+        image = pixels.withUnsafeMutableBytes { raw -> CGImage? in
+            guard let ctx = CGContext(data: raw.baseAddress, width: w, height: WideScope.height, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            return ctx.makeImage()
+        }
+    }
+    func clear() {
+        image = nil; trace = []; lastRow = nil; floor = nil; imageSpan = 0
+        for i in 0..<pixels.count { pixels[i] = 0xFF14_0804 }
+    }
+    /// The zoom that shows an amateur band whole (or about 120 kHz elsewhere).
+    func fit(_ hz: UInt64) {
+        if let b = Band.of(hz) {
+            let width = Double(b.highHz - b.lowHz) * 1.08
+            zoom = max(0, min(14, Int(Foundation.floor(log2(bandwidth / width)))))
+            centerHz = Double(b.lowHz + b.highHz) / 2
+        } else {
+            zoom = 8; centerHz = Double(hz)
+        }
+    }
+}
+
+extension Tuner {
+    /// The wide view shows the Kiwi's live waterfall (KiwiSDR source) or the sweep (the radio).
+    var wideLive: Bool { e?.useKiwi == true }
+    func wideRequest() {
+        guard let e = e, e.running, e.useKiwi, active, e.tab == .tuner else { return }
+        e.send("WF \(wide.zoom) \(Int(wide.centerHz.rounded()))")
+    }
+    func wideOff() {
+        guard let e = e, e.running, e.useKiwi else { return }
+        e.send("WF off")
+        wide.clear()
+    }
+    func wideFit() { if let e = e { wide.fit(e.dial); wideRequest() } }
+    func wideZoom(_ d: Int, around hz: Double? = nil) {
+        let z = max(0, min(14, wide.zoom + d))
+        guard z != wide.zoom else { return }
+        // Keep the dial (or the point under the pointer) in view while zooming.
+        let anchor = hz ?? Double(e?.dial ?? UInt64(wide.centerHz))
+        let frac = (anchor - wide.startHz) / wide.spanHz
+        wide.zoom = z
+        wide.centerHz = frac.isFinite && (0...1).contains(frac) ? anchor - (frac - 0.5) * wide.spanHz : anchor
+        clampWide()
+        wideRequest()
+    }
+    func widePan(byHz d: Double) { wide.centerHz += d; clampWide(); wideRequest() }
+    private func clampWide() {
+        let half = wide.spanHz / 2
+        wide.centerHz = max(half, min(wide.bandwidth - half, wide.centerHz))
+    }
+    /// After any tune: if the dial left the view, bring it back to the middle (as a Kiwi does).
+    func wideFollow(_ hz: UInt64) {
+        guard wideLive else { return }
+        let x = (Double(hz) - wide.startHz) / wide.spanHz
+        if !(0.04...0.96).contains(x) { wide.centerHz = Double(hz); clampWide(); wideRequest() }
+    }
+    /// Click in the wide view: put the signal there in the middle of the passband for the current mode.
+    func tuneToSignal(_ hz: Double) {
+        let dial: Double
+        switch currentMode {
+        case "LSB": dial = hz + 1_000
+        case "USB": dial = hz - 1_000
+        case "AM", "FM": dial = (hz / 1_000).rounded() * 1_000
+        default: dial = hz          // CW: the radio's dial is the signal
+        }
+        tune(UInt64(max(100_000, (dial / 10).rounded() * 10)))
+    }
+    /// RF range the current mode hears, for the passband box.
+    var passband: ClosedRange<Double> {
+        let d = Double(e?.dial ?? 0)
+        switch currentMode {
+        case "LSB": return (d - 2_900)...(d - 100)
+        case "CW": return (d - 250)...(d + 250)
+        case "AM", "FM": return (d - 3_800)...(d + 3_800)
+        default: return (d + 100)...(d + 2_900)
+        }
+    }
+}
+
+/// Labels for the scale: the digital-mode watering holes, your memories and the broadcast bands.
+struct WideLabel: Hashable { let hz: Double; let text: String; let kind: Int }   // 0 digital, 1 memory, 2 broadcast
+
+struct TunerWide: View {
+    @Bindable var e: Engine
+    @Bindable var t: Tuner
+    var w: WideScope { t.wide }
+
+    /// The view's range: the Kiwi request, or the sweep's extent.
+    var range: (start: Double, span: Double) {
+        if t.wideLive { return (w.startHz, w.spanHz) }
+        if !t.sweep.isEmpty { return (Double(t.sweepLo), Double(t.sweep.count) * Double(t.sweepColHz)) }
+        if let b = Band.of(e.dial) { return (Double(b.lowHz), Double(b.highHz - b.lowHz)) }
+        return (Double(e.dial) - 50_000, 100_000)
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            header
+            GeometryReader { g in
+                let (start, span) = range
+                let x: (Double) -> CGFloat = { hz in CGFloat((hz - start) / span) * g.size.width }
+                VStack(spacing: 0) {
+                    WideScale(start: start, span: span, dial: Double(e.dial), passband: t.passband, labels: labels(start, span))
+                        .frame(height: 46)
+                    ZStack(alignment: .topLeading) {
+                        Rectangle().fill(Color(red: 0.03, green: 0.04, blue: 0.10))
+                        if t.wideLive {
+                            if let img = w.image, w.imageSpan > 0 {
+                                let ix = x(w.imageStart), iw = CGFloat(w.imageSpan / span) * g.size.width
+                                VStack(spacing: 0) {
+                                    WideTrace(values: w.trace).frame(height: 70)
+                                    Image(decorative: img, scale: 1).resizable().interpolation(.medium)
+                                }
+                                .frame(width: iw).offset(x: ix)
+                            }
+                        } else {
+                            WideSweep(values: t.sweep)
+                        }
+                        // Passband box and dial line, as on a Kiwi.
+                        let pb = t.passband
+                        Rectangle().fill(Color.white.opacity(0.10))
+                            .overlay(Rectangle().stroke(Color.yellow.opacity(0.65), lineWidth: 1))
+                            .frame(width: max(2, x(pb.upperBound) - x(pb.lowerBound))).offset(x: x(pb.lowerBound))
+                        Rectangle().fill(Color.yellow).frame(width: 1.5).offset(x: x(Double(e.dial)))
+                        message
+                    }
+                    .clipped()
+                }
+                .contentShape(Rectangle())
+                .onHover { w.hovering = $0 }
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { v in
+                        guard t.wideLive, abs(v.translation.width) > 3 else { return }
+                        if w.dragFrom == nil { w.dragFrom = w.centerHz }
+                        w.centerHz = (w.dragFrom ?? w.centerHz) - Double(v.translation.width / max(1, g.size.width)) * span
+                    }
+                    .onEnded { v in
+                        if w.dragFrom != nil { w.dragFrom = nil; t.widePan(byHz: 0); return }
+                        guard e.running, g.size.width > 0 else { return }
+                        t.tuneToSignal(start + Double(v.location.x / g.size.width) * span)
+                    })
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            footer
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.panel))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.border))
+        .onAppear(perform: installScroll)
+        .onDisappear(perform: removeScroll)
+    }
+
+    var header: some View {
+        HStack(spacing: 8) {
+            Image(systemName: t.wideLive ? "waveform.path.ecg.rectangle" : "chart.bar.xaxis").foregroundStyle(Theme.cyan)
+            Text(t.wideLive ? "KiwiSDR waterfall\(e.kiwi.map { " · \($0.name)" } ?? "")" : "Band panorama")
+                .font(.system(size: 13.5, weight: .semibold)).lineLimit(1)
+            Spacer(minLength: 6)
+            if t.wideLive {
+                Text(spanText(range.span)).font(.system(size: 11.5).monospacedDigit()).foregroundStyle(Theme.text2)
+                Button { t.wideZoom(-1) } label: { Image(systemName: "minus.magnifyingglass") }.help("Zoom out (⌘-scroll)").disabled(w.zoom == 0)
+                Button { t.wideZoom(1) } label: { Image(systemName: "plus.magnifyingglass") }.help("Zoom in (⌘-scroll)").disabled(w.zoom == 14)
+                Button("Band") { t.wideFit() }.help("Show the whole band the dial is in")
+                Button("Dial") { w.centerHz = Double(e.dial); t.widePan(byHz: 0) }.help("Centre on the dial")
+            } else if t.sweeping {
+                ProgressView(value: t.sweepProgress).frame(width: 90).controlSize(.small)
+                Button("Stop") { t.stopAll() }
+            } else {
+                if let d = t.lastSweep { Text("swept \(d.formatted(date: .omitted, time: .shortened))").font(.system(size: 11)).foregroundStyle(Theme.text3) }
+                Button("Sweep band") { t.startSweep() }.disabled(!e.running || t.scanning)
+            }
+        }
+        .controlSize(.small)
+        .disabled(!e.running)
+    }
+
+    @ViewBuilder var message: some View {
+        let text: String? = {
+            if !e.running { return "Start the engine to see the band." }
+            if t.wideLive {
+                if let err = e.status?.wfError { return "The KiwiSDR's waterfall isn't available: \(err)" }
+                if w.image == nil { return "Waiting for the KiwiSDR's waterfall…" }
+                return nil
+            }
+            return t.sweep.isEmpty ? "The radio sends 3.9 kHz of audio at a time: Sweep band builds the whole band (about a minute for 20 m). A KiwiSDR source shows the band live." : nil
+        }()
+        if let text {
+            Text(text).font(.system(size: 12)).foregroundStyle(Theme.text2).multilineTextAlignment(.center)
+                .padding(10).frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    var footer: some View {
+        HStack(spacing: 10) {
+            Text("Click to tune · drag to pan · scroll to step \(t.step >= 1000 ? "\(t.step / 1000) kHz" : "\(t.step) Hz") · ⌘-scroll to zoom")
+            Spacer()
+            if !t.wideLive {
+                ForEach(Array(t.peaks.prefix(5)).sorted { $0.hz < $1.hz }, id: \.self) { p in
+                    Button(Tuner.mhz(p.hz)) { t.tune(p.hz > 1_000 ? p.hz - 1_000 : p.hz) }.buttonStyle(.link).font(.system(size: 11).monospacedDigit())
+                }
+            }
+        }
+        .font(.system(size: 10.5)).foregroundStyle(Theme.text3)
+    }
+
+    func spanText(_ hz: Double) -> String { hz >= 1e6 ? String(format: "%.1f MHz wide", hz / 1e6) : String(format: "%.0f kHz wide", hz / 1e3) }
+
+    func labels(_ start: Double, _ span: Double) -> [WideLabel] {
+        var out: [WideLabel] = []
+        let end = start + span
+        for (mode, dials) in Modes.dials { for (_, hz) in dials where Double(hz) >= start && Double(hz) <= end { out.append(WideLabel(hz: Double(hz) + 1_500, text: mode, kind: 0)) } }
+        for m in t.memories where Double(m.hz) >= start && Double(m.hz) <= end { out.append(WideLabel(hz: Double(m.hz), text: m.name, kind: 1)) }
+        for b in ListenBand.all where Double(b.highHz) >= start && Double(b.lowHz) <= end { out.append(WideLabel(hz: max(start, Double(b.lowHz)) + 2_000, text: b.name, kind: 2)) }
+        return out.sorted { $0.hz < $1.hz }
+    }
+
+    // Scroll wheel over the view: tune by the step; with ⌘ (or ⌥), zoom around the pointer's frequency.
+    func installScroll() {
+        guard w.scrollMonitor == nil else { return }
+        let (w, t, e) = (self.w, self.t, self.e)
+        w.scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { ev in
+            guard w.hovering, e.running else { return ev }
+            let dy = ev.hasPreciseScrollingDeltas ? ev.scrollingDeltaY / 8 : ev.scrollingDeltaY
+            w.scrollAccum += dy
+            guard abs(w.scrollAccum) >= 1 else { return nil }
+            let n = Int(w.scrollAccum); w.scrollAccum -= CGFloat(n)
+            if !ev.modifierFlags.intersection([.command, .option]).isEmpty {
+                if t.wideLive { t.wideZoom(n > 0 ? 1 : -1) }
+            } else {
+                t.nudge(n)
+            }
+            return nil
+        }
+    }
+    func removeScroll() { if let m = w.scrollMonitor { NSEvent.removeMonitor(m) }; w.scrollMonitor = nil; w.hovering = false }
+}
+
+/// Frequency scale with the band plan strip, labels, and the passband marker, drawn like a KiwiSDR's.
+struct WideScale: View {
+    let start: Double, span: Double, dial: Double
+    let passband: ClosedRange<Double>
+    let labels: [WideLabel]
+    var body: some View {
+        Canvas { ctx, size in
+            let x: (Double) -> CGFloat = { CGFloat(($0 - start) / span) * size.width }
+            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(red: 0.06, green: 0.07, blue: 0.12)))
+            // Band plan: amateur bands (blue) and broadcast bands (grey) as a strip along the bottom.
+            for b in Band.all where Double(b.highHz) > start && Double(b.lowHz) < start + span {
+                let r = CGRect(x: x(Double(b.lowHz)), y: size.height - 7, width: max(2, x(Double(b.highHz)) - x(Double(b.lowHz))), height: 5)
+                ctx.fill(Path(r), with: .color(Theme.blue.opacity(0.85)))
+                ctx.draw(Text(b.name).font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.blue), at: CGPoint(x: max(r.minX + 14, 14), y: size.height - 13))
+            }
+            for b in ListenBand.all where Double(b.highHz) > start && Double(b.lowHz) < start + span {
+                let r = CGRect(x: x(Double(b.lowHz)), y: size.height - 7, width: max(2, x(Double(b.highHz)) - x(Double(b.lowHz))), height: 5)
+                ctx.fill(Path(r), with: .color(Color.gray.opacity(0.6)))
+            }
+            // Ticks: a round step giving ~8-12 labels.
+            let raw = span / 10
+            let mag = pow(10, Foundation.floor(log10(raw)))
+            let step = [1.0, 2, 2.5, 5, 10].map { $0 * mag }.first { $0 >= raw } ?? raw
+            var f = (start / step).rounded(.up) * step
+            while f <= start + span {
+                let px = x(f)
+                ctx.stroke(Path { p in p.move(to: CGPoint(x: px, y: size.height - 9)); p.addLine(to: CGPoint(x: px, y: size.height - 2)) }, with: .color(Theme.text3), lineWidth: 1)
+                let label = step >= 1e6 ? String(format: "%.0f", f / 1e6) : (step >= 1e3 ? String(format: "%.0f", f / 1e3) : String(format: "%.1f", f / 1e3))
+                ctx.draw(Text(label).font(.system(size: 9.5).monospacedDigit()).foregroundStyle(Theme.text2), at: CGPoint(x: px, y: size.height - 21))
+                f += step
+            }
+            // Labels (Kiwi's DX labels): skipped where they would overlap.
+            var lastX = -100.0
+            for l in labels {
+                let px = Double(x(l.hz)); guard px - lastX > 46 else { continue }
+                lastX = px
+                let color: Color = l.kind == 0 ? Theme.green : (l.kind == 1 ? Theme.amber : Color.gray)
+                let text = Text(l.text).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Color.black)
+                let resolved = ctx.resolve(text)
+                let sz = resolved.measure(in: CGSize(width: 140, height: 14))
+                let r = CGRect(x: px - sz.width / 2 - 3, y: 2, width: sz.width + 6, height: 13)
+                ctx.fill(Path(roundedRect: r, cornerRadius: 3), with: .color(color.opacity(0.9)))
+                ctx.draw(resolved, at: CGPoint(x: px, y: 8.5))
+                ctx.stroke(Path { p in p.move(to: CGPoint(x: px, y: 15)); p.addLine(to: CGPoint(x: px, y: 19)) }, with: .color(color), lineWidth: 1)
+            }
+            // Passband marker under the scale.
+            let a = x(passband.lowerBound), b = x(passband.upperBound)
+            ctx.fill(Path(CGRect(x: a, y: size.height - 3, width: max(2, b - a), height: 3)), with: .color(Color.yellow))
+            let d = x(dial)
+            ctx.fill(Path { p in p.move(to: CGPoint(x: d - 5, y: size.height - 11)); p.addLine(to: CGPoint(x: d + 5, y: size.height - 11)); p.addLine(to: CGPoint(x: d, y: size.height - 3)) }, with: .color(Color.yellow))
+        }
+    }
+}
+
+/// The latest waterfall line as a filled spectrum trace.
+struct WideTrace: View {
+    let values: [Double]
+    var body: some View {
+        Canvas { ctx, size in
+            guard values.count > 1 else { return }
+            var p = Path(); p.move(to: CGPoint(x: 0, y: size.height))
+            for (i, v) in values.enumerated() { p.addLine(to: CGPoint(x: CGFloat(i) / CGFloat(values.count - 1) * size.width, y: size.height * (1 - CGFloat(v)))) }
+            p.addLine(to: CGPoint(x: size.width, y: size.height)); p.closeSubpath()
+            ctx.fill(p, with: .linearGradient(Gradient(colors: [Theme.cyan.opacity(0.55), Theme.blue.opacity(0.08)]), startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)))
+            var line = Path()
+            for (i, v) in values.enumerated() {
+                let pt = CGPoint(x: CGFloat(i) / CGFloat(values.count - 1) * size.width, y: size.height * (1 - CGFloat(v)))
+                if i == 0 { line.move(to: pt) } else { line.addLine(to: pt) }
+            }
+            ctx.stroke(line, with: .color(Theme.cyan), lineWidth: 1)
+        }
+        .background(Color(red: 0.03, green: 0.04, blue: 0.10))
+    }
+}
+
+/// The band sweep (the radio's stitched-together panorama) as bars.
+struct WideSweep: View {
+    let values: [Double]
+    var body: some View {
+        Canvas { ctx, size in
+            guard !values.isEmpty else { return }
+            let finite = values.filter { $0.isFinite }.sorted()
+            guard !finite.isEmpty else { return }
+            let lo = finite[finite.count / 2] - 4, hi = max(lo + 30, finite.last ?? lo + 30)
+            let w = size.width / CGFloat(values.count)
+            for (i, v) in values.enumerated() where v.isFinite {
+                let frac = max(0, min(1, (v - lo) / (hi - lo)))
+                let h = max(1, size.height * CGFloat(frac))
+                let color = frac > 0.7 ? Theme.cyan : (frac > 0.4 ? Theme.blue : Theme.blue.opacity(0.45))
+                ctx.fill(Path(CGRect(x: CGFloat(i) * w, y: size.height - h, width: max(1, w - 0.5), height: h)), with: .color(color))
+            }
+        }
     }
 }

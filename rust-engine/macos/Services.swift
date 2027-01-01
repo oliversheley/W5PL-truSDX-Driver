@@ -1,6 +1,8 @@
 import Foundation
 import AppKit
 import AVFoundation
+import CoreAudio
+import AudioToolbox
 import IOKit.ps
 import Security
 import UserNotifications
@@ -231,6 +233,172 @@ final class Monitor {
         let p = buf.floatChannelData![0]
         for (i, b) in bytes.enumerated() { p[i] = (Float(b) - 128) / 128 }
         player.scheduleBuffer(buf, completionHandler: nil)
+    }
+}
+
+// MARK: - Sound-device link (BierWave Audio driver)
+
+/// Connects BierWave to the "BierWave RX" and "BierWave TX" virtual sound devices, so a sound-card program
+/// (JS8Call, fldigi, a modem) works unchanged: receive audio is played into BierWave RX (the program records from
+/// it), and whatever the program plays into BierWave TX is captured and sent to the engine. Keying comes from the
+/// program over the Hamlib port; the engine checks every over like WSJT-X's.
+final class SoundLink {
+    static let rxUID = "io.github.oliversheley.bierwave.audio.rx"
+    static let txUID = "io.github.oliversheley.bierwave.audio.tx"
+    static let rate = 48000.0
+
+    // Audio queues addressed by device UID (the same path any recording app uses; proven against the driver).
+    private var outQ: AudioQueueRef?
+    private var inQ: AudioQueueRef?
+    private let queue = DispatchQueue(label: "bierwave.soundlink", qos: .userInteractive)
+    private let lock = NSLock()
+    // Receive ring at 48 kHz (radio audio, upsampled from 7812.5 by linear interpolation).
+    private var ring = [Float](repeating: 0, count: 48000)
+    private var wr = 0, rd = 0
+    private var primed = false
+    private var prev: Float = 0, pos = 0.0
+    private let step = 7812.5 / 48000.0
+    private var pending: [Float] = []
+    private var lastSound = 0.0
+    private(set) var running = false
+    /// Receive samples delivered into BierWave RX since start (a health counter for the panel).
+    private(set) var fed = 0
+    /// One TXAUDIO line (~20 ms) of transmit audio, on the capture queue.
+    var onLine: ((String) -> Void)?
+    /// Peak level of the captured transmit audio, for the meter.
+    var onLevel: ((Float) -> Void)?
+
+    /// The device id for a BierWave Audio device, or nil when the driver isn't installed.
+    static func device(_ uid: String) -> AudioDeviceID? {
+        var cf = uid as CFString
+        var id = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let st = withUnsafeMutablePointer(to: &cf) { q in
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr,
+                                       UInt32(MemoryLayout<CFString>.size), q, &size, &id)
+        }
+        return st == noErr && id != 0 ? id : nil
+    }
+    static var installed: Bool { device(rxUID) != nil && device(txUID) != nil }
+
+    /// Microphone permission: macOS asks before any app records from a sound input, virtual ones included.
+    static func requestCapture(_ done: @escaping (Bool) -> Void) {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: done(true)
+        case .notDetermined: AVCaptureDevice.requestAccess(for: .audio) { ok in DispatchQueue.main.async { done(ok) } }
+        default: done(false)
+        }
+    }
+
+    private static func fail(_ what: String, _ st: OSStatus) -> NSError {
+        NSError(domain: "BierWave", code: Int(st), userInfo: [NSLocalizedDescriptionKey: "\(what) (error \(st))"])
+    }
+    private static func use(_ q: AudioQueueRef, _ uid: String) -> OSStatus {
+        var cf = uid as CFString
+        return withUnsafePointer(to: &cf) { AudioQueueSetProperty(q, kAudioQueueProperty_CurrentDevice, $0, UInt32(MemoryLayout<CFString>.size)) }
+    }
+
+    func start() throws {
+        guard !running else { return }
+        guard Self.installed else {
+            throw NSError(domain: "BierWave", code: 2, userInfo: [NSLocalizedDescriptionKey: "The BierWave Audio driver isn't installed"])
+        }
+        lock.lock(); wr = 0; rd = 0; primed = false; prev = 0; pos = 0; fed = 0; lock.unlock()
+        pending.removeAll()
+        // Receive: radio audio into BierWave RX (48 kHz stereo float).
+        var of = AudioStreamBasicDescription(mSampleRate: Self.rate, mFormatID: kAudioFormatLinearPCM,
+                                             mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                                             mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8,
+                                             mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+        var oq: AudioQueueRef?
+        var st = AudioQueueNewOutputWithDispatchQueue(&oq, &of, 0, queue) { [weak self] q, b in self?.fill(q, b) }
+        guard st == noErr, let o = oq else { throw Self.fail("Couldn't open an audio output", st) }
+        st = Self.use(o, Self.rxUID)
+        guard st == noErr else { AudioQueueDispose(o, true); throw Self.fail("Couldn't open BierWave RX", st) }
+        for _ in 0..<3 {
+            var b: AudioQueueBufferRef?
+            if AudioQueueAllocateBuffer(o, 1024 * 8, &b) == noErr, let b = b { fill(o, b) }
+        }
+        st = AudioQueueStart(o, nil)
+        guard st == noErr else { AudioQueueDispose(o, true); throw Self.fail("Couldn't start BierWave RX", st) }
+        outQ = o
+        // Transmit: capture BierWave TX (48 kHz mono float), 960 frames (one TXAUDIO line) a buffer.
+        var inf = AudioStreamBasicDescription(mSampleRate: Self.rate, mFormatID: kAudioFormatLinearPCM,
+                                              mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                                              mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4,
+                                              mChannelsPerFrame: 1, mBitsPerChannel: 32, mReserved: 0)
+        var iq: AudioQueueRef?
+        st = AudioQueueNewInputWithDispatchQueue(&iq, &inf, 0, queue) { [weak self] q, b, _, _, _ in
+            self?.capture(b); AudioQueueEnqueueBuffer(q, b, 0, nil)
+        }
+        guard st == noErr, let i = iq else { stop(); throw Self.fail("Couldn't open an audio input", st) }
+        inQ = i
+        st = Self.use(i, Self.txUID)
+        guard st == noErr else { stop(); throw Self.fail("Couldn't open BierWave TX", st) }
+        for _ in 0..<4 {
+            var b: AudioQueueBufferRef?
+            if AudioQueueAllocateBuffer(i, 960 * 4, &b) == noErr, let b = b { AudioQueueEnqueueBuffer(i, b, 0, nil) }
+        }
+        st = AudioQueueStart(i, nil)
+        guard st == noErr else { stop(); throw Self.fail("Couldn't start capturing BierWave TX", st) }
+        running = true
+    }
+    func stop() {
+        if let q = outQ { AudioQueueStop(q, true); AudioQueueDispose(q, true) }
+        if let q = inQ { AudioQueueStop(q, true); AudioQueueDispose(q, true) }
+        outQ = nil; inQ = nil; running = false
+    }
+
+    /// Unsigned 8-bit receive samples from the radio, at 7812.5 per second.
+    func play(_ bytes: [UInt8]) {
+        guard running, !bytes.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        let n = ring.count
+        for b in bytes {
+            let x = (Float(b) - 128) / 128
+            while pos < 1 { ring[wr % n] = prev + (x - prev) * Float(pos); wr += 1; pos += step }
+            pos -= 1; prev = x
+        }
+        if wr - rd > n / 2 { rd = wr - 4800 }   // more than 0.5 s behind (a stall): skip to the newest 100 ms
+    }
+    private func fill(_ q: AudioQueueRef, _ b: AudioQueueBufferRef) {
+        let frames = Int(b.pointee.mAudioDataBytesCapacity) / 8
+        let p = b.pointee.mAudioData.assumingMemoryBound(to: Float.self)
+        lock.lock()
+        let n = ring.count
+        if !primed && wr - rd >= 4800 { primed = true }   // 100 ms cushion against network jitter
+        for i in 0..<frames {
+            var v: Float = 0
+            if primed && rd < wr { v = ring[rd % n]; rd += 1 }
+            p[2 * i] = v; p[2 * i + 1] = v
+        }
+        if primed { fed += frames }
+        if rd >= wr { primed = false }
+        lock.unlock()
+        b.pointee.mAudioDataByteSize = UInt32(frames * 8)
+        AudioQueueEnqueueBuffer(q, b, 0, nil)
+    }
+
+    private func capture(_ b: AudioQueueBufferRef) {
+        let n = Int(b.pointee.mAudioDataByteSize) / 4
+        guard n > 0 else { return }
+        let ch = b.pointee.mAudioData.assumingMemoryBound(to: Float.self)
+        var peak: Float = 0
+        for i in 0..<n { peak = max(peak, abs(ch[i])) }
+        onLevel?(peak)
+        // A program plays silence between overs: only send while it is actually playing (and a moment after).
+        let now = ProcessInfo.processInfo.systemUptime
+        if peak > 0.0005 { lastSound = now }
+        guard now - lastSound < 0.5 else { pending.removeAll(); return }
+        pending.append(contentsOf: UnsafeBufferPointer(start: ch, count: n))
+        while pending.count >= 960 {
+            let block = pending.prefix(960); pending.removeFirst(960)
+            var data = Data(capacity: 960 * 4)
+            for v in block { var le = v.bitPattern.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+            onLine?("TXAUDIO " + data.base64EncodedString())
+        }
     }
 }
 

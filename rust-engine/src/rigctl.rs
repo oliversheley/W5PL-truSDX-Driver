@@ -1,7 +1,8 @@
 //! A small Hamlib `rigctld`-compatible server protocol, so loggers, JS8Call and other Hamlib programs can read and
 //! set the radio's frequency through BierWave (Hamlib rig model 2, "NET rigctl", host 127.0.0.1:4532).
 //! Line-based: one command per line, short (`f`) or long (`\get_freq`) names, answers as rigctld prints them.
-//! PTT is not offered: transmit audio only travels over TCI, so keying from Hamlib would send a silent carrier.
+//! PTT (`T 1`) keys only when the engine has transmit audio for it: a program playing into the BierWave TX sound
+//! device, captured by the app. Otherwise it is refused, so Hamlib can never key a silent carrier.
 //! Responses were matched against Hamlib 4.5.5's own rigctld and are checked with its rigctl client in tests/.
 
 /// What the protocol needs from the engine.
@@ -16,6 +17,8 @@ pub trait Rig {
     /// Data/Pkt expect to read back what they set).
     fn mode(&self)->&'static str;
     fn set_mode(&mut self,mode:&'static str);
+    /// Key or un-key for a Hamlib program; Err with a Hamlib error code if refused.
+    fn set_ptt(&mut self,on:bool)->Result<(),i32>;
 }
 /// True for a line from a web browser (an HTTP request sent to this port by a web page). The connection is closed:
 /// a page must not be able to retune the radio by posting "F 7300000" as a request body.
@@ -49,7 +52,7 @@ fn dump_state()->String {
         "0x404 2400\n", "0 0\n",
         "0\n0\n0\n0\n", "\n\n",
         "0x0\n0x0\n0x0\n0x0\n0x0\n0x0\n",
-        "vfo_ops=0x0\nptt_type=0x0\ntargetable_vfo=0x0\nhas_set_vfo=0\nhas_get_vfo=1\nhas_set_freq=1\nhas_get_freq=1\n",
+        "vfo_ops=0x0\nptt_type=0x1\ntargetable_vfo=0x0\nhas_set_vfo=0\nhas_get_vfo=1\nhas_set_freq=1\nhas_get_freq=1\n",
         "has_set_conf=0\nhas_get_conf=0\nhas_power2mW=0\nhas_mW2power=0\ntimeout=0\nrig_model=2\n",
         concat!("rigctld_version=BierWave engine ",env!("CARGO_PKG_VERSION"),"\n"), "done\n",
     ].concat()
@@ -88,7 +91,12 @@ pub fn respond(line:&str,rig:&mut impl Rig)->(String,bool) {
         "t"|"\\get_ptt"=>format!("{}\n",u8::from(rig.transmitting())),
         "s"|"\\get_split_vfo"=>"0\nVFOA\n".into(),
         "S"|"\\set_split_vfo"=>match args.first() { Some(&"0")=>rprt(0), _=>rprt(RIG_ENAVAIL) },
-        "T"|"\\set_ptt"=>rprt(RIG_ENAVAIL),
+        // Hamlib PTT values: 0 off, 1 on, 2 on (mic), 3 on (data).
+        "T"|"\\set_ptt"=>match args.first().and_then(|a|a.parse::<u8>().ok()) {
+            Some(0)=>rprt(match rig.set_ptt(false) { Ok(())=>0, Err(c)=>c }),
+            Some(1..=3)=>rprt(match rig.set_ptt(true) { Ok(())=>0, Err(c)=>c }),
+            _=>rprt(RIG_EINVAL),
+        },
         _=>rprt(RIG_ENAVAIL),
     };
     (reply,false)
@@ -104,6 +112,7 @@ mod tests {
         fn transmitting(&self)->bool { self.tx }
         fn mode(&self)->&'static str { self.mode }
         fn set_mode(&mut self,m:&'static str) { self.mode=m; }
+        fn set_ptt(&mut self,on:bool)->Result<(),i32> { if self.refuse && on { return Err(RIG_ENAVAIL); } self.tx=on; Ok(()) }
     }
     fn fake()->Fake { Fake{hz:Some(7_074_000),tx:false,tuned:vec![],refuse:false,mode:"USB"} }
     #[test] fn data_mode_reads_back_and_browsers_are_recognised() {
@@ -122,7 +131,10 @@ mod tests {
         assert_eq!(respond("m",&mut r).0,"USB\n2400\n");
         assert_eq!(respond("M LSB 2400",&mut r).0,"RPRT -11\n");
         assert_eq!(respond("t",&mut r).0,"0\n");
-        assert_eq!(respond("T 1",&mut r).0,"RPRT -11\n");   // never keys
+        assert_eq!(respond("T 1",&mut r).0,"RPRT 0\n"); assert_eq!(respond("t",&mut r).0,"1\n");
+        assert_eq!(respond("T 0",&mut r).0,"RPRT 0\n"); assert_eq!(respond("t",&mut r).0,"0\n");
+        assert_eq!(respond("T 3",&mut r).0,"RPRT 0\n"); respond("T 0",&mut r);
+        assert_eq!(respond("T x",&mut r).0,"RPRT -1\n");
         assert_eq!(respond("+f",&mut r).0,"14074000\n");
         assert_eq!(respond("nonsense",&mut r).0,"RPRT -11\n");
         assert!(respond("q",&mut r).1);
@@ -132,6 +144,7 @@ mod tests {
         let mut r=Fake{hz:None,refuse:true,..fake()};
         assert_eq!(respond("f",&mut r).0,"RPRT -6\n");
         assert_eq!(respond("F 7074000",&mut r).0,"RPRT -11\n");
+        assert_eq!(respond("T 1",&mut r).0,"RPRT -11\n");   // the engine refused to key
     }
     #[test] fn dump_state_shape() {
         let d=dump_state();

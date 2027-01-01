@@ -8,11 +8,11 @@ if bash macos/build.sh > build.log 2>&1; then
     tail -1 build.log
     if [ -w /Applications ]; then
         rm -rf /Applications/BierWave.app.new
-        ditto build/BierWave.app /Applications/BierWave.app.new
+        ditto build/app.noindex/BierWave.app /Applications/BierWave.app.new
         rm -rf /Applications/BierWave.app && mv /Applications/BierWave.app.new /Applications/BierWave.app
         echo "== Installed in Applications"; open /Applications/BierWave.app
     else
-        echo "== Opening the app"; open build/BierWave.app
+        echo "== Opening the app"; open build/app.noindex/BierWave.app
     fi
 else
     grep -E "error:" build.log | head -15

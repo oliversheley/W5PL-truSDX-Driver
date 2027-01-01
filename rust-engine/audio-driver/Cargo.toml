@@ -1,0 +1,14 @@
+[package]
+name = "bierwave-audio"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "BierWave's virtual audio devices for macOS (an AudioServerPlugIn): BierWave RX and BierWave TX"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
