@@ -47,5 +47,10 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "$APP/Contents/MacOS/bierwave-engine" "$APP" 2>/dev/null || true
+# Signed in a temporary folder: a checkout in an iCloud folder is given Finder tags that codesign refuses.
+SIGN="$(mktemp -d)"; ditto --norsrc --noextattr "$APP" "$SIGN/BierWave.app"
+codesign --force --sign - "$SIGN/BierWave.app/Contents/MacOS/bierwave-engine"
+codesign --force --sign - "$SIGN/BierWave.app"
+codesign --verify --deep --strict "$SIGN/BierWave.app"
+rm -rf "$APP"; ditto "$SIGN/BierWave.app" "$APP"; rm -rf "$SIGN"
 echo "Built $(uname -m) app: $APP"

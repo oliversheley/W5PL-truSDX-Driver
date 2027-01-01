@@ -106,7 +106,8 @@ impl Lab {
                 if !e.unsupported.is_empty() { return Err(format!("no Morse code for {}", e.unsupported.join(" "))); }
                 if e.symbols.is_empty() { return Err("nothing to send".into()); }
                 if self.own.is_some() { return Err("already sending".into()); }
-                if !decode { self.console.flush(); }
+                // What was being received ends here: a half-heard character belongs to them, not to your text.
+                self.end_of_audio();
                 self.reply_at = None;
                 self.own = Some((s.keyer(&e, 0.15, RATE), e, decode, cmd == "SEND")); self.state();
                 Ok("sending to the speaker only".into())
@@ -191,6 +192,8 @@ impl Lab {
         let l = format!("TRUSDX_CWL {{\"kind\":{},\"busy\":{},\"answer\":{},\"hidden\":{},\"position\":{pos:.1},\"length\":{total:.1},\"own\":{own}}}", json_str(kind), !self.script.is_empty() || !self.source.idle(), json_str(&self.sent), self.hidden);
         self.lines.push(l);
     }
+    /// Print what is in hand, after a silence long enough for the filters to settle, ahead of any line that follows.
+    fn end_of_audio(&mut self) { self.console.push(&vec![128; (0.6 * RATE) as usize]); self.console.flush(); let l = self.console.take(); self.lines.extend(l); }
     /// Advance the simulation by `n` samples of real time.
     pub fn step(&mut self, n: usize) {
         if let Play::File { bytes, at, fast: true } = &mut self.play {
@@ -212,8 +215,8 @@ impl Lab {
             if done {
                 let (text, answer, whole) = (e.text(), *answer, k.elapsed() >= k.end());
                 // Its last characters come before the line that says it is over, so the app keeps them with it.
-                if *decode { self.console.push(&vec![128; (0.6 * RATE) as usize]); self.console.flush(); let l = self.console.take(); self.lines.extend(l); }
-                self.own = None;
+                let decode = *decode; self.own = None;
+                if decode { self.end_of_audio(); }
                 if let Some(reply) = self.partner.as_mut().filter(|_| answer && whole).and_then(|p| p.answer(&text)) { self.script.push_back(reply); self.reply_at = Some(self.samples + RATE as u64); }
                 self.state();
             }
@@ -300,6 +303,14 @@ mod tests {
         let states: Vec<bool> = v[..end].iter().filter(|l| l.starts_with("TRUSDX_CWM")).map(|l| l.contains("\"state\":\"decoding\"")).collect();
         let first = states.iter().position(|s| *s).unwrap(); assert!(states[first..].iter().all(|s| *s), "steady while text is being read");
         let v = drive(&mut l, 40.0); let a = answer(&v); assert!(a.contains(&format!("N0XYZ DE {call} GA")), "{a}"); assert!(text(&v).contains("UR RST"), "{}", text(&v));
+    }
+    #[test] fn breaking_in_keeps_their_text_apart_from_yours() {
+        for cut in 0..12 {
+            let mut l = Lab::new(5); l.command("SIM kind=text wpm=20 snr=20\tCQ CQ CQ CQ CQ CQ CQ CQ").unwrap(); drive(&mut l, 5.0 + 0.1 * f64::from(cut));
+            l.command("SEND wpm=20 loop=1\tTEST DE N0XYZ").unwrap(); let v = drive(&mut l, 14.0);
+            let from = v.iter().position(|l| l.starts_with("TRUSDX_CWL") && !l.contains("\"own\":null")).unwrap(); let to = from + v[from..].iter().position(|l| l.contains("\"own\":null")).unwrap();
+            assert_eq!(text(&v[from..to]), "TEST DE N0XYZ", "cut {cut}");
+        }
     }
     #[test] fn wav_out_and_in() {
         let p = std::env::temp_dir().join(format!("cwlab-{}.wav", std::process::id())); let _ = std::fs::remove_file(&p);
