@@ -1886,6 +1886,7 @@ struct SettingsTab: View {
                         if e.useKiwi {
                             note("A KiwiSDR stands in for the radio, receive only: tuning and mode changes in BierWave (and WSJT-X) retune it, and the waterfall, decoders, recording and transcription all work on its audio. Transmit is off. It connects as \(e.myCall.isEmpty ? "BierWave (set your callsign under Station)" : e.myCall.uppercased()), takes one of the Kiwi's few listener slots and leaves when you press Stop; a Kiwi that's full or has a time limit isn't retried. Picking another Kiwi while running switches over live, without closing the ports JS8Call and WSJT-X use. Paste the address from the Kiwi's web page, e.g. sdr.example.org:8073.")
                         } else {
+                        Toggle("Connect when the radio is plugged in", isOn: $e.autoConnect).toggleStyle(.checkbox).disabled(e.port != "auto")
                         note("Opening the port resets the radio (DTR is wired to its reset). If the cable drops, the engine waits for the radio and resumes receiving only. Automatic picks the radio's CH340 USB chip. Use Apple's built-in driver (port named usbserial); WCH's own driver (wchusbserial) is a known cause of dropped CAT and audio. BierWave supports nG firmware; it measures the firmware from the receive rate and keeps transmit off on anything else.")
                         }
                     }

@@ -66,8 +66,8 @@ App commands: `CWM on|off|key=value...` (receiver; see `cwio.rs`), `CWX arm on|o
 
 Do this before any antenna is connected. You need a 50 ohm dummy load and a second receiver that can hear CW.
 
-1. Connect the dummy load. Set your callsign and licence class. In Operate, tick Enable TX, set a 60 s limit, and
-   start the engine. Wait for the firmware label to say nG (about a minute).
+1. Connect the dummy load. Set your callsign and licence class. Plug in the radio: the app connects and starts
+   receiving. In CW Messenger press Turn on transmit, if it is shown. Wait for the firmware label to say nG (about a minute).
 2. Open CW Messenger and choose your band from Band. Turn off "Reply on their frequency" and set Own tone to 600 Hz.
 3. Press CW TX off, then Enable for a test. The radio must still be receiving: nothing may key yet.
 4. Type TEST DE and your callsign. Press Listen and check it in the speaker. Press Transmit.

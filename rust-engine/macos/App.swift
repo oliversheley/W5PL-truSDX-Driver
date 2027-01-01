@@ -117,15 +117,17 @@ enum Snapshot {
                 steps.append((1.5, { check("abort stops it", !engine.cw.busy && engine.cw.lines.last(where: { $0.mine })?.note == "stopped"); checks(engine); engine.cw.use(.radio); engine.myCall = "" }))
             }
         }
-        steps.append((0.5, { engine.stop { engine.txEnabled = true; engine.txMode = .segments; engine.start() } }))
+        steps.append((0.5, { engine.txMode = .segments; engine.turnOnTransmit() }))
         steps.append((25, { engine.tab = .operate }))
         steps.append((2, { capture(dir, "tx-Operate") }))
         // CW on the simulated radio, once its firmware check is over: off until enabled, sends, returns to receive.
         steps.append((1, { engine.myCall = "N0XYZ"; engine.tune(7_030_000); engine.tab = .cw; check("CW transmit starts off", !engine.cw.armed) }))
         steps.append((45, { engine.cw.zeroBeat = false; engine.cw.draft = "CQ CQ DE N0XYZ N0XYZ K"; engine.cw.arm() }))
         steps.append((1, { check("CW transmit enabled: \(engine.cw.sendProblem ?? "ready")", engine.cw.armed); engine.cw.send() }))
-        steps.append((5, { capture(dir, "tx-CW"); check("the simulated radio is sending", engine.cw.onAir) }))
+        steps.append((5, { capture(dir, "tx-CW"); check("transmit was turned on", engine.policy != "receive_only"); check("the simulated radio is sending", engine.cw.onAir) }))
         steps.append((14, { check("back to receive: \(engine.cw.tx?.state ?? "?")", engine.cw.tx?.state == "done" && !engine.transmitting && engine.cw.lines.last?.text == "CQ CQ DE N0XYZ N0XYZ K") }))
+        steps.append((0.2, { if let w = NSApp.windows.filter({ $0.isVisible && $0.frame.width > 400 }).first { w.setContentSize(NSSize(width: 1280, height: 800)) } }))
+        steps.append((1.5, { capture(dir, "cw-smallest-window") }))
         steps.append((0.5, { engine.tab = .logbook }))
         steps.append((1, { check("leaving the tab turns CW transmit off", !engine.cw.armed) }))
         steps.append((0.5, { engine.stop { NSApp.terminate(nil) } }))

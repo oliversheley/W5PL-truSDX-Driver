@@ -50,7 +50,15 @@ struct CwStatus: View {
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .background(Capsule().fill(s.color.opacity(s.color == Theme.red ? 0.9 : 0.16)))
                 .accessibilityElement(children: .combine).accessibilityLabel("State: \(s.text)")
-            if c.source == .radio { dial }
+            if c.source == .radio {
+                if !e.running || (e.status?.simulated == true && !e.snapshot) {
+                    Button { e.connectRadio() } label: { Label("Connect radio", systemImage: "cable.connector") }
+                        .buttonStyle(.borderedProminent).tint(Theme.green).disabled(e.phase == .stopping || e.phase == .starting)
+                        .help(e.radioPlugged ? "Finds the radio and starts receiving" : "Plug the radio in with a USB data cable and switch it on")
+                    if !e.radioPlugged { Text("Plug in the radio").font(.system(size: 12)).foregroundStyle(Theme.text2) }
+                }
+                if e.running { dial }
+            }
             Spacer(minLength: 4)
             fact("Tone", sig.map { String(format: "%.0f Hz", $0.hz) }, "Measured audio frequency of the signal being read")
             fact("Their speed", sig?.wpm.map { String(format: "%.0f WPM", $0) }, "Estimated from their dots, dashes and spaces")
@@ -337,6 +345,9 @@ struct CwComposer: View {
             }
             HStack(spacing: 6) {
                 Text(note).font(.system(size: 11.5)).foregroundStyle(c.armed && c.source == .radio ? Theme.amber : Theme.text2).lineLimit(1)
+                if c.source == .radio && c.armProblem == CwDesk.txOff {
+                    Button("Turn on transmit") { e.turnOnTransmit() }.controlSize(.small).help("Turns on Enable TX and reconnects. Nothing is sent until you press Transmit")
+                }
                 Spacer(minLength: 4)
                 if c.testArmed && c.testedOver {
                     Text("Was the signal clean?").font(.system(size: 12))

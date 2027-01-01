@@ -460,7 +460,7 @@ final class CwDesk {
     var armProblem: String? {
         guard let e = e, e.running, e.phase == .running, let s = e.status else { return "Start the engine first" }
         if s.kiwi != nil { return "A KiwiSDR can only receive" }
-        if e.policy == "receive_only" { return "Transmit is off. Turn on Enable TX in Operate, then start the engine again" }
+        if e.policy == "receive_only" { return Self.txOff }
         if e.tuner.active { return "The Tuner has the radio. Take it with the button above" }
         if e.lockedOut { return "Transmit is locked out after a safety trip. Check the radio, then re-arm in Operate" }
         if !e.receiving { return "No receive audio from the radio" }
@@ -468,6 +468,7 @@ final class CwDesk {
         if let m = s.radioMode, m != "USB" { return "The radio must be in USB (it is in \(m))" }
         return nil
     }
+    static let txOff = "Transmit is off for this connection"
     var sendProblem: String? {
         if let p = draftProblem { return p }
         if source == .practice { return nil }

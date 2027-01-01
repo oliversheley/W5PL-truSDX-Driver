@@ -887,7 +887,45 @@ final class Engine {
     }
     private func endActivity() { if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil } }
 
+    // MARK: plug and go
+
+    /// A USB serial device that could be the radio is connected.
+    var radioPlugged = false
+    /// Connect by itself when the radio is plugged in (or is there when the app opens). Receiving only: nothing keys.
+    var autoConnect = UserDefaults.standard.object(forKey: "autoConnect") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoConnect, forKey: "autoConnect") }
+    }
+    /// Acts once each time a device appears, so Stop stays stopped. The engine itself checks the USB chip and opens
+    /// only a (tr)uSDX's CH340; any other adapter is left alone.
+    private func watchForRadio() {
+        guard !snapshot else { return }
+        let here = ((try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? []).contains { $0.hasPrefix("cu.usbserial") || $0.hasPrefix("cu.wchusbserial") }
+        guard here != radioPlugged else { return }
+        radioPlugged = here
+        guard here, autoConnect, !useKiwi, port == "auto" else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self = self, self.radioPlugged, self.phase == .stopped, self.process == nil else { return }
+            self.note("Radio plugged in: connecting", .app); self.connectRadio()
+        }
+    }
+    /// Use the real radio, whatever was chosen before.
+    func connectRadio() {
+        guard !transmitting else { return }
+        let go = { [weak self] in
+            guard let self = self else { return }
+            self.simulate = false; self.useKiwi = false; if self.port.isEmpty { self.port = "auto" }
+            self.start()
+        }
+        if running { stop(then: go) } else { go() }
+    }
+    /// Enable TX and reconnect. Nothing keys until a program or the operator asks, and every check still applies.
+    func turnOnTransmit() {
+        guard !transmitting else { return }
+        stop { [weak self] in self?.txEnabled = true; self?.start() }
+    }
+
     private func tick() {
+        watchForRadio()
         guard phase == .running || phase == .starting else { stale = false; return }
         stale = lastStatus.map { ProcessInfo.processInfo.systemUptime - $0 > 4 } ?? false
     }
