@@ -167,6 +167,7 @@ pub struct Event { pub id: u32, pub item: Item }
 /// What the app shows about a signal.
 #[derive(Clone, Debug)]
 pub struct View { pub id: u32, pub hz: f64, pub wpm: f64, pub snr_db: f64, pub copying: bool, pub present: bool, pub quiet_s: f64 }
+impl View { /** Something has been copied from it, so its speed is a measurement. */ pub fn heard(&self) -> bool { self.quiet_s < 1e6 } }
 
 pub struct Receiver {
     cfg: Config, finder: Finder, hist: VecDeque<f32>, main: Option<Channel>, others: Vec<(u32, Channel)>, next_id: u32,

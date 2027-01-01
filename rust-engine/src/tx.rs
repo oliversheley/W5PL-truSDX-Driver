@@ -114,6 +114,31 @@ pub fn phone_allowed(policy:Option<TxPolicy>,dial_hz:Option<u64>,mode:Option<u8>
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// CW from the CW Messenger: a shaped tone in USB, which is emission A1A on the air (J2A by generation; 47 CFR
+// 97.3(c)(1) counts both as CW)
+
+/// CW is authorised on every frequency the licensee may use (47 CFR 97.305(a)), so these are the whole HF allocations of
+/// 97.301(b)-(e) in ITU Region 2. 60 m is left out here too.
+pub const EXTRA_CW_SEGMENTS:[(u64,u64);9]=[
+    (1_800_000,2_000_000),(3_500_000,4_000_000),(7_000_000,7_300_000),(10_100_000,10_150_000),(14_000_000,14_350_000),
+    (18_068_000,18_168_000),(21_000_000,21_450_000),(24_890_000,24_990_000),(28_000_000,29_700_000)];
+pub const GENERAL_CW_SEGMENTS:[(u64,u64);13]=[
+    (1_800_000,2_000_000),(3_525_000,3_600_000),(3_800_000,4_000_000),(7_025_000,7_125_000),(7_175_000,7_300_000),(10_100_000,10_150_000),
+    (14_025_000,14_150_000),(14_225_000,14_350_000),(18_068_000,18_168_000),(21_025_000,21_200_000),(21_275_000,21_450_000),
+    (24_890_000,24_990_000),(28_000_000,29_700_000)];
+pub const TECHNICIAN_CW_SEGMENTS:[(u64,u64);4]=[(3_525_000,3_600_000),(7_025_000,7_125_000),(21_025_000,21_200_000),(28_000_000,28_500_000)];
+/// Room kept on each side of the tone: the shaped keying's sidebands, and the radio's own frequency error.
+pub const CW_HALF_WIDTH_HZ:u64=150;
+/// May a CW tone at dial + `tone` (USB) go out? Only the signal itself must fit, not the whole audio passband.
+pub fn cw_allowed(policy:Option<TxPolicy>,dial_hz:Option<u64>,tone:f64)->Result<(),String> {
+    let l=match policy { None=>return Err("transmit is disabled (start with --tx)".into()), Some(TxPolicy::AnyFrequency)=>return Ok(()), Some(TxPolicy::Segments(l))=>l };
+    let rf=dial_hz.ok_or("the radio has not reported its dial frequency")?+tone.round() as u64;
+    let segments:&[(u64,u64)]=match l { License::Technician=>&TECHNICIAN_CW_SEGMENTS, License::General=>&GENERAL_CW_SEGMENTS, License::Extra=>&EXTRA_CW_SEGMENTS };
+    if segments.iter().any(|&(a,b)|rf>=a+CW_HALF_WIDTH_HZ && rf+CW_HALF_WIDTH_HZ<=b) { Ok(()) }
+    else { Err(format!("{rf} Hz (dial + tone) is not inside a CW segment authorised for {l:?}")) }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // 48 kHz -> 4807.69 Hz conversion
 
 const HALF:usize=480;           // taps either side: 961-tap Blackman-windowed sinc
@@ -220,6 +245,12 @@ impl TxPacer {
             }
         }
         out
+    }
+    /// Bytes the next `pump` will take from the queue (none during the lead-in or the tail).
+    pub fn wanted(&self,now:Duration)->usize {
+        if self.end_at.is_some() { return 0; }
+        let target=(now.saturating_sub(self.start).as_secs_f64()*NG_TX_HZ) as u64+bytes_for(LEAD_MS);
+        target.saturating_sub(self.written.max(bytes_for(LEADIN_MS))) as usize
     }
     /// Seconds of audio the radio has not played yet (the wire lead) at `now`.
     pub fn lead_seconds(&self,now:Duration)->f64 {
@@ -407,6 +438,19 @@ mod tests {
     }
     /// What WSJT-X 3.0 actually sends for a chrono asking `length` = L floats: L floats of audio (L/2 frames),
     /// then another L floats of uninitialised buffer. Seen on the radio as "non-finite sample" and as clipping.
+    #[test] fn cw_segments_follow_license_and_the_signal_itself() {
+        let p=|l|Some(TxPolicy::Segments(l)); let (t,g,x)=(p(License::Technician),p(License::General),p(License::Extra));
+        for ok in [7_030_000,14_060_000,14_250_000,3_550_000,10_120_000,21_050_000,28_060_000,18_150_000,1_810_000] { assert!(cw_allowed(g,Some(ok),600.0).is_ok(),"{ok}"); }
+        // Extra-only slices, 60 m, 30 m edge, out of band
+        for bad in [7_010_000,14_010_000,7_150_000,14_200_000,21_250_000,3_700_000,5_332_000,10_149_500,14_349_500] { assert!(cw_allowed(g,Some(bad),600.0).is_err(),"{bad}"); }
+        assert!(cw_allowed(x,Some(7_010_000),600.0).is_ok() && cw_allowed(x,Some(14_200_000),600.0).is_ok());
+        assert!(cw_allowed(x,Some(6_999_500),600.0).is_err(),"100 Hz inside the edge is too close");
+        assert!(cw_allowed(x,Some(6_999_500),700.0).is_ok(),"the dial may sit below the edge: the signal is inside");
+        for ok in [3_550_000,7_030_000,21_060_000,28_400_000] { assert!(cw_allowed(t,Some(ok),600.0).is_ok(),"{ok}"); }
+        for bad in [14_060_000,10_120_000,7_200_000,28_600_000,18_080_000,1_810_000] { assert!(cw_allowed(t,Some(bad),600.0).is_err(),"{bad}"); }
+        assert!(cw_allowed(x,None,600.0).is_err() && cw_allowed(None,Some(7_030_000),600.0).is_err());
+        assert!(cw_allowed(Some(TxPolicy::AnyFrequency),None,600.0).is_ok());
+    }
     #[test] fn phone_segments_follow_license_and_sideband() {
         let x=Some(TxPolicy::Segments(License::Extra)); let g=Some(TxPolicy::Segments(License::General));
         assert!(phone_allowed(x,Some(14_200_000),Some(2)).is_ok());

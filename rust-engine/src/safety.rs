@@ -17,6 +17,7 @@ impl Safety {
     pub fn new(receive_only: bool, max_tx: Duration) -> Self {
         Self { state: RadioState::Disconnected, last_fault: None, receive_only, max_tx, keyed_at: None, owner: None, locked: false }
     }
+    pub fn max_tx(&self) -> Duration { self.max_tx }
     pub fn connected(&mut self) { if self.keyed_at.is_none() { self.state = RadioState::AwaitingAudio; } }
     pub fn received_audio(&mut self) {
         if self.keyed_at.is_none() && self.state != RadioState::Disconnected {

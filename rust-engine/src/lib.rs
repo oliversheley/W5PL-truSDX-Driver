@@ -19,6 +19,7 @@ pub mod cwdec;
 pub mod cwrx;
 pub mod cwio;
 pub mod cwlab;
+pub mod cwtx;
 pub mod qso;
 pub mod cw;
 pub mod packet;

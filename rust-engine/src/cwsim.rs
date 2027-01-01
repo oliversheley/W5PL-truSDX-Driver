@@ -220,7 +220,7 @@ pub fn read_wav(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(y.iter().map(|v| to_byte(v * gain)).collect())
 }
 /// Band-limited conversion to the radio's rate (windowed sinc).
-fn resample(x: &[f64], rate: f64) -> Vec<f64> {
+pub fn resample(x: &[f64], rate: f64) -> Vec<f64> {
     if (7800.0..=7825.0).contains(&rate) { return x.to_vec(); }
     let step = rate / RATE;
     let fc = 0.46 / step.max(1.0);                         // cycles per input sample

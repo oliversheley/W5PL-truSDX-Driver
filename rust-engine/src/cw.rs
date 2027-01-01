@@ -14,7 +14,7 @@ impl CwDecoder {
         Self { rx: Receiver::new(Config { tone: fixed, ..Default::default() }), fixed, text: String::new() }
     }
     pub fn tone_hz(&self) -> f64 { self.rx.selected().map(|v| v.hz).or(self.fixed).unwrap_or(700.0) }
-    pub fn wpm(&self) -> f64 { self.rx.selected().map_or(20.0, |v| v.wpm) }
+    pub fn wpm(&self) -> f64 { self.rx.selected().filter(|v| v.heard()).map_or(20.0, |v| v.wpm) }
     /// A signal (or a steady carrier) is there.
     pub fn locked(&self) -> bool { self.rx.selected().is_some_and(|v| v.copying || v.present) }
     pub fn take_text(&mut self) -> String { std::mem::take(&mut self.text) }

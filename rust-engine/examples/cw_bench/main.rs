@@ -78,6 +78,39 @@ fn main() {
         let v = |k: &str| std::env::var(k).unwrap().parse::<f64>().unwrap(); let (w, n) = (v("WPM"), v("SNR"));
         println!("{}", many(old, TONES.len() as u64, |g, c| { g.wpm = w; g.snr_db = n; g.tone_hz = TONES[(c.seed as usize / 7 - 100) % 6]; if w < 9.0 { g.text = g.text.split(" K ").next().unwrap().into(); } }).line());
     }
+    if what == "soak" {     // hours of contacts through the whole receive side, waterfall included
+        let rss = || std::fs::read_to_string("/proc/self/statm").ok().and_then(|t| t.split(' ').nth(1).and_then(|v| v.parse::<f64>().ok())).map_or(0.0, |p| p * 4096.0 / 1e6);
+        let hours: f64 = std::env::var("HOURS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        let mut c = bierwave_engine::cwio::Console::new(); c.command("fall=1 row=100 fft=2048 others=2").unwrap();
+        let (mut rng, mut secs, mut chars, mut errs, mut worst, mut last) = (Rng::new(1), 0.0, 0, 0, 0.0f64, String::new()); let (t, mut first) = (Instant::now(), 0.0);
+        while secs < hours * 3600.0 {
+            let (text, _) = message(&mut rng); let s = Signal { text: text.clone(), tone_hz: 450.0 + 400.0 * rng.uniform(), wpm: 12.0 + 20.0 * rng.uniform(), snr_db: 10.0, jitter: 0.04, start_s: 12.0, ..Default::default() };
+            let a = render(&Channel { signals: vec![s], seed: rng.next_u64(), ..Default::default() }, 1.0); let mut got = String::new();
+            for b in a.chunks(160) { let x = Instant::now(); c.push(b); worst = worst.max(x.elapsed().as_secs_f64()); for l in c.take() { if l.starts_with("TRUSDX_CWM") { got.extend(l.split("\"id\":0,\"t\":\"").skip(1).map(|p| p.split('"').next().unwrap().to_string())); last = l; } } }
+            secs += a.len() as f64 / RATE; let g: Vec<char> = got.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect(); let w: Vec<char> = text.chars().collect(); errs += distance(&w, &g); chars += w.len();
+            if first == 0.0 && secs > 300.0 { first = rss(); }
+        }
+        println!("{:.1} h of audio in {:.0} s ({:.1}% of one core); CER {:.2}% of {chars}; memory {first:.1} MB after 5 min, {:.1} MB at the end; slowest 20 ms block {:.0} ms; character delay {}", secs / 3600.0, t.elapsed().as_secs_f64(), 100.0 * t.elapsed().as_secs_f64() / secs, 100.0 * errs as f64 / chars as f64, rss(), worst * 1000.0, last.split("\"latency\":").nth(1).and_then(|l| l.split(',').next()).unwrap_or("?"));
+    }
+    if what == "sure" {     // how well "doubtful" marks the wrong characters
+        for (name, snr, jit, fade) in [("clean +20 dB", 20.0, 0.0, 0.0), ("hand 10%, +5 dB", 5.0, 0.1, 0.0), ("-7 dB", -7.0, 0.05, 0.0), ("fade 15 dB, +3 dB", 3.0, 0.08, 15.0)] {
+            let mut bins = vec![(0usize, 0usize); 8];
+            for seed in 0..12u64 {
+                let mut rng = Rng::new(500 + seed); let (text, _) = message(&mut rng);
+                let s = Signal { text, snr_db: snr, jitter: jit, fade_db: fade, wpm: 18.0, ..Default::default() };
+                let c = Channel { signals: vec![s.clone()], seed: 40 + seed, ..Default::default() }; let a = render(&c, 1.0);
+                let truth = keying(&s, &mut Rng::new(c.seed)); let syms = bierwave_engine::morse::encode(&s.text, bierwave_engine::morse::Unsupported::Reject).symbols;
+                let mut r = Receiver::new(Config::default());
+                for b in a.chunks(156) { r.push(b); for e in r.take() { if let Item::Char(c) = e.item {
+                    // Right if the character really sent at this time is the same one (times are 24 ms + filter late).
+                    let at = (c.start + c.end) / 2.0 - 0.07; let best = truth.iter().min_by(|x, y| ((x.on + x.off) / 2.0 - at).abs().total_cmp(&((y.on + y.off) / 2.0 - at).abs())).unwrap();
+                    let ok = Some(syms[best.symbol].text.as_str()) == c.text || syms[best.symbol].code == c.code;
+                    let i = ((c.margin.max(0.0) / 2.0) as usize).min(7); bins[i].0 += 1; if !ok { bins[i].1 += 1; }
+                } } }
+            }
+            println!("{name:<20} {}", bins.iter().enumerate().map(|(i, b)| format!("{}+: {}/{}", i * 2, b.1, b.0)).collect::<Vec<_>>().join("  "));
+        }
+    }
     if on("hard") {
         let n = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
         let only = std::env::var("ONLY").unwrap_or_default();

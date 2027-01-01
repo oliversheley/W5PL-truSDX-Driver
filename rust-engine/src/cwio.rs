@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 /// Shown for a code that is no character; the dots and dashes come with it.
 pub const UNKNOWN: char = '▯';
-/// A reading this close to another is marked as doubtful.
-const DOUBTFUL: f64 = 4.0;
+/// A reading this close to another is marked as doubtful. Measured (cw_bench sure): in fading and noise 14-37% of the
+/// characters below it are wrong, and about 2% of those above.
+const DOUBTFUL: f64 = 2.0;
 
 pub fn base64(data: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -127,7 +128,7 @@ impl Console {
             out.push(format!("{{\"id\":{},\"t\":{},\"sure\":{sure},\"code\":{}}}", e.id, json_str(&text), json_str(&code)));
         }
         let n1 = |v: f64| json_num((v * 10.0).round() / 10.0);
-        let view = |v: &crate::cwrx::View| format!("{{\"id\":{},\"hz\":{},\"wpm\":{},\"snr\":{},\"copying\":{},\"present\":{},\"quiet\":{}}}", v.id, n1(v.hz), n1(v.wpm), n1(v.snr_db.clamp(-40.0, 60.0)), v.copying, v.present, n1(v.quiet_s.min(9999.0)));
+        let view = |v: &crate::cwrx::View| format!("{{\"id\":{},\"hz\":{},\"wpm\":{},\"snr\":{},\"copying\":{},\"present\":{},\"quiet\":{}}}", v.id, n1(v.hz), if v.heard() { n1(v.wpm) } else { "null".into() }, n1(v.snr_db.clamp(-40.0, 60.0)), v.copying, v.present, n1(v.quiet_s.min(9999.0)));
         let c = self.rx.config(); let sel = self.rx.selected();
         let state = match &sel { Some(v) if v.copying => "decoding", Some(v) if v.present => "acquiring", _ => "receiving" };
         self.lines.push(format!("TRUSDX_CWM {{\"text\":[{}],\"state\":\"{state}\",\"signal\":{},\"others\":[{}],\"tone\":{},\"track\":{},\"bw\":{},\"fixed_wpm\":{},\"sens\":{},\"lo\":{},\"hi\":{},\"load\":{:.4},\"latency\":{:.3},\"dropped\":{},\"blanked\":{}}}",
