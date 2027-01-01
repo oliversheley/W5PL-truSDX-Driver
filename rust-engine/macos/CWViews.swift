@@ -365,7 +365,7 @@ struct CwComposer: View {
         if !c.draft.isEmpty, let p = c.sendProblem { return p }
         if !c.armed { return c.armProblem ?? "CW transmit is off. Typing never transmits" }
         let hz = e.status?.radioDialHz.map { String(format: "%.3f kHz", (Double($0) + c.replyTone) / 1000) } ?? "?"
-        return "Ready: would send on \(hz) as an audio tone of \(Int(c.replyTone)) Hz in USB\(c.zeroBeat && c.receiver?.signal != nil ? ", on their frequency" : "")"
+        return "Ready: would send on \(hz) as an audio tone of \(Int(c.replyTone)) Hz in USB\(c.zeroBeat && c.receiver?.signal?.hz.rounded() == c.replyTone ? ", on their frequency" : "")"
     }
     @ViewBuilder var armButton: some View {
         if c.armed { Button { c.disarm() } label: { Label("CW TX on", systemImage: "lock.open.fill") }.tint(Theme.amber).buttonStyle(.bordered).help("Click to turn CW transmit off. Other programs can't transmit while it's on") }

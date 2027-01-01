@@ -187,7 +187,8 @@ fn cw_receiver(shared:&Mutex<Rx>,stop:&AtomicBool) {
             for b in audio.chunks(160) { c.push(b); }
             if gap { c.flush(); }
             lines.extend(c.take());
-            if !lines.is_empty() { let mut rx=shared.lock().unwrap(); rx.cwm_out.extend(lines); let n=rx.cwm_out.len().saturating_sub(600); rx.cwm_out.drain(..n); }
+            // Switched off while this block was being decoded: its text is not wanted any more.
+            if !lines.is_empty() { let mut rx=shared.lock().unwrap(); if rx.cwm.is_some() { rx.cwm_out.extend(lines); let n=rx.cwm_out.len().saturating_sub(600); rx.cwm_out.drain(..n); } }
         }
         if idle { thread::sleep(Duration::from_millis(15)); }
     }
