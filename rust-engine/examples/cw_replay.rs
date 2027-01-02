@@ -17,6 +17,7 @@ fn main() {
     let cut = |s: f64| ((s * RATE) as usize).min(audio.len());
     let (mut r, mut lines, mut n) = (Receiver::new(cfg), BTreeMap::<u32, (f64, f64, f64, f64, String)>::new(), 0usize);
     let print = |id: u32, l: &(f64, f64, f64, f64, String)| if !l.4.trim().is_empty() { println!("{:7.1} {id:3} {:5.0} Hz {:4.1} wpm {:5.1} dB  {}", l.0, l.1, l.2, l.3, l.4) };
+    let mut ends = BTreeMap::<u32, f64>::new();
     for c in audio[cut(from)..cut(to)].chunks(160) {
         r.push(c); n += c.len(); let now = from + n as f64 / RATE;
         let mut views = r.nearby(); views.extend(r.selected());
@@ -25,7 +26,8 @@ fn main() {
             let l = lines.entry(e.id).or_insert((now, hz, wpm, snr, String::new()));
             match e.item { Item::Space => l.4.push(' '), Item::Char(c) => {
                 let t = c.text.unwrap_or("▯"); l.4 += &if c.margin < 2.0 { t.to_lowercase() } else { t.to_string() };
-                if detail { println!("    #{} {now:.1} {t} {} margin {:.1} filled {:.2} {snr:.0} dB {wpm:.0} wpm", e.id, c.code, c.margin, c.filled.unwrap_or(f64::NAN)); }
+                let gap = (c.start - ends.insert(e.id, c.end).unwrap_or(f64::NAN)) * wpm / 1.2;
+                if detail { println!("    #{} {now:.1} {t} {} gap {gap:.1} margin {:.1} filled {:.2} {snr:.0} dB {wpm:.0} wpm", e.id, c.code, c.margin, c.filled.unwrap_or(f64::NAN)); }
             } }
             (l.1, l.2, l.3) = (hz, wpm, snr);
         }

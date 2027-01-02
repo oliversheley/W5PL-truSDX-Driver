@@ -445,7 +445,7 @@ impl Decoder {
             // Or it is only guesses now: the station has gone, and this is noise or someone passing.
             self.sureness.push_back(Some(c.margin)); if self.sureness.len() > 10 { self.sureness.pop_front(); }
             if self.sureness.len() >= 8 && median(self.sureness.iter()).is_some_and(|m| m < GUESSES) { self.open = false; self.last_open = -1e9; self.shown = 0; self.evidence = 0.0; self.recent.clear(); return; }
-            self.show(c, unit); return;
+            self.show(c, unit, true); return;
         }
         self.evidence += c.gain;
         self.held.push(c);
@@ -471,7 +471,10 @@ impl Decoder {
         if sure < least || median(self.held.iter().map(|h| &h.filled)).map_or(least > 0.0, |f| f > most) { return; }
         if !self.trusted() && (self.scraps(unit) || !self.convincing()) { return; }
         self.open = true; self.recent.clear(); self.sureness.clear();
-        for c in std::mem::take(&mut self.held) { self.recent.push_back(c.filled); self.show(c, unit); }
+        // All their gaps together say what is a space between words, from the first one on.
+        let held = std::mem::take(&mut self.held);
+        for w in held.windows(2) { self.learn(w[1].start - w[0].end, unit); }
+        for c in held { self.recent.push_back(c.filled); self.show(c, unit, false); }
     }
     /// Each letter is clearly better than the next best reading, and together they leave little doubt. Noise and digital
     /// modes are forced into letters that are near-guesses; a weak station needs a few letters more than a strong one.
@@ -492,11 +495,12 @@ impl Decoder {
         let alone = self.held.windows(2).filter(|w| w[1].start - w[0].end > 4.8 * unit).count();
         marks < 2 * n && 2 * alone >= n - 1
     }
-    fn show(&mut self, mut c: Char, unit: f64) {
+    fn learn(&mut self, gap: f64, unit: f64) { if gap < 25.0 * unit && gap > 0.0 { self.gaps.push_back(gap); if self.gaps.len() > 12 { self.gaps.pop_front(); } } }
+    fn show(&mut self, mut c: Char, unit: f64, learn: bool) {
         c.delay = self.frames as f64 * FRAME_S - c.end;
         let gap = c.start - self.last_end;
         if !self.spaced && gap > self.word_gap() { self.out.push_back(Item::Space); }
-        if gap < 25.0 * unit && gap > 0.0 { self.gaps.push_back(gap); if self.gaps.len() > 12 { self.gaps.pop_front(); } }
+        if learn { self.learn(gap, unit); }
         self.lengths.extend(periods(&c.marks));
         if c.marks.len() == 1 { let m = c.marks[0]; self.lengths.push_back((m.1 - m.0) / if m.2 { 3.0 } else { 1.0 }); }
         while self.lengths.len() > 40 { self.lengths.pop_front(); }
