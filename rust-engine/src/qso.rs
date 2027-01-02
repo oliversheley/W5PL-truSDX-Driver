@@ -46,8 +46,44 @@ pub struct Facts {
     pub rst: Option<String>, pub name: Option<String>, pub qth: Option<String>, pub grid: Option<String>,
 }
 const STOPS: [&str; 30] = ["BK", "K", "KN", "<KN>", "<AR>", "<BT>", "<SK>", "AR", "SK", "=", ".", "NAME", "OP", "NM", "RIG", "PWR", "ANT", "RST", "UR", "HW", "WX", "DE", "ES", "QTH", "TNX", "TU", "FB", "GRID", "AGE", "CPY"];
+/// What a run of text that should begin with a callsign says: the callsign as often as it is there, and what follows.
+/// A K at the end may belong to the callsign or mean "over": then both are returned, the likelier last, and no more.
+fn run_of_calls(s: &str) -> Option<Vec<&str>> {
+    let mut found: Vec<(&str, usize, &str)> = Vec::new();      // callsign, times, what follows
+    for n in (3..=s.len().min(14)).rev() {
+        let x = &s[..n]; if !is_call(x) || report_not_call(x) { continue; }
+        let (mut rest, mut times) = (&s[n..], 1);
+        while let Some(r) = rest.strip_prefix(x) { rest = r; times += 1; }
+        let cut = rest.len() > 1 && x.starts_with(rest);       // the second time broke off
+        if rest.is_empty() || cut || ["K", "KN", "<KN>", "<AR>", "<SK>", "<BT>", "AR", "BK", "EE"].contains(&rest) { found.push((x, times + usize::from(cut), rest)); }
+    }
+    if let Some(&(x, times, rest)) = found.iter().filter(|f| f.1 > 1).max_by_key(|f| f.1) { let mut v = vec![x; times.min(2)]; if !rest.is_empty() && !x.starts_with(rest) { v.push(rest); } return Some(v); }
+    // Four letters after the digit are rare, and a K after three is not. The two dits of a goodbye are no part of a /1.
+    if found.len() > 1 { found.retain(|f| !(f.0.contains('/') && f.0.ends_with("EE")) && base_call(f.0).is_some_and(|b| b.len() - b.rfind(|c: char| c.is_ascii_digit()).map_or(0, |i| i + 1) < 4)); }
+    (!found.is_empty()).then(|| found.iter().map(|f| f.0).collect())
+}
+/// UR 5NN without the space looks like a Ukrainian callsign.
+fn report_not_call(s: &str) -> bool { s == "UR5NN" }
+/// Some leave no space between words: CQCQDEK0ABCK0ABCK is CQ CQ DE K0ABC K0ABC K. None if it is an ordinary word.
+fn split_run(t: &str) -> Option<Vec<&str>> {
+    if t == "UR5NN" { return Some(vec!["UR", "5NN"]); }
+    if !t.is_ascii() || t.len() < 5 || is_call(t) { return None; }
+    let (mut v, mut s) = (Vec::new(), t);
+    while let Some(r) = s.strip_prefix("CQ") { v.push("CQ"); s = r; }
+    if s.is_empty() { return Some(v); }
+    for (i, _) in s.match_indices("DE") {
+        let Some(mut who) = run_of_calls(&s[i + 2..]) else { continue };
+        let mut to = if i == 0 { Vec::new() } else { match run_of_calls(&s[..i]) { Some(c) => c, None => continue } };
+        // Two different readings: neither is certain to be the sender.
+        let sure = who.len() == 1 || who[0] == who[1] || !is_call(who[1]);
+        v.append(&mut to); if sure { v.push("DE"); } v.append(&mut who);
+        return Some(v);
+    }
+    let mut who = run_of_calls(s)?; if v.is_empty() && who.first() != who.get(1) { return None; }
+    v.append(&mut who); Some(v)
+}
 pub fn analyse(text: &str, mycall: &str) -> Facts {
-    let w: Vec<&str> = text.split_whitespace().map(|t| t.trim_matches([',', '.', '?', ';', ':', '='])).filter(|t| !t.is_empty()).collect();
+    let w: Vec<&str> = text.split_whitespace().map(|t| t.trim_matches([',', '.', '?', ';', ':', '='])).filter(|t| !t.is_empty()).flat_map(|t| split_run(t).unwrap_or_else(|| vec![t])).collect();
     let mine = |c: &str| !mycall.is_empty() && base_call(c).is_some_and(|b| Some(b) == base_call(mycall));
     let mut f = Facts::default();
     let skip = |mut i: usize| { while w.get(i).is_some_and(|t| ["IS", "HR", "HERE", "NR", "NEAR"].contains(t)) { i += 1; } i };
@@ -115,6 +151,22 @@ mod tests {
         let f = analyse("GRID EM28 TNX FER QSO 73 <SK>", ""); assert!(f.ending); assert_eq!(f.grid.as_deref(), Some("EM28"));
         assert_eq!(analyse("UR 73 RR73 QTH", ""), Facts { ending: true, ..Default::default() });
         assert_eq!(analyse("NAME ▯O▯ QTH ▯▯", ""), Facts::default());      // doubtful copy is not reported as fact
+    }
+    #[test] fn words_run_together() {
+        let call = |t: &str| { let f = analyse(t, "N0XYZ"); (f.call, f.calls) };
+        let one = |c: &str| (Some(c.to_string()), vec![c.to_string()]);
+        for t in ["CQCQDEK0ABCK0ABCK", "CQCQDEK0ABC", "CQ CQ DEK0ABC K0ABC", "N0XYZDEK0ABC", "N0XYZ DEK0ABCK", "CQCQK0ABC", "CQ DE K0ABCK0ABC", "CQCQDEK0ABCK0A", "N0XYZN0XYZDEK0ABCKN"] { assert_eq!(call(t), one("K0ABC"), "{t}"); }
+        assert_eq!(call("CQ CQCQDEKD3KOKD"), one("KD3KO"));     // heard on 40 m
+        assert_eq!(call("CQDEK3Y/1K3Y/1"), one("K3Y/1"));
+        assert_eq!(call("DEK3Y/1EE"), one("K3Y/1"));
+        assert_eq!(call("K8EDDEK9UIY"), (Some("K9UIY".into()), vec!["K8ED".into(), "K9UIY".into()]));
+        // KD3KOK, or KD3KO and "over"? Both are offered.
+        assert_eq!(call("CQCQDEKD3KOK"), (Some("KD3KO".into()), vec!["KD3KOK".into(), "KD3KO".into()]));
+        assert_eq!(call("N0XYZ DEKD3KOK").0, None);
+        assert!(analyse("N0XYZDEK0ABC", "N0XYZ").to_me && analyse("CQCQCQ", "").cq);
+        assert_eq!(analyse("UR5NN", "").rst.as_deref(), Some("599"));
+        for t in ["DECEMBER", "DE73", "MODE", "5NN5NN", "DENVER", "FREEPORT", "599599", "DEK", "CODE4U", "INDEX", "K0▯BCDEK0ABC", "DE", "DEDEDE", "QRP5WDE"] { assert_eq!(analyse(t, "").calls, Vec::<String>::new(), "{t}"); }
+        assert_eq!(analyse("DEK1DEF", "").call.as_deref(), Some("K1DEF")); assert_eq!(analyse("K1DEW", "").calls, ["K1DEW"]);
     }
     #[test] fn templates() {
         let v = |n: &str| match n { "MYCALL" => Some("N0XYZ".into()), "RST" => Some(String::new()), _ => None };

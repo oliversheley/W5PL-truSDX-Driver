@@ -37,6 +37,10 @@ both name it.
   So the first text from a new station comes about 1-2 s later than it could; after that there is no extra delay.
 - `cwrx.rs`: finds signals, follows drift, filters, and reads up to 8 others beside the chosen one. It never moves
   from a signal you clicked to a stronger neighbour.
+- A change of the dial starts a new line and forgets who was heard. A nudge that keeps the station in range does not: it is
+  followed to its new pitch on the same line (with Auto; not with a tone you chose yourself).
+- Callsigns are also found where a station leaves no space between words (`CQCQDEK0ABCK0ABCK`). If the last K could be
+  part of the callsign or mean "over", both are offered.
 - `cwtx.rs` and the radio worker in `main.rs`: one message on the air. `cwlab.rs`: the practice room.
 - `qso.rs`: callsigns, reports, names, places and grids in the text, and the reply templates.
 

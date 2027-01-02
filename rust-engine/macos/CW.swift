@@ -16,6 +16,7 @@ import UniformTypeIdentifiers
 struct CwChar: Decodable, Equatable { var id: Int; var t: String; var sure: Bool; var code: String }
 struct CwSignal: Decodable, Identifiable, Equatable { var id: Int; var hz: Double; var wpm: Double?; var snr: Double; var copying: Bool; var present: Bool; var quiet: Double }
 struct CwReceiverMsg: Decodable {
+    var fresh: Bool?      // the dial moved: what follows is someone else
     var text: [CwChar]; var state: String; var signal: CwSignal?; var others: [CwSignal]; var tone: Double?
     var load: Double; var latency: Double; var dropped: UInt64; var blanked: UInt64
 }
@@ -364,6 +365,7 @@ final class CwDesk {
         else if l.hasPrefix("TRUSDX_CWQ ") { facts = parse(CwFacts.self, l, 11) }
         else if l.hasPrefix("TRUSDX_CWM "), let m = parse(CwReceiverMsg.self, l, 11) {
             receiver = m; receiverAt = Date()
+            if m.fresh == true { freshLine = true; inLine = nil; facts = nil; background1 = [:] }
             for c in m.text { if c.id == 0 { heard(c, hz: m.signal?.hz ?? 0) } else { background1[c.id] = String(((background1[c.id] ?? "") + c.t).suffix(120)) } }
             let live = Set(m.others.map(\.id)); for k in background1.keys where !live.contains(k) { background1[k] = nil }
         }

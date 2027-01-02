@@ -57,7 +57,7 @@ impl Waterfall {
 pub struct Console {
     rx: Receiver, fall: Option<Waterfall>, size: usize, ms: f64,
     mycall: String, heard: String, facts: qso::Facts, lines: Vec<String>,
-    since: usize, paused: bool,
+    since: usize, paused: bool, fresh: bool,
     busy: Duration, samples: u64, load: f64, latency: (f64, u32),
     /// Audio that arrived faster than it could be decoded and was dropped, bytes.
     pub dropped: u64,
@@ -66,7 +66,7 @@ impl Default for Console { fn default() -> Self { Self::new() } }
 impl Console {
     pub fn new() -> Self {
         let cfg = Config::default();
-        Self { rx: Receiver::new(cfg), fall: None, size: 2048, ms: 100.0, mycall: String::new(), heard: String::new(), facts: qso::Facts::default(), lines: Vec::new(), since: 0, paused: false, busy: Duration::ZERO, samples: 0, load: 0.0, latency: (0.0, 0), dropped: 0 }
+        Self { rx: Receiver::new(cfg), fall: None, size: 2048, ms: 100.0, mycall: String::new(), heard: String::new(), facts: qso::Facts::default(), lines: Vec::new(), since: 0, paused: false, fresh: false, busy: Duration::ZERO, samples: 0, load: 0.0, latency: (0.0, 0), dropped: 0 }
     }
     /// Settings, any number at once: tone=HZ|auto track=0|1 bw=HZ wpm=N|auto sens=0..10 lo=HZ hi=HZ others=0..8
     /// fft=1024|2048|4096 row=MS fall=0|1 mycall=CALL; or `reset`.
@@ -114,6 +114,12 @@ impl Console {
     }
     /// The audio stops here (transmitting, or a recording ended): print what is in hand.
     pub fn flush(&mut self) { if self.paused { return; } self.paused = true; self.rx.flush(); let ev = self.rx.take(); self.report(ev); }
+    /// The dial moved by this many Hz, or None for another receiver altogether. What was in hand is printed first; then,
+    /// unless it is still the same station, a new line begins.
+    pub fn moved(&mut self, by: Option<f64>) {
+        self.flush();
+        if !self.rx.moved(by.unwrap_or(1e9)) { self.rx.take(); self.forget(); self.fresh = true; self.report(Vec::new()); }
+    }
     pub fn take(&mut self) -> Vec<String> { std::mem::take(&mut self.lines) }
     fn report(&mut self, events: Vec<Event>) {
         self.since = 0;
@@ -131,8 +137,8 @@ impl Console {
         let view = |v: &crate::cwrx::View| format!("{{\"id\":{},\"hz\":{},\"wpm\":{},\"snr\":{},\"copying\":{},\"present\":{},\"quiet\":{}}}", v.id, n1(v.hz), if v.heard() { n1(v.wpm) } else { "null".into() }, n1(v.snr_db.clamp(-40.0, 60.0)), v.copying, v.present, n1(v.quiet_s.min(9999.0)));
         let c = self.rx.config(); let sel = self.rx.selected();
         let state = match &sel { Some(v) if v.copying => "decoding", Some(v) if v.present => "acquiring", _ => "receiving" };
-        self.lines.push(format!("TRUSDX_CWM {{\"text\":[{}],\"state\":\"{state}\",\"signal\":{},\"others\":[{}],\"tone\":{},\"track\":{},\"bw\":{},\"fixed_wpm\":{},\"sens\":{},\"lo\":{},\"hi\":{},\"load\":{:.4},\"latency\":{:.3},\"dropped\":{},\"blanked\":{}}}",
-            out.join(","), json_opt(sel.as_ref().map(view)), self.rx.nearby().iter().map(view).collect::<Vec<_>>().join(","), json_opt(c.tone), c.track, c.bandwidth, json_opt(c.wpm), c.sensitivity, c.lo, c.hi, self.load, self.latency.0, self.dropped, self.rx.blanked));
+        self.lines.push(format!("TRUSDX_CWM {{\"fresh\":{},\"text\":[{}],\"state\":\"{state}\",\"signal\":{},\"others\":[{}],\"tone\":{},\"track\":{},\"bw\":{},\"fixed_wpm\":{},\"sens\":{},\"lo\":{},\"hi\":{},\"load\":{:.4},\"latency\":{:.3},\"dropped\":{},\"blanked\":{}}}",
+            std::mem::take(&mut self.fresh), out.join(","), json_opt(sel.as_ref().map(view)), self.rx.nearby().iter().map(view).collect::<Vec<_>>().join(","), json_opt(c.tone), c.track, c.bandwidth, json_opt(c.wpm), c.sensitivity, c.lo, c.hi, self.load, self.latency.0, self.dropped, self.rx.blanked));
         if news {
             // Only recent text counts; whole words, so cut at a space.
             if self.heard.len() > 900 { let at = self.heard.char_indices().map(|(i, _)| i).find(|i| *i >= self.heard.len() - 600 && self.heard[*i..].starts_with(' ')).unwrap_or(0); self.heard.drain(..at); }
@@ -152,6 +158,21 @@ fn facts_json(f: &qso::Facts) -> String {
 #[cfg(test)]
 mod tests {
     use super::*; use crate::cwsim::{render, Channel, Signal};
+    #[test] fn a_new_frequency_is_a_new_line() {
+        let hear = |c: &mut Console, t: &str, hz: f64| { let mut v = Vec::new(); for b in render(&Channel { signals: vec![Signal { text: t.into(), tone_hz: hz, ..Default::default() }], ..Default::default() }, 0.2).chunks(160) { c.push(b); v.extend(c.take()); } v };
+        let said = |l: &[String]| l.iter().filter(|l| l.starts_with("TRUSDX_CWM")).flat_map(|l| l.split("\"id\":0,\"t\":\"").skip(1).map(|p| p.split('"').next().unwrap().to_string()).collect::<Vec<_>>()).collect::<String>();
+        let fresh = |l: &[String]| l.iter().filter(|l| l.contains("\"fresh\":true")).count();
+        let mut c = Console::new(); c.command("mycall=N0XYZ").unwrap();
+        let mut a = hear(&mut c, "CQ CQ DE K0ABC K0ABC", 600.0); c.moved(Some(3000.0)); a.extend(c.take());
+        // The last word is printed first, and nothing of it after the new line begins.
+        assert_eq!((said(&a).trim(), fresh(&a)), ("CQ CQ DE K0ABC K0ABC", 1)); assert!(a.last().unwrap().contains("\"fresh\":true,\"text\":[]"), "{:?}", a.last());
+        let mut b = hear(&mut c, "CQ CQ DE G4XYZ G4XYZ", 700.0); c.flush(); b.extend(c.take());
+        assert_eq!((said(&b).trim(), fresh(&b)), ("CQ CQ DE G4XYZ G4XYZ", 0)); let q = b.iter().rfind(|l| l.starts_with("TRUSDX_CWQ")).unwrap(); assert!(q.contains("G4XYZ") && !q.contains("K0ABC"), "{q}");
+        // A nudge of the dial: the same station at another pitch, on the same line.
+        c.moved(Some(100.0)); let mut d = hear(&mut c, "UR RST 579 579", 600.0); c.flush(); d.extend(c.take());
+        assert_eq!((said(&d).trim(), fresh(&d)), ("UR RST 579 579", 0));
+        c.moved(None); assert_eq!(fresh(&c.take()), 1);      // another receiver
+    }
     #[test] fn lines_for_the_app() {
         let mut c = Console::new();
         c.command("fall=1 row=100 mycall=n0xyz others=1").unwrap();

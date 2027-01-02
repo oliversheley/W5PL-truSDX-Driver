@@ -231,6 +231,17 @@ impl Receiver {
         self.others.clear(); self.hist.clear();
         match self.cfg.tone { Some(hz) => self.tune(hz, 0.0), None => self.main = None }
     }
+    /// The dial moved up by `by` Hz. Sound from before it says nothing about what comes now. A station being copied that
+    /// is still in range has only changed its pitch and is followed there. True if so; otherwise it is a fresh start.
+    pub fn moved(&mut self, by: f64) -> bool {
+        self.flush(); self.held.clear(); self.levels.clear(); self.block = (0.0, 0); self.last_blocks = (0.0, 0.0);
+        self.finder = Finder::new(); self.peaks.clear(); self.tried.clear();
+        let now = self.now();
+        let same = self.main.as_ref().filter(|m| self.cfg.tone.is_none() && m.quiet(now) < 20.0 && (self.cfg.lo..=self.cfg.hi).contains(&(m.hz - by))).map(|m| (m.hz - by, m.dec.spacing()));
+        self.reset();
+        if let Some((hz, spacing)) = &same { let mut c = self.make(*hz, self.cfg.track); c.dec.expect_spacing(spacing.clone()); c.told = now; self.main = Some(c); }
+        same.is_some()
+    }
     /// The audio is about to stop (transmitting, or the source ended): print what is in hand.
     pub fn flush(&mut self) {
         for x in std::mem::take(&mut self.held) { self.receive(x); }

@@ -164,28 +164,49 @@ impl Rx {
 }
 /// Receive audio waiting for the CW Messenger's decoder (bounded), and what to do with it.
 #[derive(Default)]
-struct CwFeed { audio:VecDeque<u8>, settings:Vec<String>, gap:bool, dropped:u64 }
+struct CwFeed { audio:VecDeque<u8>, settings:Vec<String>, gap:bool, dropped:u64,
+    /// Where the audio comes from; how much of `audio` is from before that changed, and by how many Hz (None: another receiver).
+    dial:Option<u64>, kiwi:Option<String>, moved:Option<(usize,Option<f64>)>, skip:usize }
 const CW_BACKLOG:usize=31_250;   // 4 s
+impl CwFeed {
+    fn push(&mut self,bytes:&[u8],dial:Option<u64>,kiwi:Option<&String>) {
+        // (Both are None for a moment while they change.)
+        if let Some(hz)=dial { if let Some(old)=self.dial.replace(hz) { if old!=hz { self.change(Some(hz as f64-old as f64),kiwi.is_some()); } } }
+        if let Some(k)=kiwi { if self.kiwi.as_ref()!=Some(k) { if self.kiwi.replace(k.clone()).is_some() { self.change(None,true); } } }
+        // What is still on its way is from the old frequency.
+        let n=self.skip.min(bytes.len()); self.skip-=n;
+        self.audio.extend(&bytes[n..]);
+        let n=self.audio.len().saturating_sub(CW_BACKLOG);
+        if n>0 { self.audio.drain(..n); self.dropped+=n as u64; if let Some(m)=self.moved.as_mut() { m.0=m.0.saturating_sub(n); } }
+    }
+    fn change(&mut self,by:Option<f64>,kiwi:bool) {
+        self.moved=Some(match self.moved { Some((n,was))=>{ self.audio.truncate(n); (n,was.zip(by).map(|(a,b)|a+b)) }, None=>(self.audio.len(),by) });
+        self.skip=if kiwi { 4_700 } else { 1_600 };   // 0.6 s over the network, 0.2 s over the cable
+    }
+}
 /// The CW Messenger's decoder. It has its own thread, so however busy it is the radio worker never waits for it.
 fn cw_receiver(shared:&Mutex<Rx>,stop:&AtomicBool) {
     let mut console:Option<Console>=None;
     while !stopped(stop) {
-        let (audio,settings,gap,dropped)={
+        let (audio,settings,gap,dropped,moved)={
             let mut rx=shared.lock().unwrap();
             let quiet=rx.last.is_none_or(|t|t.elapsed()>Duration::from_millis(500));
             match rx.cwm.as_mut() {
-                None=>{ console=None; (Vec::new(),Vec::new(),false,0) },
-                Some(f)=>{ let n=f.audio.len().min(1600); (f.audio.drain(..n).collect::<Vec<u8>>(),std::mem::take(&mut f.settings),f.audio.is_empty() && (std::mem::take(&mut f.gap) || quiet),f.dropped) },
+                None=>{ console=None; (Vec::new(),Vec::new(),false,0,None) },
+                Some(f)=>{ let n=f.moved.map_or(f.audio.len(),|m|m.0).min(1600); if let Some(m)=f.moved.as_mut() { m.0-=n; }
+                    let moved=if f.moved.is_some_and(|m|m.0==0) { f.moved.take() } else { None };
+                    (f.audio.drain(..n).collect::<Vec<u8>>(),std::mem::take(&mut f.settings),f.audio.is_empty() && (std::mem::take(&mut f.gap) || quiet),f.dropped,moved) },
             }
         };
         let idle=audio.is_empty();
-        if !idle || gap || !settings.is_empty() {
+        if !idle || gap || moved.is_some() || !settings.is_empty() {
             let c=console.get_or_insert_with(Console::new);
             c.dropped=dropped;
             let mut lines=Vec::new();
             for s in settings { if let Err(e)=c.command(&s) { lines.push(format!("TRUSDX_ACK {{\"cmd\":\"CWM\",\"ok\":false,\"detail\":{}}}",json_str(&e))); } }
             for b in audio.chunks(160) { c.push(b); }
             if gap { c.flush(); }
+            if let Some((_,by))=moved { c.moved(by); }
             lines.extend(c.take());
             // Switched off while this block was being decoded: its text is not wanted any more.
             if !lines.is_empty() { let mut rx=shared.lock().unwrap(); if rx.cwm.is_some() { rx.cwm_out.extend(lines); let n=rx.cwm_out.len().saturating_sub(600); rx.cwm_out.drain(..n); } }
@@ -304,10 +325,7 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     rx.level+=(ms-rx.level)*k;
     if let Some(m)=rx.monitor.as_mut() { if m.len()<16_000 { m.extend_from_slice(bytes); } }
     if let Some(d)=rx.cw.as_mut() { d.push(bytes); }
-    if let Some(f)=rx.cwm.as_mut() {
-        f.audio.extend(bytes);
-        let n=f.audio.len().saturating_sub(CW_BACKLOG); if n>0 { f.audio.drain(..n); f.dropped+=n as u64; }
-    }
+    if let Some(mut f)=rx.cwm.take() { f.push(bytes,rx.radio_hz,rx.kiwi_now.as_ref()); rx.cwm=Some(f); }
     rx.tx.cw.receiving();
     if let Some(d)=rx.packet.as_mut() {
         let frames=d.push(bytes);
@@ -2872,6 +2890,17 @@ mod tx_end_to_end {
         cmd(&st,"CWX send wpm=40\tCQ"); assert!(st.wait(|s|s.log().keyed,1.0));
         st.shared.lock().unwrap().tx.cw.append(&"CQ ".repeat(8),100.0).unwrap();    // as if the length check had been wrong
         assert!(st.wait(|s|!s.log().keyed,4.0)); let rx=st.shared.lock().unwrap(); assert!(!rx.tx.cw.armed && rx.tx.safety.state!=RadioState::Receiving); drop(rx); st.finish().1.unwrap();
+    }
+    #[test] fn cw_audio_from_before_a_dial_change_is_kept_apart() {
+        let mut f=CwFeed::default();
+        f.push(&[1;1000],None,None); f.push(&[1;1000],Some(7_030_000),None); assert!(f.moved.is_none());
+        f.push(&[2;2000],Some(7_031_000),None); assert_eq!((f.moved,f.audio.len()),(Some((2000,Some(1000.0))),2400));
+        // Moved again before the first was dealt with: the sound in between is dropped, the distances add up.
+        f.push(&[3;2000],Some(7_030_500),None); assert_eq!((f.moved,f.audio.len()),(Some((2000,Some(500.0))),2400)); assert!(f.audio.iter().all(|b|*b!=2));
+        f.push(&[3;CW_BACKLOG],None,None); assert_eq!((f.moved,f.audio.len()),(Some((0,Some(500.0))),CW_BACKLOG));
+        let (a,b)=("a".to_string(),"b".to_string()); let mut f=CwFeed::default();
+        f.push(&[1;100],Some(1),Some(&a)); f.push(&[1;100],Some(1),None); f.push(&[1;100],Some(1),Some(&a)); assert!(f.moved.is_none());
+        f.push(&[1;100],Some(1),Some(&b)); assert_eq!((f.moved,f.audio.len()),(Some((300,None)),300));
     }
     #[test] fn cw_receiver_hears_the_radio_and_never_slows_it() {
         let st=Station::start(7_030_000,None,Duration::from_secs(20)); let (sh,stop)=(st.shared.clone(),st.stop.clone()); let h=thread::spawn(move||cw_receiver(&sh,&stop));
