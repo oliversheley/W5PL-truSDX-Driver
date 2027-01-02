@@ -20,6 +20,14 @@ const R: usize = 96;          // frames of scores (longest element or gap, with 
 pub const SPEEDS: [f64; 14] = [5.0, 6.0, 7.1, 8.5, 10.0, 11.9, 14.1, 16.8, 20.0, 23.8, 28.3, 33.6, 40.0, 47.6];
 const START_COST: f64 = 4.5;      // evidence a character must bring to beat "nothing was sent"
 const UNKNOWN_COST: f64 = 7.0;    // extra for a code that is not a character
+/// Extra evidence for characters seldom sent on the air, so that a faded 8 is not shown as a colon.
+fn rarity(text: &str) -> f64 {
+    match text {
+        "/" | "?" | "." | "," | "=" | "<BT>" | "<AR>" | "<SK>" | "<BK>" | "<KN>" => 1.0,
+        t if t.len() == 1 && t.as_bytes()[0].is_ascii_alphanumeric() => 0.0,
+        _ => 2.5,
+    }
+}
 const STRONG: f64 = 30.0;         // strongest a signal is believed to stand over noise, per 30 ms: hides key clicks
 const REF_FRAMES: usize = 15;     // 30 ms
 const LOOK_BACK: usize = 170;
@@ -32,10 +40,10 @@ const FASTEST: f64 = 64.0;        // WPM
 const POWER: usize = 16384;       // frames of power kept, 33 s
 
 /// The code tree. Node 0 is the root (no elements yet); the last node collects codes longer than any real one.
-struct Tree { parent: Vec<u8>, dash: Vec<bool>, text: Vec<Option<&'static str>>, code: Vec<String>, child: Vec<[u8; 2]> }
+struct Tree { parent: Vec<u8>, dash: Vec<bool>, text: Vec<Option<&'static str>>, code: Vec<String>, child: Vec<[u8; 2]>, extra: Vec<f64> }
 impl Tree {
     fn new() -> Self {
-        let mut t = Tree { parent: vec![0], dash: vec![false], text: vec![None], code: vec![String::new()], child: vec![[0, 0]] };
+        let mut t = Tree { parent: vec![0], dash: vec![false], text: vec![None], code: vec![String::new()], child: vec![[0, 0]], extra: Vec::new() };
         for code in morse::CHARS.iter().map(|(_, c)| *c).chain(morse::PROSIGNS.iter().map(|(_, c)| *c)) {
             let mut at = 0usize;
             for e in code.bytes() {
@@ -48,6 +56,7 @@ impl Tree {
                 at = t.child[at][d] as usize;
             }
         }
+        t.extra = t.text.iter().map(|c| c.map_or(UNKNOWN_COST, rarity)).chain([UNKNOWN_COST]).collect();
         t
     }
 }
@@ -186,7 +195,7 @@ impl Member {
             }
             if v < floor { v = MINUS; } else { self.live_g[n] = t; }
             self.g[r * nodes + n] = v; self.bg[h * nodes + n] = from; best = best.max(v); if v > src.0 { src = (v, n as u8); }
-            let extra = if n == unk || tree.text[n].is_none() { UNKNOWN_COST } else { 0.0 };
+            let extra = tree.extra[n];
             for (i, c) in self.end.1.iter().enumerate() {
                 let d = self.end.0 + i; if d > limit { break; }
                 let s = self.m[(t - d) % R * nodes + n] + c - extra;
@@ -438,6 +447,12 @@ impl Decoder {
     fn accept(&mut self, mut c: Char, unit: f64) {
         let before = self.held.last().map_or(self.last_end, |h| h.end);
         c.filled = self.filled(&c, before);
+        // After a pause, something far faster than what was being copied: another station, or a dash of one that replies
+        // a little off frequency, broken into dots. It has to show what it is like any new signal.
+        if self.open && self.lengths.len() >= 8 && c.start - self.last_end > 4.0 * self.unit() {
+            let mut p = periods(&c.marks); p.sort_by(f64::total_cmp);
+            if p.len() > 1 && p[p.len() / 2] < 0.6 * self.unit() { self.open = false; self.last_open = -1e9; self.shown = 0; self.evidence = 0.0; }
+        }
         if self.open {
             self.recent.push_back(c.filled); if self.recent.len() > 10 { self.recent.pop_front(); }
             // It has stopped being Morse (another mode came up on the frequency): say no more until it is again.

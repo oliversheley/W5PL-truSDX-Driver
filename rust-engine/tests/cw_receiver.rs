@@ -125,6 +125,13 @@ fn ft8(seed: u64, hz: f64, level: f64, secs: f64) -> Vec<f64> {
     let all: Vec<String> = (1..12).map(|i| text(&e, i)).filter(|t| !t.is_empty()).collect();
     assert!(all.len() == 1 && all[0].contains("DE G4XYZ G4XYZ"), "{all:?}");
 }
+/// Seldom sent, and so harder to believe, but still read when it is sent.
+#[test] fn rare_punctuation_is_still_read() {
+    let t = "TEST: A) ; \"B\" @ C! = D, E. F? G/P <KA> DE K0ABC";
+    let c = Channel { signals: vec![Signal { text: t.into(), tone_hz: 700.0, snr_db: 3.0, wpm: 20.0, ..Default::default() }], ..Default::default() };
+    let mut r = Receiver::new(Config::default()); let mut e = listen(&mut r, &render(&c, 1.0)); r.flush(); e.extend(r.take());
+    assert_eq!(text(&e, 0).replace("<BT>", "="), t);
+}
 #[test] fn a_reply_a_little_off_frequency_is_printed_once() {
     for off in [8.0, 14.0, 20.0] {
         let c = Channel { signals: vec![Signal { text: "CQ CQ DE K8ABC K8ABC K".into(), tone_hz: 600.0, wpm: 22.0, snr_db: 18.0, ..Default::default() },
@@ -144,4 +151,17 @@ fn ft8(seed: u64, hz: f64, level: f64, secs: f64) -> Vec<f64> {
         got += &format!("{wait} s: {t}\n");
     }
     assert_eq!(got.matches("K9UIY").count(), 12, "\n{got}"); assert!(got.matches("K8ED").count() == 8, "\n{got}");
+}
+/// Whoever replies is rarely exactly on frequency. Their first letter is heard mistuned, and must be read again, not guessed.
+#[test] fn the_first_letter_of_an_off_frequency_reply() {
+    let mut wrong = String::new();
+    for (off, wpm) in [(15.0, 22.0), (15.0, 30.0), (22.0, 18.0), (22.0, 22.0), (8.0, 30.0)] { for i in 0..12 {
+        let wait = [0.35, 0.5, 0.7, 0.9][i % 4];
+        let a = Signal { text: "CQ DE K9UIY K9UIY".into(), tone_hz: 600.0 + off, wpm: 25.0, snr_db: 18.0, ..Default::default() };
+        let end = render(&one(a.clone()), 0.0).len() as f64 / RATE;
+        let b = Signal { text: "K9UIY DE K8ED K8ED".into(), tone_hz: 600.0, wpm, snr_db: 18.0, start_s: end + wait, ..Default::default() };
+        let (t, _) = copy(Config::default(), &Channel { signals: vec![a, b], seed: 60 + i as u64, ..Default::default() });
+        if t.matches("K9UIY").count() != 3 || t.matches("K8ED").count() != 2 { wrong += &format!("{off} Hz, {wpm} WPM, {wait} s: {t}\n"); }
+    } }
+    assert!(wrong.is_empty(), "\n{wrong}");
 }

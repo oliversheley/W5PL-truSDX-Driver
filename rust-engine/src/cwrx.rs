@@ -337,7 +337,12 @@ impl Receiver {
         let (mut told, now) = (m.told(), m.dec.now());
         m.dec.flush();
         while let Some(item) = m.dec.next() {
-            if let Item::Char(c) = &item { if c.end > now - 0.1 { break; } told = m.origin + c.end; }
+            if let Item::Char(c) = &item {
+                // After a pause, a letter that is hardly better than another is the newcomer's, heard off frequency.
+                let late = m.origin + c.start - told > 4.0 * m.dec.unit();
+                if c.end > now - 0.1 || (late && c.margin < 3.0) { break; }
+                told = m.origin + c.end;
+            }
             self.out.push(Event { id: 0, item });
         }
         told
