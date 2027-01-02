@@ -23,7 +23,7 @@ done
 echo "swiftc: $(xcrun swiftc --version 2>&1 | head -1)"
 echo "SDK: $SDK; plugin options: ${PLUGINS[*]:-none}"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-macos14.0" -sdk "$SDK" ${PLUGINS[@]+"${PLUGINS[@]}"} \
-    macos/App.swift macos/Model.swift macos/Services.swift macos/Views.swift macos/WorldLand.swift macos/Tuner.swift macos/Station.swift -o "$APP/Contents/MacOS/BierWave"
+    macos/App.swift macos/Model.swift macos/Services.swift macos/Views.swift macos/WorldLand.swift macos/Tuner.swift macos/Station.swift macos/CW.swift macos/CWViews.swift -o "$APP/Contents/MacOS/BierWave"
 cp target/release/bierwave-engine "$APP/Contents/MacOS/bierwave-engine"
 # App icon: the asset catalog's PNGs already use iconutil's names.
 ICONSET="$(mktemp -d)/AppIcon.iconset"; mkdir -p "$ICONSET" "$APP/Contents/Resources"
@@ -39,13 +39,18 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>BierWave</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
-<key>CFBundleVersion</key><string>6</string>
-<key>CFBundleShortVersionString</key><string>0.7.0</string>
+<key>CFBundleVersion</key><string>7</string>
+<key>CFBundleShortVersionString</key><string>0.8.0</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>BierWave can transcribe received voice signals on this Mac, with Apple's on-device speech recogniser, when you switch on Transcribe in the Logbook tab.</string>
 <key>NSMicrophoneUsageDescription</key><string>BierWave sends your voice to the radio when you hold Push to talk in the Tuner tab.</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "$APP/Contents/MacOS/bierwave-engine" "$APP" 2>/dev/null || true
+# Signed in a temporary folder: a checkout in an iCloud folder is given Finder tags that codesign refuses.
+SIGN="$(mktemp -d)"; ditto --norsrc --noextattr "$APP" "$SIGN/BierWave.app"
+codesign --force --sign - "$SIGN/BierWave.app/Contents/MacOS/bierwave-engine"
+codesign --force --sign - "$SIGN/BierWave.app"
+codesign --verify --deep --strict "$SIGN/BierWave.app"
+rm -rf "$APP"; ditto "$SIGN/BierWave.app" "$APP"; rm -rf "$SIGN"
 echo "Built $(uname -m) app: $APP"

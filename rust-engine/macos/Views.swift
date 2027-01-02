@@ -57,7 +57,7 @@ struct Pill: View {
     var body: some View {
         HStack(spacing: 5) {
             if !filled { Dot(color: color, size: 6) }
-            Text(text).font(.system(size: 11.5, weight: .semibold))
+            Text(text).font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
         }
         .padding(.horizontal, 8).padding(.vertical, 3)
         .foregroundStyle(filled ? Color.black : color)
@@ -395,14 +395,19 @@ struct BierWaveLogo: View {
 
 struct TopBar: View {
     @Bindable var e: Engine
+    /// In a narrow window, or with more to show while connected, it gives up the tagline, then your grid and some width per tab.
     var body: some View {
+        ViewThatFits(in: .horizontal) { bar(tagline: true, tab: 74); bar(tagline: false, tab: 74); bar(tagline: false, tab: 62) }
+            .frame(height: 66)
+    }
+    func bar(tagline: Bool, tab width: CGFloat) -> some View {
         HStack(spacing: 12) {
             BierWaveLogo().frame(width: 38, height: 38)
             VStack(alignment: .leading, spacing: 2) {
                 (Text("Bier").foregroundColor(.white) + Text("Wave").foregroundColor(Theme.amber)
                  + Text("  v\(String(Engine.version.prefix(3)))").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text2))
                     .font(.system(size: 18, weight: .bold))
-                Text("for (tr)uSDX / nG  ·  FT8  ·  WSPR  ·  JS8Call  ·  TCI").font(.system(size: 11)).foregroundStyle(Theme.text2)
+                if tagline { Text("for (tr)uSDX / nG  ·  FT8  ·  WSPR  ·  CW  ·  JS8Call").font(.system(size: 11)).foregroundStyle(Theme.text2) }
             }
             .fixedSize()
             Spacer(minLength: 10)
@@ -413,7 +418,7 @@ struct TopBar: View {
                             Image(systemName: t.icon).font(.system(size: 17))
                             Text(t.rawValue).font(.system(size: 12, weight: .medium))
                         }
-                        .frame(width: 82, height: 50)
+                        .frame(width: t == .cw ? 98 : width, height: 50)
                         .foregroundStyle(e.tab == t ? Color.white : Theme.text2)
                         .background(RoundedRectangle(cornerRadius: 9).fill(e.tab == t ? Theme.blue.opacity(0.3) : Color.clear))
                         .overlay(RoundedRectangle(cornerRadius: 9).stroke(e.tab == t ? Theme.blue.opacity(0.85) : Color.clear))
@@ -429,7 +434,7 @@ struct TopBar: View {
                 if e.tuner.voiceArmed { Pill(text: e.tuner.onAir ? "ON AIR" : "Voice armed", color: e.tuner.onAir ? Theme.red : Theme.amber).help("Push-to-talk from the Tuner tab; WSJT-X is locked out") }
                 else { Pill(text: "RX only", color: Theme.amber).help("The Tuner has the radio: transmit is locked and the frequency stays put until you open Operate") }
             }
-            station
+            station(showGrid: width > 62)
             Button { e.running ? e.stop() : e.start() } label: {
                 Label(e.running ? "Stop" : "Start", systemImage: e.running ? "stop.fill" : "play.fill").frame(width: 66)
             }
@@ -438,10 +443,9 @@ struct TopBar: View {
             .keyboardShortcut("r", modifiers: .command)
         }
         .padding(.leading, 84).padding(.trailing, 14)
-        .frame(height: 66)
     }
     /// Your station at a glance; click to set callsign, grid and licence. Amber until a callsign is set.
-    var station: some View {
+    func station(showGrid: Bool) -> some View {
         let call = e.myCall.trimmingCharacters(in: .whitespaces).uppercased()
         let grid = e.myGrid.trimmingCharacters(in: .whitespaces)
         return Button { e.stationEditing.toggle() } label: {
@@ -450,7 +454,7 @@ struct TopBar: View {
                 if call.isEmpty { Text("Set callsign") }
                 else {
                     Text(verbatim: call).font(.system(size: 12.5, weight: .semibold, design: .monospaced)).lineLimit(1).fixedSize()
-                    if !grid.isEmpty { Text(verbatim: String(grid.prefix(6)).uppercased()).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2) }
+                    if !grid.isEmpty, showGrid { Text(verbatim: String(grid.prefix(6)).uppercased()).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2).lineLimit(1).fixedSize() }
                     Text(e.license.short).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Theme.text3).lineLimit(1).fixedSize()
                 }
             }
@@ -486,6 +490,7 @@ struct TopBar: View {
         case .stopping: Pill(text: "Stopping…", color: Theme.amber)
         case .running:
             if e.transmitting { Pill(text: "TRANSMITTING", color: Theme.red, filled: true) }
+            else if e.kiwiTrouble?.ended == true { Pill(text: "Receiver unavailable", color: Theme.amber) }
             else if e.status?.reconnecting == true { Pill(text: "Reconnecting…", color: Theme.amber) }
             else if e.stale { Pill(text: "No status", color: Theme.amber) }
             else if e.receiving { Pill(text: e.status?.simulated == true ? "Simulated" : "Connected", color: Theme.green, filled: true) }
@@ -520,7 +525,8 @@ struct AlertStrip: View {
             if e.txState == "TxUncertain" { return ("exclamationmark.octagon.fill", "Transmit state uncertain. Check the radio now and switch it off if it is still transmitting.", Theme.red) }
             if e.transmitting { return ("dot.radiowaves.up.forward", "TRANSMITTING at \(e.dial) Hz · HALT TX (Esc) stops it", Theme.red) }
             if e.lockedOut { return ("lock.fill", "Transmit locked out after a safety trip (\(e.status?.txFault ?? "fault")). Check the radio is receiving, then Re-arm.", Theme.red) }
-            if e.status?.reconnecting == true { return ("cable.connector.slash", "Radio disconnected. Waiting for it to return; it will resume receiving only.", Theme.amber) }
+            if let k = e.kiwiTrouble, e.tab != .cw { return ("cable.connector.slash", "\(k.title). \(k.detail)", Theme.amber) }
+            if e.status?.reconnecting == true, e.kiwiTrouble == nil { return ("cable.connector.slash", "Radio disconnected. Waiting for it to return; it will resume receiving only.", Theme.amber) }
             if e.stale { return ("questionmark.circle.fill", "No status from the engine for over 4 seconds. Check the radio.", Theme.amber) }
             if let b = e.status?.firmwareTxBlock, e.policy != "receive_only" { return ("cpu", "Transmit is off: \(b).", Theme.red) }
             if let r = e.status?.radioRefused { return ("exclamationmark.triangle.fill", "Last transmission: \(r)", Theme.amber) }
@@ -621,6 +627,7 @@ struct StatusBar: View {
     }
     var radioText: String {
         if e.phase != .running { return e.phase == .stopped ? "Engine stopped" : "Engine starting" }
+        if let k = e.kiwiTrouble { return k.ended ? "KiwiSDR unavailable" : "KiwiSDR reconnecting" }
         if let k = e.status?.kiwi { return e.status?.reconnecting == true ? "KiwiSDR reconnecting" : ((e.status?.connected ?? false) ? "KiwiSDR \(k)" : "KiwiSDR not connected") }
         if e.status?.reconnecting == true { return "(tr)uSDX reconnecting" }
         return e.status?.simulated == true ? "Simulated (tr)uSDX" : ((e.status?.connected ?? false) ? "(tr)uSDX Connected" : "(tr)uSDX not connected")
@@ -980,7 +987,7 @@ struct BandScope: View {
                                 if let img = e.waterfall {
                                     Image(decorative: img, scale: 1).resizable().interpolation(.medium)
                                 } else {
-                                    Text(e.running ? "Waiting for receive audio…" : "Start the engine to see the band").foregroundStyle(Theme.text2)
+                                    Text(e.kiwiTrouble?.title ?? (e.running ? "Waiting for receive audio…" : "Start the engine to see the band")).foregroundStyle(Theme.text2)
                                 }
                             }
                             .clipShape(RoundedRectangle(cornerRadius: 4))
@@ -1704,6 +1711,7 @@ struct EditQsoSheet: View {
                 GridRow { label("Frequency MHz"); TextField("", text: $d.editFreqMHz).frame(width: 150); label("Mode"); TextField("", text: bind(\.mode)).frame(width: 90) }
                 GridRow { label("RST sent"); TextField("", text: bind(\.rstSent)).frame(width: 150); label("RST rcvd"); TextField("", text: bind(\.rstRcvd)).frame(width: 90) }
                 GridRow { label("Name"); TextField("", text: bind(\.name)).frame(width: 150); label("Power"); TextField("", text: bind(\.txPower)).frame(width: 90) }
+                GridRow { label("QTH"); TextField("", text: bind(\.qthText)).gridCellColumns(3) }
                 GridRow { label("Comments"); TextField("", text: bind(\.comments)).gridCellColumns(3) }
             }
             .environment(\.timeZone, TimeZone(identifier: "UTC")!)
@@ -1885,6 +1893,7 @@ struct SettingsTab: View {
                         if e.useKiwi {
                             note("A KiwiSDR stands in for the radio, receive only: tuning and mode changes in BierWave (and WSJT-X) retune it, and the waterfall, decoders, recording and transcription all work on its audio. Transmit is off. It connects as \(e.myCall.isEmpty ? "BierWave (set your callsign under Station)" : e.myCall.uppercased()), takes one of the Kiwi's few listener slots and leaves when you press Stop; a Kiwi that's full or has a time limit isn't retried. Picking another Kiwi while running switches over live, without closing the ports JS8Call and WSJT-X use. Paste the address from the Kiwi's web page, e.g. sdr.example.org:8073.")
                         } else {
+                        Toggle("Connect when the radio is plugged in", isOn: $e.autoConnect).toggleStyle(.checkbox).disabled(e.port != "auto")
                         note("Opening the port resets the radio (DTR is wired to its reset). If the cable drops, the engine waits for the radio and resumes receiving only. Automatic picks the radio's CH340 USB chip. Use Apple's built-in driver (port named usbserial); WCH's own driver (wchusbserial) is a known cause of dropped CAT and audio. BierWave supports nG firmware; it measures the firmware from the receive rate and keeps transmit off on anything else.")
                         }
                     }
@@ -2063,6 +2072,7 @@ struct ContentView: View {
                 Group {
                     switch e.tab {
                     case .operate: OperateTab(e: e)
+                    case .cw: CwTab(e: e, c: e.cw)
                     case .tuner: TunerTab(e: e)
                     case .logbook: LogbookTab(e: e)
                     case .map: MapTab(e: e)

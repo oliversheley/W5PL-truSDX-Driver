@@ -70,7 +70,7 @@ Remaining gates: full byte-level nG qualification, actual WSJT-X reception, hard
 
 Tabs: **Operate** (frequency, band and mode presets, transmit with HALT TX, audio meters and monitor; spectrum /
 waterfall / combined scope; Decode, Messages and Band Activity with a detail card to call, log or copy),
-**Logbook** (voice and CW logging, search and edit, ADIF import and export, QRZ and LoTW upload, recording, transcription and the CW decoder), **Map** (stations heard, PSK Reporter "who hears me", grey line,
+**CW Messenger** (read, reply in and practise Morse code), **Logbook** (voice and CW logging, search and edit, ADIF import and export, QRZ and LoTW upload, recording, transcription and the CW decoder), **Map** (stations heard, PSK Reporter "who hears me", grey line,
 solar conditions), **Tools** (DT timing, clock check, capture and replay, diagnostics, log) and **Settings**.
 A menu-bar item shows `BierWave · Off / RX / TX / LOCK / ?`.
 
@@ -124,9 +124,15 @@ session is not retried. `--capture` works with `--kiwi` for off-air test recordi
   ("Kilo Zero Alpha Bravo Charlie") are offered as candidates; nothing is logged until you press Log. Transcripts
   are kept as one text file per UTC day.
 - **CW decoder** (engine, `src/cw.rs`; app command `CW auto|<Hz>|0`, output `TRUSDX_CW {...}`): finds the strongest
-  steady tone between 300 and 1200 Hz (or uses the one you pick), tracks the sender's speed (5-50 WPM) and decodes
-  to text. Tested on synthetic CW: clean copy down to about 4 dB SNR in its 200 Hz filter, garbage below; like any
-  machine decoder it struggles with QRM, deep fading and irregular hand-sending. Receive only.
+  steady tone and turns it into text, with the CW Messenger's decoder. For choosing signals, replying and practice, use
+  the CW Messenger tab: [docs/cw-messenger.md](docs/cw-messenger.md).
+
+### CW Messenger tab
+
+Read, compose and send Morse code, with a practice room that needs no radio. nG documents no USB command for CW, so it
+is sent as a shaped tone in USB. CW transmit starts off, and **has been tested only on the simulated radio**: run the
+dummy-load test in [docs/cw-messenger.md](docs/cw-messenger.md) first. That page also has the measurements, the safety
+rules and the limits.
 
 ### Signing
 

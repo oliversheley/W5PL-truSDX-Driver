@@ -179,3 +179,13 @@ idle BierWave copy sometimes appeared (two menu-bar items); quit the one that sa
 - Keyboard push-to-talk: voice armed on 14.230 MHz USB. Holding the backtick key with the BierWave window in front keyed the radio (ON AIR, "Voice: transmitting at 14230000 Hz USB"). Releasing it un-keyed within one status tick. The key does nothing when the window is not in front, or while typing in a text field.
 - A rebuilt app can trigger the macOS microphone prompt again the first time voice is armed.
 - Afterwards: data segments for Amateur Extra, 150 s limit, Enable TX off, receive-only on 14.074 FT8, WSJT-X reconnected.
+
+## CW Messenger: to confirm on the radio
+
+Written and tested without a radio. None of this has been transmitted yet; the steps are in `cw-messenger.md`.
+
+- A shaped tone in USB: clean, on dial + tone, no clicks, no audible opposite sideband or carrier. At what TX drive?
+- STOP during a long message: how long until the radio receives again?
+- USB cable pulled while keyed: does the radio un-key, and after how long? (About 20 ms is what the guide's
+  buffer description suggests; unverified.)
+- Decoding real signals: slow hand keying, fading, a crowded band.

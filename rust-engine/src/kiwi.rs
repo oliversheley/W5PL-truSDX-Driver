@@ -63,7 +63,7 @@ pub fn tune_command(hz:u64,mode:u8)->String {
 fn kiwi_message(name:&str,value:&str)->Option<String> {
     Some(match name {
         "too_busy"=>format!("the KiwiSDR is full (all {value} listener slots taken); try another or later"),
-        "badp"=>match value { "0"=>return None, "1"=>"the KiwiSDR needs a password".into(), _=>format!("the KiwiSDR refused the connection (code {value})") },
+        "badp"=>match value { "0"=>return None, "1"=>"the KiwiSDR needs a password".into(), "5"=>"the KiwiSDR allows one connection per listener, and another from here is open".into(), _=>format!("the KiwiSDR refused the connection (code {value})") },
         "down"=>"the KiwiSDR is down or being updated".into(),
         "redirect"=>"the KiwiSDR redirects to another address; use that address instead".into(),
         "inactivity_timeout"|"camp_disconnect"=>"the KiwiSDR ended the session (time limit)".into(),

@@ -10,6 +10,7 @@ struct EngineStatus: Decodable {
     var simulated: Bool
     var kiwi: String?
     var kiwiError: String?
+    var kiwiEnded: Bool?     // it will not be tried again by itself
     var wfError: String?
     // Packet modem / KISS TNC (engine 0.7)
     var kissPort: Int?
@@ -231,6 +232,8 @@ struct QSO: Codable, Identifiable {
     /// Receive recording made during the contact (a WAV file on this Mac) and what the transcriber heard.
     var recording: String? = nil
     var transcript: String? = nil
+    var qth: String? = nil
+    var qthText: String { get { qth ?? "" } set { qth = newValue.isEmpty ? nil : newValue } }
 }
 
 enum Callsign {
@@ -362,11 +365,12 @@ enum LicenseClass: String, CaseIterable, Identifiable {
     }
 }
 enum Tab: String, CaseIterable, Identifiable {
-    case operate = "Operate", tuner = "Tuner", logbook = "Logbook", map = "Map", tools = "Tools", settings = "Settings"
+    case operate = "Operate", cw = "CW Messenger", tuner = "Tuner", logbook = "Logbook", map = "Map", tools = "Tools", settings = "Settings"
     var id: Tab { self }
     var icon: String {
         switch self {
         case .operate: return "antenna.radiowaves.left.and.right"
+        case .cw: return "ellipsis.message"
         case .tuner: return "dial.medium"
         case .logbook: return "book.closed"
         case .map: return "globe.americas"
@@ -392,7 +396,7 @@ final class Engine {
     static let bins = 512
     static let rowsShown = 300
     static let spanHz = 3906.25
-    static let version = "0.7.0"
+    static let version = "0.8.0"
 
     // Persisted settings
     var simulate: Bool { didSet { save() } }
@@ -453,6 +457,7 @@ final class Engine {
             if tab == .tuner { tuner.enter() }
             else if tab == .operate { tuner.exit() }
             else if oldValue == .tuner { tuner.leaveTab() }
+            if oldValue == .cw { cw.leave() } else if tab == .cw { cw.enter() }
         }
     }
     @ObservationIgnored let tuner = Tuner()
@@ -531,6 +536,8 @@ final class Engine {
     var driverInstalled = SoundLink.installed
     /// Manual logging, lookups, recording, transcription and CW (Station.swift). Observable on its own.
     @ObservationIgnored let desk = LogDesk()
+    /// The CW Messenger tab (CW.swift). Observable on its own.
+    @ObservationIgnored let cw = CwDesk()
     @ObservationIgnored private var notified: [String: Date] = [:]
     @ObservationIgnored private var lookupPending: Set<String> = []
     @ObservationIgnored private var wfContext: CGContext?
@@ -590,7 +597,7 @@ final class Engine {
         timers.append(Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in self?.healthNote() })
         if notifyCalls { Notify.authorize() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refreshSolar(); self?.refreshSpots() }
-        tuner.e = self; desk.e = self
+        tuner.e = self; desk.e = self; cw.e = self
     }
 
     private func save() {
@@ -680,6 +687,15 @@ final class Engine {
         note("Switching to KiwiSDR \(k.name)", .app)
         tuner.wide.clear()
     }
+    /// Why the running KiwiSDR source is not receiving, in words for the person using it; nil while it works or is still connecting.
+    var kiwiTrouble: (title: String, detail: String, ended: Bool)? {
+        guard phase == .running, useKiwi, let err = status?.kiwiError else { return nil }
+        let name = kiwi?.name ?? "The receiver", ended = status?.kiwiEnded == true
+        let hungUp = err.contains("closed the connection")
+        let why = hungUp ? "Receivers do this when they are busy, or limit how long one person listens." : "Reason: \(err)."
+        return (hungUp ? "\(name) closed the connection" : "Can't receive from \(name)", why + (ended ? " Choose another receiver, or try this one later." : " BierWave will try again shortly."), ended)
+    }
+    func retryKiwi() { guard let k = kiwi else { return }; if kiwiSelected != k.address { kiwiSelected = k.address } else { switchKiwiLive() } }
     func removeKiwi(_ k: KiwiSite) { kiwis.removeAll { $0.address == k.address }; if kiwiSelected == k.address { kiwiSelected = kiwis.first?.address ?? "" } }
     var engineURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bierwave-engine") }
 
@@ -743,7 +759,7 @@ final class Engine {
                 if !self.pending.isEmpty { self.consume(Data([10])) }
                 if !self.pendingErr.isEmpty { self.consume(Data([10]), stderr: true) }
                 self.process = nil; self.input = nil; self.phase = .stopped; self.status = nil; self.stale = false
-                self.cpu = nil; self.memMB = nil; self.monitor.stop(); self.desk.engineStopped()
+                self.cpu = nil; self.memMB = nil; self.monitor.stop(); self.desk.engineStopped(); self.cw.engineStopped()
                 self.endActivity()
                 self.exitNote = "Engine stopped (exit \(finished.terminationStatus))"
                 self.note(self.exitNote, .app)
@@ -881,7 +897,45 @@ final class Engine {
     }
     private func endActivity() { if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil } }
 
+    // MARK: plug and go
+
+    /// A USB serial device that could be the radio is connected.
+    var radioPlugged = false
+    /// Connect by itself when the radio is plugged in (or is there when the app opens). Receiving only: nothing keys.
+    var autoConnect = UserDefaults.standard.object(forKey: "autoConnect") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoConnect, forKey: "autoConnect") }
+    }
+    /// Acts once each time a device appears, so Stop stays stopped. The engine itself checks the USB chip and opens
+    /// only a (tr)uSDX's CH340; any other adapter is left alone.
+    private func watchForRadio() {
+        guard !snapshot else { return }
+        let here = ((try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? []).contains { $0.hasPrefix("cu.usbserial") || $0.hasPrefix("cu.wchusbserial") }
+        guard here != radioPlugged else { return }
+        radioPlugged = here
+        guard here, autoConnect, !useKiwi, port == "auto" else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self = self, self.radioPlugged, self.phase == .stopped, self.process == nil else { return }
+            self.note("Radio plugged in: connecting", .app); self.connectRadio()
+        }
+    }
+    /// Use the real radio, whatever was chosen before.
+    func connectRadio() {
+        guard !transmitting else { return }
+        let go = { [weak self] in
+            guard let self = self else { return }
+            self.simulate = false; self.useKiwi = false; if self.port.isEmpty { self.port = "auto" }
+            self.start()
+        }
+        if running { stop(then: go) } else { go() }
+    }
+    /// Enable TX and reconnect. Nothing keys until a program or the operator asks, and every check still applies.
+    func turnOnTransmit() {
+        guard !transmitting else { return }
+        stop { [weak self] in self?.txEnabled = true; self?.start() }
+    }
+
     private func tick() {
+        watchForRadio()
         guard phase == .running || phase == .starting else { stale = false; return }
         stale = lastStatus.map { ProcessInfo.processInfo.systemUptime - $0 > 4 } ?? false
     }
@@ -957,7 +1011,7 @@ final class Engine {
                 }
                 if phase == .starting {
                     phase = .running; exitNote = s.kiwi.map { "Running · KiwiSDR \($0)" } ?? (s.simulated ? "Running · simulated radio" : "Running · physical radio")
-                    applyMonitor(); applyFieldMode(); checkClock(); desk.engineStarted()
+                    applyMonitor(); applyFieldMode(); checkClock(); desk.engineStarted(); cw.engineStarted()
                     if soundLink.running { send("DATA on") } else if soundLinkOn { applySoundLink() }   // remembered from last time
                     if tuner.active && useKiwi { tuner.wideFit() }
                 }
@@ -973,6 +1027,8 @@ final class Engine {
                 }
                 desk.audio(bytes)
             }
+        } else if cw.line(line) {
+            return
         } else if line.hasPrefix("TRUSDX_WF ") {
             if let m = decode(WfMsg.self, line, "TRUSDX_WF "), let d = Data(base64Encoded: m.bins), tuner.active {
                 tuner.wide.add(start: m.start, span: m.span, bins: [UInt8](d), palette: Engine.palettes[max(0, min(palette, Engine.palettes.count - 1))])
@@ -1023,7 +1079,7 @@ final class Engine {
         } else if line.hasPrefix("TRUSDX_ACK ") {
             if let a = decode(AckMsg.self, line, "TRUSDX_ACK ") {
                 note("\(a.cmd): \(a.detail)", a.ok ? .app : .warning)
-                if !a.ok { flash("\(a.cmd.replacingOccurrences(of: "WSJTX_", with: "WSJT-X ").capitalized): \(a.detail)") }
+                if !a.ok { flash("\(a.cmd.hasPrefix("CW") ? "CW" : a.cmd.replacingOccurrences(of: "WSJTX_", with: "WSJT-X ").capitalized): \(a.detail)") }
             }
         } else {
             let lower = line.lowercased()
@@ -1475,7 +1531,7 @@ final class Engine {
             out += f("QSO_DATE", date.string(from: q.timeOn)) + f("TIME_ON", time.string(from: q.timeOn))
             out += f("QSO_DATE_OFF", date.string(from: q.timeOff)) + f("TIME_OFF", time.string(from: q.timeOff))
             out += f("FREQ", String(format: "%.6f", Double(q.freqHz) / 1e6)) + f("BAND", Band.of(q.freqHz)?.name.uppercased() ?? "")
-            out += f("RST_SENT", q.rstSent) + f("RST_RCVD", q.rstRcvd) + f("TX_PWR", q.txPower) + f("NAME", q.name) + f("COMMENT", q.comments)
+            out += f("RST_SENT", q.rstSent) + f("RST_RCVD", q.rstRcvd) + f("TX_PWR", q.txPower) + f("NAME", q.name) + f("QTH", q.qthText) + f("COMMENT", q.comments)
             if let x = desk.entity(q.call) { out += f("COUNTRY", x.name) + f("CQZ", String(x.cq)) + f("ITUZ", String(x.itu)) + f("CONT", x.continent) }
             out += f("STATION_CALLSIGN", q.myCall) + f("MY_GRIDSQUARE", q.myGrid) + "<EOR>\n"
         }

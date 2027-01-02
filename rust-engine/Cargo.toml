@@ -8,3 +8,7 @@ description = "Experimental independent (tr)uSDX radio engine"
 serialport = { version = "=4.10.1", default-features = false }
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 ctrlc = "3.4"
+
+# The DSP tests decode minutes of audio; overflow checks and debug assertions stay on.
+[profile.test]
+opt-level = 1

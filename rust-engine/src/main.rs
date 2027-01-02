@@ -3,7 +3,7 @@ use std::{env, error::Error, io::{self,Read,Write}, net::{TcpListener,TcpStream}
 use std::collections::VecDeque;
 use std::net::{SocketAddr,UdpSocket};
 use bierwave_engine::{cw::CwDecoder,packet,kiwi::{self,KiwiConfig,KiwiRadio},capture::{Capture,MAX_CAPTURE,replay},audio::{AudioQueue,Resampler,tci_rx_frame,MAX_RATE_PPM},protocol::{Parser,Framing,Event},tci::Session,
-    safety::{Safety,RadioState,Fault},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,sntp,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ,phone_allowed},
+    safety::{Safety,RadioState,Fault},sim::SimRadio,spectrum::{self,Analyzer},wsjtx,sntp,jsonl::{json_str,json_opt},tx::{self,License,TxPolicy,TxPacer,Downsampler,NG_TX_HZ,phone_allowed,cw_allowed},cwtx::CwTx,cwio::Console,cwlab,
     health::{self,Firmware,ToneMeter,DriftTracker},rigctl,ports};
 use tungstenite::{Message,accept_hdr_with_config,handshake::server::{Request,Response},protocol::WebSocketConfig};
 /// Log lines go to stderr in one write each, so they can never split a line on stdout when both share a pipe.
@@ -45,6 +45,9 @@ struct TxShared {
     data_link:bool, data_req:bool,
     /// The over in progress (or the last one) was voice: its checks are about drive, not WSJT-X tones.
     voice_over:bool,
+    /// An over from the CW Messenger, and when the radio worker last ran (read by the status thread: if it stops while
+    /// keyed, nobody knows what the radio is doing).
+    cw:CwTx, beat:Instant,
 }
 /// After a voice over: drive advice for the microphone, not WSJT-X's Pwr slider or tone offset.
 fn voice_warnings(t:&ToneMeter)->Vec<String> {
@@ -55,9 +58,16 @@ fn voice_warnings(t:&ToneMeter)->Vec<String> {
 /// Safety-watchdog owners for push-to-talk and Hamlib data overs (TCI sessions count up from 1).
 const PHONE_OWNER:u64=u64::MAX;
 const DATA_OWNER:u64=u64::MAX-1;
+const CW_OWNER:u64=u64::MAX-2;
+/// A keyed radio whose worker has not run for this long may be transmitting with nobody in control.
+const WORKER_STALL:Duration=Duration::from_millis(400);
 impl TxShared {
-    /// The over (or request) belongs to the app (voice or Hamlib data), not to a TCI client.
-    fn app_owned(&self)->bool { self.phone_req || self.data_req }
+    /// The over (or request) belongs to the app (voice, Hamlib data or CW), not to a TCI client.
+    fn app_owned(&self)->bool { self.phone_req || self.data_req || self.cw.req }
+    /// The safety watchdog's owner for the over in hand.
+    fn owner(&self)->Option<u64> { if self.cw.req {Some(CW_OWNER)} else if self.phone_req {Some(PHONE_OWNER)} else if self.data_req {Some(DATA_OWNER)} else {self.client} }
+    /// The radio may be transmitting and the engine cannot tell.
+    fn unknown(&self)->bool { (self.keyed && self.beat.elapsed()>WORKER_STALL) || (!self.keyed && self.safety.state==RadioState::TxUncertain) }
 }
 /// Push-to-talk un-keys when microphone audio stops arriving for this long (app hung or mic lost).
 const VOICE_STALL:Duration=Duration::from_millis(700);
@@ -65,7 +75,7 @@ impl TxShared {
     fn new(policy:Option<TxPolicy>,max_tx:Duration)->Self {
         Self{policy,safety:Safety::new(policy.is_none(),max_tx),key_req:None,keyed:false,refused:None,
             queue:VecDeque::new(),client:None,underrun_bytes:0,dropped_bytes:0,transmissions:0,dial_asked:None,sent_bytes:0,level:None,tone:ToneMeter::new(),last_tone:None,radio_refused:None,
-            phone:false,phone_req:false,voice_at:None,voice_down:Downsampler::new(),voice_over:false,data_link:false,data_req:false}
+            phone:false,phone_req:false,voice_at:None,voice_down:Downsampler::new(),voice_over:false,data_link:false,data_req:false,cw:CwTx::default(),beat:Instant::now()}
     }
 }
 struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, malformed:u64, connected:bool, streaming:bool, idle_samples:u64, primed:bool, epoch:u64, source_epoch:u64, rate_start:Option<Instant>, rate_samples:u64, resample_clips:u64, rate_ppm:i32, queue_error:f64, frames:u32,
@@ -79,13 +89,15 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
     monitor:Option<Vec<u8>>, reconnects:u32, reconnecting:bool,
     /// Morse decoder on the receive audio, when the app turns it on.
     cw:Option<CwDecoder>,
+    /// The CW Messenger's receiver: audio and settings on their way to its thread, and its lines for the app.
+    cwm:Option<CwFeed>, cwm_out:Vec<String>,
     /// A KiwiSDR is the source: its network-paced audio says nothing about radio firmware, so don't measure it.
     no_fw_check:bool,
     /// KiwiSDR source: a Kiwi to switch to (app command KIWI), the one connected now, why the last one ended (full,
     /// down...), the callsign we identify as, and the dial to resume on across a reconnect or switch.
     /// The Kiwi's wide waterfall for the Tuner (asked for with the WF command; rows go to the app).
     kiwi_wf:Arc<Mutex<kiwi::WfState>>,
-    kiwi_next:Option<KiwiConfig>, kiwi_now:Option<String>, kiwi_error:Option<String>, kiwi_ident:String, resume_hz:Option<u64>,
+    kiwi_next:Option<KiwiConfig>, kiwi_now:Option<String>, kiwi_error:Option<String>, kiwi_ended:bool, kiwi_ident:String, resume_hz:Option<u64>,
     /// Packet modem (KISS TNC): the demodulator, frames heard for KISS clients, frames from clients to send, the
     /// TNC parameters they set, and counts.
     packet:Option<packet::Demod>, kiss_out:Vec<Vec<u8>>, kiss_tx:VecDeque<Vec<u8>>, kiss:KissParams, kiss_clients:u32, packet_tx:u64, packet_dropped:u64,
@@ -122,7 +134,7 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
 impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
-    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,cw:None,no_fw_check:false,kiwi_wf:Arc::new(Mutex::new(kiwi::WfState::default())),kiwi_next:None,kiwi_now:None,kiwi_error:None,kiwi_ident:String::new(),resume_hz:None,packet:None,kiss_out:Vec::new(),kiss_tx:VecDeque::new(),kiss:KissParams::default(),kiss_clients:0,packet_tx:0,packet_dropped:0,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
+    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,cw:None,cwm:None,cwm_out:Vec::new(),no_fw_check:false,kiwi_wf:Arc::new(Mutex::new(kiwi::WfState::default())),kiwi_next:None,kiwi_now:None,kiwi_error:None,kiwi_ended:false,kiwi_ident:String::new(),resume_hz:None,packet:None,kiss_out:Vec::new(),kiss_tx:VecDeque::new(),kiss:KissParams::default(),kiss_clients:0,packet_tx:0,packet_dropped:0,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
         cat_out:Vec::new(),radio_mode:None,mode_unconfirmed:false,tuner:false,mode_touched:false,rate_restart:false,rx_restarts:0,firmware:Firmware::Unknown,radio_up:None,tune_target:None,drift:DriftTracker::new(),port_name:None,driver_warning:None,volume:None,agc:None,rigctl_clients:0,fa_pending:0,fw_samples:0,fw_secs:0.0,port_serial:None,trust_ng:None,fw_trusted:false} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
@@ -148,6 +160,58 @@ impl Rx {
         let (start,last)=(self.rate_start?,self.last?);
         let duration=last.saturating_duration_since(start).as_secs_f64();
         if duration>=5.0 && last.elapsed()<Duration::from_millis(500) { Some(self.rate_samples as f64/duration) } else { None }
+    }
+}
+/// Receive audio waiting for the CW Messenger's decoder (bounded), and what to do with it.
+#[derive(Default)]
+struct CwFeed { audio:VecDeque<u8>, settings:Vec<String>, gap:bool, dropped:u64,
+    /// Where the audio comes from; how much of `audio` is from before that changed, and by how many Hz (None: another receiver).
+    dial:Option<u64>, kiwi:Option<String>, moved:Option<(usize,Option<f64>)>, skip:usize }
+const CW_BACKLOG:usize=31_250;   // 4 s
+impl CwFeed {
+    fn push(&mut self,bytes:&[u8],dial:Option<u64>,kiwi:Option<&String>) {
+        // (Both are None for a moment while they change.)
+        if let Some(hz)=dial { if let Some(old)=self.dial.replace(hz) { if old!=hz { self.change(Some(hz as f64-old as f64),kiwi.is_some()); } } }
+        if let Some(k)=kiwi { if self.kiwi.as_ref()!=Some(k) { if self.kiwi.replace(k.clone()).is_some() { self.change(None,true); } } }
+        // What is still on its way is from the old frequency.
+        let n=self.skip.min(bytes.len()); self.skip-=n;
+        self.audio.extend(&bytes[n..]);
+        let n=self.audio.len().saturating_sub(CW_BACKLOG);
+        if n>0 { self.audio.drain(..n); self.dropped+=n as u64; if let Some(m)=self.moved.as_mut() { m.0=m.0.saturating_sub(n); } }
+    }
+    fn change(&mut self,by:Option<f64>,kiwi:bool) {
+        self.moved=Some(match self.moved { Some((n,was))=>{ self.audio.truncate(n); (n,was.zip(by).map(|(a,b)|a+b)) }, None=>(self.audio.len(),by) });
+        self.skip=if kiwi { 4_700 } else { 1_600 };   // 0.6 s over the network, 0.2 s over the cable
+    }
+}
+/// The CW Messenger's decoder. It has its own thread, so however busy it is the radio worker never waits for it.
+fn cw_receiver(shared:&Mutex<Rx>,stop:&AtomicBool) {
+    let mut console:Option<Console>=None;
+    while !stopped(stop) {
+        let (audio,settings,gap,dropped,moved)={
+            let mut rx=shared.lock().unwrap();
+            let quiet=rx.last.is_none_or(|t|t.elapsed()>Duration::from_millis(500));
+            match rx.cwm.as_mut() {
+                None=>{ console=None; (Vec::new(),Vec::new(),false,0,None) },
+                Some(f)=>{ let n=f.moved.map_or(f.audio.len(),|m|m.0).min(1600); if let Some(m)=f.moved.as_mut() { m.0-=n; }
+                    let moved=if f.moved.is_some_and(|m|m.0==0) { f.moved.take() } else { None };
+                    (f.audio.drain(..n).collect::<Vec<u8>>(),std::mem::take(&mut f.settings),f.audio.is_empty() && (std::mem::take(&mut f.gap) || quiet),f.dropped,moved) },
+            }
+        };
+        let idle=audio.is_empty();
+        if !idle || gap || moved.is_some() || !settings.is_empty() {
+            let c=console.get_or_insert_with(Console::new);
+            c.dropped=dropped;
+            let mut lines=Vec::new();
+            for s in settings { if let Err(e)=c.command(&s) { lines.push(format!("TRUSDX_ACK {{\"cmd\":\"CWM\",\"ok\":false,\"detail\":{}}}",json_str(&e))); } }
+            for b in audio.chunks(160) { c.push(b); }
+            if gap { c.flush(); }
+            if let Some((_,by))=moved { c.moved(by); }
+            lines.extend(c.take());
+            // Switched off while this block was being decoded: its text is not wanted any more.
+            if !lines.is_empty() { let mut rx=shared.lock().unwrap(); if rx.cwm.is_some() { rx.cwm_out.extend(lines); let n=rx.cwm_out.len().saturating_sub(600); rx.cwm_out.drain(..n); } }
+        }
+        if idle { thread::sleep(Duration::from_millis(15)); }
     }
 }
 struct Options { port:Option<String>, simulate:bool, kiwi:Option<KiwiConfig>, kiwi_spec:Option<String>, kiwi_ident:String, kiwi_password:String, hz:u64, rate:u32, listen:u16, framing:Framing, seconds:Option<u64>, capture:Option<String>, stop_bits:u8,
@@ -261,6 +325,8 @@ fn push_audio(shared:&Mutex<Rx>, resample:&mut Resampler, bytes:&[u8]) {
     rx.level+=(ms-rx.level)*k;
     if let Some(m)=rx.monitor.as_mut() { if m.len()<16_000 { m.extend_from_slice(bytes); } }
     if let Some(d)=rx.cw.as_mut() { d.push(bytes); }
+    if let Some(mut f)=rx.cwm.take() { f.push(bytes,rx.radio_hz,rx.kiwi_now.as_ref()); rx.cwm=Some(f); }
+    rx.tx.cw.receiving();
     if let Some(d)=rx.packet.as_mut() {
         let frames=d.push(bytes);
         if !frames.is_empty() {
@@ -360,6 +426,7 @@ impl rigctl::Rig for HamlibRig<'_> {
         if rx.tx.policy.is_none() { eprintln!("Hamlib PTT refused: transmit is disabled"); return Err(rigctl::RIG_ENAVAIL); }
         if !rx.tx.data_link { eprintln!("Hamlib PTT refused: BierWave isn't capturing the BierWave TX device"); return Err(rigctl::RIG_ENAVAIL); }
         if rx.tuner { eprintln!("Hamlib PTT refused: the Tuner tab has the radio"); return Err(rigctl::RIG_ENAVAIL); }
+        if rx.tx.cw.armed { eprintln!("Hamlib PTT refused: CW transmit is enabled in the CW Messenger"); return Err(rigctl::RIG_ENAVAIL); }
         if (rx.tx.keyed || rx.tx.key_req==Some(true)) && !rx.tx.data_req { eprintln!("Hamlib PTT refused: another transmission is on the air"); return Err(rigctl::RIG_ENAVAIL); }
         rx.tx.data_req=true; rx.tx.key_req=Some(true); rx.tx.refused=None;
         rx.tx.voice_at=Some(Instant::now()); rx.tx.voice_down=Downsampler::new();
@@ -453,6 +520,8 @@ fn supervise<P:Read+Write>(mut open:impl FnMut(bool,&AtomicBool)->Result<P>,cfg:
             rx.resume_hz=rx.tune_target.or(rx.radio_hz).or(rx.resume_hz);
             rx.connected=false; rx.queue.clear(); rx.last=None; rx.radio_hz=None; rx.tune=None; rx.tune_target=None; rx.cat_out.clear(); rx.fa_pending=0; rx.radio_mode=None;
             if rx.tx.keyed && result.is_err() { rx.tx.safety.fault(Fault::Transport); eprintln!("WARNING: radio connection lost while transmitting; transmit locked out. Check the radio is receiving."); }
+            let keyed=rx.tx.keyed;
+            rx.tx.cw.fault(if keyed {"the connection to the radio was lost while transmitting: check that it is receiving"} else {"the connection to the radio was lost"});   // CW must be enabled again after any break
             rx.tx.keyed=false; rx.tx.key_req=None; rx.tx.queue.clear(); rx.tx.dial_asked=None;
             rx.tx.safety.disconnected();
         }
@@ -521,9 +590,11 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
                         if rx.fa_pending==0 { rx.tune_target=None; }
                         // A dial reported while transmitting must still be inside the policy; if not, end the over.
                         if let (Some(p),Some(policy))=(pacer.as_mut(),rx.tx.policy) {
-                            if let Err(why)=policy.check(Some(hz)) {
+                            let inside=if rx.tx.cw.req { cw_allowed(Some(policy),Some(hz),rx.tx.cw.tone()) } else { policy.check(Some(hz)) };
+                            if let Err(why)=inside {
                                 p.begin_unkey(); rx.tx.queue.clear();
                                 eprintln!("WARNING: the radio reports {hz} Hz while transmitting ({why}); un-keying");
+                                rx.tx.cw.abort(&format!("stopped: {why}"));
                                 rx.tx.refused=Some(format!("transmission stopped: {why}"));
                             }
                         }
@@ -551,7 +622,7 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
             }
         }
         match event {
-            Some(TxEvent::Keyed)=>{ parser.reset(); keyed_at=Some((Instant::now(),None)); keyed_bytes=0; },
+            Some(TxEvent::Keyed)=>{ if let Some(f)=shared.lock().unwrap().cwm.as_mut() { f.gap=true; } parser.reset(); keyed_at=Some((Instant::now(),None)); keyed_bytes=0; },
             Some(TxEvent::Unkeyed)=>{ parser.reset(); keyed_at=None; last_retry=Instant::now(); shared.lock().unwrap().tx.safety.rx_write_completed(); },
             None=>{},
         }
@@ -564,7 +635,7 @@ fn radio_loop<P:Read+Write>(port:&mut P,cfg:WorkerCfg,shared:&Mutex<Rx>,stop:&At
                 eprintln!("WARNING: {why}");
                 // Un-key here, in the worker: a request through key_req could be overwritten by the client.
                 if let Some(p)=pacer.as_mut() { p.begin_unkey(); }
-                let mut rx=shared.lock().unwrap(); rx.tx.radio_refused=Some(why); rx.tx.queue.clear();
+                let mut rx=shared.lock().unwrap(); rx.tx.cw.abort(&why); rx.tx.radio_refused=Some(why); rx.tx.queue.clear();
                 keyed_at=None;
             }
         }
@@ -624,11 +695,12 @@ const DIAL_CONFIRM_TIMEOUT:Duration=Duration::from_millis(500);
 /// out), the watchdog (duration, client still connected). A trip locks transmit out until the engine restarts.
 fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Vec<u8>,Option<TxEvent>) {
     let mut rx=shared.lock().unwrap();
+    rx.tx.beat=Instant::now();
     let request=rx.tx.key_req.take();
     if pacer.is_none() {
         // No request (or a cancelled one): forget any dial question, so the next request asks afresh and never
         // keys on an answer the radio gave before its knob was turned.
-        if request!=Some(true) { rx.tx.dial_asked=None; return (Vec::new(),None); }
+        if request!=Some(true) { rx.tx.dial_asked=None; if rx.tx.cw.req { rx.tx.cw.abort("stopped before it was sent"); } return (Vec::new(),None); }
         // A tune not yet sent would move the dial after the check below: send it first, then decide.
         if rx.tune.is_some() && rx.tx.dial_asked.is_none() { rx.tx.key_req=Some(true); return (Vec::new(),None); }
         // The licence check must use the dial the radio reports now, not a cached one (the knob may have
@@ -642,7 +714,7 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
                     if asked.elapsed()<DIAL_CONFIRM_TIMEOUT { rx.tx.key_req=Some(true); return (Vec::new(),None); }
                     rx.tx.dial_asked=None; rx.fa_pending=0;   // a lost reply must not block every later request
                     let why="the radio did not confirm its dial frequency".to_string();
-                    eprintln!("TX refused: {why}"); rx.tx.refused=Some(why); return (Vec::new(),None);
+                    eprintln!("TX refused: {why}"); if rx.tx.cw.req { rx.tx.cw.refuse(&why); } rx.tx.refused=Some(why); return (Vec::new(),None);
                 },
                 Some(_)=>{ rx.tx.dial_asked=None; },
             }
@@ -654,10 +726,15 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
             .or_else(||rx.mode_unconfirmed.then(||"the radio has not confirmed its mode yet".to_string()))
             .or_else(||phone_allowed(rx.tx.policy,rx.radio_hz,rx.radio_mode).err())
         } else {
-            match rx.tx.policy {
+            // CW is checked for where its tone lands; everything else for the whole passband.
+            if rx.tx.cw.req {
+                (!rx.tx.cw.armed).then(||"CW transmit is not enabled".to_string()).or_else(||cw_allowed(rx.tx.policy,rx.radio_hz,rx.tx.cw.tone()).err())
+                    .or_else(||rx.radio_mode.is_none().then(||"the radio has not reported its mode".to_string()))
+            } else if rx.tx.cw.armed { Some("CW transmit is enabled in the CW Messenger: turn it off there first".to_string()) }
+            else { match rx.tx.policy {
                 None=>Some("transmit is disabled (start with --tx)".to_string()),
                 Some(p)=>p.check(rx.radio_hz).err(),
-            }.or_else(||rx.tuner.then(||"the Tuner tab has the radio: transmit is locked until you go back to Operate".to_string()))
+            } }.or_else(||rx.tuner.then(||"the Tuner tab has the radio: transmit is locked until you go back to Operate".to_string()))
             .or_else(||rx.mode_unconfirmed.then(||"the radio has not confirmed USB after a mode change".to_string()))
             .or_else(||rx.radio_mode.filter(|m|*m!=2).map(|m|format!("the radio is in {}, not USB",mode_name(m))))
         }
@@ -667,7 +744,7 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
             _=>Some("the radio is not streaming receive audio".to_string()),
         });
         let data=rx.tx.data_req;
-        let client=if phone {Some(PHONE_OWNER)} else if data {Some(DATA_OWNER)} else {rx.tx.client};
+        let client=rx.tx.owner();
         if reason.is_none() && rx.tx.safety.request_tx(now,client.unwrap_or(0)) {
             if rx.tx.policy==Some(TxPolicy::AnyFrequency) {   // every such transmission is on record
                 eprintln!("NOTICE: transmitting at {} with frequency checks disabled (--allow-any-frequency): the control operator is responsible",
@@ -678,18 +755,21 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
             rx.tx.safety.key_write_completed();
             rx.tx.keyed=true; rx.tx.transmissions+=1; rx.tx.tone=ToneMeter::new(); rx.tx.radio_refused=None; rx.tx.voice_over=phone;
             if phone { rx.tx.voice_at=Some(Instant::now()); eprintln!("Voice: transmitting at {} Hz {}",rx.radio_hz.unwrap_or(0),mode_name(rx.radio_mode.unwrap_or(0))); }
+            if rx.tx.cw.req { let hz=rx.radio_hz; rx.tx.cw.keyed(hz); eprintln!("CW over: transmitting at {} Hz + {:.0} Hz tone",hz.unwrap_or(0),rx.tx.cw.tone()); }
             if data { rx.tx.voice_at=Some(Instant::now()); eprintln!("Data over (packet modem or Hamlib PTT): transmitting at {} Hz",rx.radio_hz.unwrap_or(0)); }
             let streaming=rx.streaming; rx.set_streaming(streaming);   // drop queued receive audio: none while keyed
             return (bytes,Some(TxEvent::Keyed));
         }
         let why=reason.unwrap_or_else(||"refused by the safety state".to_string());
         eprintln!("TX refused: {why}");
+        if rx.tx.cw.req { rx.tx.cw.refuse(&why); }
         rx.tx.refused=Some(why); rx.tx.phone_req=false; rx.tx.data_req=false;
         return (Vec::new(),None);
     }
     let phone=rx.tx.phone_req;
     let data=rx.tx.data_req;
-    let client=if phone {Some(PHONE_OWNER)} else if data {Some(DATA_OWNER)} else {rx.tx.client};
+    let cw=rx.tx.cw.req;
+    let client=rx.tx.owner();
     let fault=rx.tx.safety.watchdog(now,client);
     let stalled=(phone || data) && !pacer.as_ref().is_some_and(|p|p.unkeying()) && rx.tx.voice_at.is_none_or(|t|t.elapsed()>VOICE_STALL);
     if stalled { eprintln!("{}: audio stopped arriving; un-keying",if phone {"Voice"} else {"Data"}); }
@@ -698,13 +778,21 @@ fn transmit_step(shared:&Mutex<Rx>,pacer:&mut Option<TxPacer>,now:Duration)->(Ve
     if let (Some(f),false)=(fault,p.unkeying()) {
         eprintln!("WARNING: transmit stopped ({f:?}). TX is locked out until the engine is restarted; check the radio is receiving.");
     }
-    if fault.is_some() || request==Some(false) || stalled { p.begin_unkey(); rx.tx.queue.clear(); }
+    if let (Some(f),true)=(fault,cw) { rx.tx.cw.armed=false; rx.tx.cw.abort(&format!("the safety watchdog ended the over ({f:?}); transmit is locked out")); }
+    // A CW tone fades out first (6 ms), so that stopping makes no click; everything else ends where it is.
+    if fault.is_some() || (request==Some(false) && !cw) || stalled { p.begin_unkey(); rx.tx.queue.clear(); }
+    if cw && !p.unkeying() {
+        if request==Some(false) { rx.tx.cw.abort("stopped by the operator"); }
+        let t=&mut rx.tx;
+        if t.cw.fill(p,now,&mut t.queue) { p.begin_unkey(); }
+    }
     let bytes=p.pump(now,&mut rx.tx.queue);
     if p.finished() {
         // The paced 60 ms tail and ;RX;;UA2; are in this write.
         rx.tx.underrun_bytes+=p.underrun_bytes;
         rx.tx.keyed=false; rx.tx.queue.clear();
         let tone=std::mem::take(&mut rx.tx.tone);
+        if cw { rx.tx.cw.unkeyed(); rx.tx.last_tone=None; *pacer=None; return (bytes,Some(TxEvent::Unkeyed)); }
         if phone {
             // Pitch limits are for WSJT-X tones; for a voice, only drive matters.
             for w in voice_warnings(&tone) { eprintln!("TX check: {w}"); }
@@ -769,7 +857,7 @@ struct SessionCleanup<'a>(&'a Mutex<Rx>);
 impl Drop for SessionCleanup<'_> {
     // A client that goes away while keyed trips the watchdog (owner no longer connected): the worker un-keys and
     // locks transmit out until restart.
-    fn drop(&mut self) { if let Ok(mut rx)=self.0.lock() { rx.set_streaming(false); rx.tx.client=None; rx.tx.key_req=None; rx.tx.queue.clear(); } }
+    fn drop(&mut self) { if let Ok(mut rx)=self.0.lock() { rx.set_streaming(false); rx.tx.client=None; if !rx.tx.app_owned() { rx.tx.key_req=None; rx.tx.queue.clear(); } } }
 }
 const TX_CONFIRM_TIMEOUT:Duration=Duration::from_millis(900);   // WSJT-X waits 1000 ms for trx confirmation
 const TX_CHRONO_FRAMES:u32=960;                                // 20 ms at 48 kHz per request
@@ -833,7 +921,7 @@ fn serve_client(stream:TcpStream,hz:u64,shared:&Mutex<Rx>,stop:&AtomicBool,owner
                 }
                 if let Some(want)=s.tune_request.take() {
                     let mut rx=shared.lock().unwrap();
-                    if rx.tuner { eprintln!("TCI tune to {want} Hz ignored: the Tuner tab has the radio"); }
+                    if rx.tuner || rx.tx.cw.armed { eprintln!("TCI tune to {want} Hz ignored: {} has the radio",if rx.tuner {"the Tuner tab"} else {"the CW Messenger"}); }
                     else { rx.tune=Some(want); rx.radio_hz=None; pending_tune=Some((want,Instant::now())); }   // stale until FA reply
                 }
                 // Commit the stream state before acknowledging it to the client.
@@ -1038,7 +1126,7 @@ fn packet_transmitter(shared:Arc<Mutex<Rx>>,stop:Arc<AtomicBool>) {
                 continue;
             }
             let busy=rx.packet.as_ref().is_some_and(packet::Demod::busy);
-            if busy || rx.tuner || rx.tx.keyed || rx.tx.key_req.is_some() || !rx.connected { None } else { Some(rx.kiss) }
+            if busy || rx.tuner || rx.tx.cw.armed || rx.tx.keyed || rx.tx.key_req.is_some() || !rx.connected { None } else { Some(rx.kiss) }
         };
         let Some(p)=params else { thread::sleep(Duration::from_millis(100)); continue; };
         // p-persistence: transmit now with probability (P+1)/256, else wait a slot and listen again.
@@ -1111,8 +1199,8 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         "\"firmware\":{},\"firmware_tx_block\":{},\"rx_restarts\":{},\"radio_up_s\":{},\"warming_up\":{},\"drift_hz_min\":{},\"drift_n\":{},",
         "\"tx_pitch_hz\":{},\"tx_pitch_max_hz\":{},\"tx_clip_pct\":{},\"tx_warnings\":{},\"radio_refused\":{},",
         "\"port\":{},\"driver_warning\":{},\"volume\":{},\"agc\":{},\"rigctld_port\":{},\"rigctld_clients\":{},",
-        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{},\"phone\":{},\"phone_keyed\":{},\"phone_block\":{},\"port_serial\":{},\"fw_trusted\":{},\"data_link\":{},\"data_keyed\":{},\"kiwi_error\":{},\"kiss_port\":{},\"kiss_clients\":{},\"packet_rx\":{},\"packet_tx\":{},\"packet_dropped\":{},\"packet_busy\":{},\"wf_error\":{}}}"),
-        uptime.as_secs_f64(),m.simulate,json_opt(rx.kiwi_now.clone().or_else(||if rx.kiwi_error.is_some() {None} else {m.kiwi.clone()}).as_deref().map(json_str)),m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
+        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{},\"phone\":{},\"phone_keyed\":{},\"phone_block\":{},\"port_serial\":{},\"fw_trusted\":{},\"data_link\":{},\"data_keyed\":{},\"kiwi_error\":{},\"kiwi_ended\":{},\"kiss_port\":{},\"kiss_clients\":{},\"packet_rx\":{},\"packet_tx\":{},\"packet_dropped\":{},\"packet_busy\":{},\"wf_error\":{}}}"),
+        uptime.as_secs_f64(),m.simulate,json_opt(rx.kiwi_now.as_deref().or(m.kiwi.as_deref()).map(json_str)),m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
         rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,
         json_str(&policy),m.max_tx,json_str(&format!("{:?}",rx.tx.safety.state)),rx.tx.keyed,json_opt(rx.tx.safety.last_fault.map(|f|json_str(&format!("{f:?}")))),
         json_opt(rx.tx.refused.as_deref().map(json_str)),rx.tx.transmissions,rx.tx.underrun_bytes,rx.tx.dropped_bytes,rx.tx.client.is_some(),
@@ -1131,7 +1219,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         json_opt(m.rigctld),rx.rigctl_clients,
         json_opt(rx.radio_mode.map(|c|json_str(mode_name(c)))),rx.mode_unconfirmed,rx.tuner,
         rx.tx.phone,rx.tx.phone_req && rx.tx.keyed,json_opt(phone_allowed(rx.tx.policy,rx.radio_hz,rx.radio_mode).err().map(|e|json_str(&e))),
-        json_opt(rx.port_serial.as_deref().map(json_str)),rx.fw_trusted,rx.tx.data_link,rx.tx.data_req && rx.tx.keyed,json_opt(rx.kiwi_error.as_deref().map(json_str)),json_opt(m.kiss),rx.kiss_clients,rx.packet.as_ref().map_or(0,|d|d.frames),rx.packet_tx,rx.packet_dropped,rx.packet.as_ref().is_some_and(packet::Demod::busy),json_opt(rx.kiwi_wf.lock().unwrap().error.as_deref().map(json_str)))
+        json_opt(rx.port_serial.as_deref().map(json_str)),rx.fw_trusted,rx.tx.data_link,rx.tx.data_req && rx.tx.keyed,json_opt(rx.kiwi_error.as_deref().map(json_str)),rx.kiwi_ended,json_opt(m.kiss),rx.kiss_clients,rx.packet.as_ref().map_or(0,|d|d.frames),rx.packet_tx,rx.packet_dropped,rx.packet.as_ref().is_some_and(packet::Demod::busy),json_opt(rx.kiwi_wf.lock().unwrap().error.as_deref().map(json_str)))
 }
 /// The WSJT-X instance last heard on UDP: where to send replies, its id, and when it was heard.
 type WsjtxPeer=(SocketAddr,String,Instant);
@@ -1223,7 +1311,7 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
             match rest.trim() {
                 "on"=>{
                     if rx.tx.keyed || rx.tx.key_req==Some(true) { return ack(cmd,false,"not while transmitting"); }
-                    rx.tuner=true; rx.tx.key_req=None;
+                    rx.tuner=true; rx.tx.key_req=None; rx.tx.cw.armed=false;
                     ack(cmd,true,"Tuner has the radio: transmit locked")
                 },
                 "off"=>{
@@ -1300,7 +1388,7 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
             let mut parts=rest.trim().splitn(2,' ');
             let spec=parts.next().unwrap_or("");
             match KiwiConfig::parse(spec,&rx.kiwi_ident.clone(),parts.next().unwrap_or("").trim()) {
-                Ok(k)=>{ let l=k.label(); rx.kiwi_next=Some(k); rx.kiwi_wf.lock().unwrap().error=None; ack(cmd,true,&format!("switching to KiwiSDR {l}")) },
+                Ok(k)=>{ let l=k.label(); rx.kiwi_next=Some(k); rx.kiwi_error=None; rx.kiwi_ended=false; rx.kiwi_wf.lock().unwrap().error=None; ack(cmd,true,&format!("switching to KiwiSDR {l}")) },
                 Err(e)=>ack(cmd,false,&e),
             }
         },
@@ -1365,6 +1453,43 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
             };
             rx.cw=Some(CwDecoder::new(hz));
             ack(cmd,true,&if hz==0.0 {"CW decoder on, finding the tone".to_string()} else {format!("CW decoder on at {hz:.0} Hz")})
+        },
+        // CWM on | off | key=value... : the CW Messenger's receiver (see cwio::Console::command). Listening only.
+        "CWM"=>{
+            let mut rx=shared.lock().unwrap();
+            match rest.trim() {
+                "on"=>{ if rx.cwm.is_none() { rx.cwm=Some(CwFeed::default()); } ack(cmd,true,"CW receiver on") },
+                "off"=>{ rx.cwm=None; rx.cwm_out.clear(); ack(cmd,true,"CW receiver off") },
+                s=>match rx.cwm.as_mut() { Some(f) if f.settings.len()<100=>{ f.settings.push(s.to_string()); String::new() }, _=>ack(cmd,false,"the CW receiver is off") },
+            }
+        },
+        // CWX arm on|off | send SETTINGS<TAB>TEXT | add TEXT | abort: CW from the CW Messenger. Only `send` transmits, only
+        // after `arm on`, and only if the radio worker's checks pass; each `send` is one over.
+        "CWX"=>{
+            let (what,text)=rest.split_once(' ').unwrap_or((rest,""));
+            let mut rx=shared.lock().unwrap();
+            let limit=rx.tx.safety.max_tx().as_secs_f64();
+            let r=match (what,text.trim()) {
+                ("arm","on")=>if rx.tx.policy.is_none() { Err("transmit is off for this connection (receive only)".into()) }
+                    else if rx.tuner { Err("the Tuner tab has the radio".into()) }
+                    else if !rx.connected { Err("the radio is not connected".into()) }
+                    else if rx.tx.keyed || rx.tx.key_req.is_some() { Err("another transmission is on the air".into()) }
+                    else if rx.tx.safety.state==RadioState::LockedOut { Err("transmit is locked out after a safety trip: check the radio and re-arm first".into()) }
+                    else { rx.tx.cw.armed=true; Ok("CW transmit enabled: audio tone in USB".into()) },
+                ("arm","off")=>{
+                    // A request still waiting goes with its text: left behind, it would key the radio for nobody.
+                    if rx.tx.cw.req && !rx.tx.keyed { rx.tx.key_req=None; rx.tx.dial_asked=None; }
+                    rx.tx.cw.armed=false; rx.tx.cw.abort("CW transmit was turned off"); Ok("CW transmit off".into()) },
+                ("send",_)=>if rx.tx.keyed || rx.tx.key_req.is_some() { Err("another transmission is on the air".into()) } else {
+                    let r=rx.tx.cw.prepare(text,limit);
+                    if r.is_ok() { rx.tx.key_req=Some(true); rx.tx.refused=None; rx.tx.phone_req=false; rx.tx.data_req=false; }
+                    r
+                },
+                ("add",_)=>rx.tx.cw.append(text,limit),
+                ("abort",_)=>{ if rx.tx.cw.req { rx.tx.key_req=Some(false); } Ok("stopping".into()) },
+                _=>Err("expected arm, send, add or abort".into()),
+            };
+            match r { Ok(w)=>ack(cmd,true,&w), Err(w)=>ack(cmd,false,&w) }
         },
         "SPECTRUM"=>{
             let Ok(ms)=rest.trim().parse::<u64>() else { return ack(cmd,false,"expected milliseconds") };
@@ -1448,11 +1573,11 @@ fn run(o:Options)->Result<()> {
                 let mut wait_until:Option<Instant>=None;
                 loop {
                     if stopped(stop) { return Err("stopped".into()); }
-                    let next=dial.lock().unwrap().kiwi_next.take();
+                    let next={ let mut rx=dial.lock().unwrap(); let n=rx.kiwi_next.take(); if n.is_some() { rx.kiwi_error=None; rx.kiwi_ended=false; } n };
                     if let Some(n)=next { eprintln!("KiwiSDR: switching to {}",n.label()); current=n; gave_up=false; worked=false; retries=0; wait_until=None; ended.lock().unwrap().take(); }
                     if let Some(why)=ended.lock().unwrap().take() {
                         eprintln!("KiwiSDR {} ended: {why}; pick another KiwiSDR (ports stay open)",current.label());
-                        let mut rx=dial.lock().unwrap(); rx.kiwi_error=Some(why); rx.kiwi_now=None; gave_up=true;
+                        let mut rx=dial.lock().unwrap(); rx.kiwi_error=Some(why); rx.kiwi_ended=true; rx.kiwi_now=None; gave_up=true;
                     }
                     if gave_up || wait_until.is_some_and(|t|Instant::now()<t) { thread::sleep(Duration::from_millis(200)); continue; }
                     let hz=dial.lock().unwrap().resume_hz.unwrap_or(hz);
@@ -1461,15 +1586,16 @@ fn run(o:Options)->Result<()> {
                             r.report_end_to(ended.clone());
                             let wf=dial.lock().unwrap().kiwi_wf.clone();
                             r.attach_waterfall(wf);
-                            let mut rx=dial.lock().unwrap(); rx.kiwi_now=Some(current.label()); rx.kiwi_error=None;
+                            let mut rx=dial.lock().unwrap(); rx.kiwi_now=Some(current.label()); rx.kiwi_error=None; rx.kiwi_ended=false;
                             worked=true; retries=0;
                             return Ok(r);
                         },
                         Err(e)=>{
                             let retry=worked && !KiwiRadio::is_final(&e) && retries<3;
                             let wait=[10,30,60][retries.min(2) as usize];
-                            eprintln!("KiwiSDR {}: {e}{}",current.label(),if retry {format!("; trying again in {wait} s")} else {"; not retried: pick another KiwiSDR (ports stay open)".into()});
-                            let mut rx=dial.lock().unwrap(); rx.kiwi_error=Some(e.replace(" (not retried)","")); rx.kiwi_now=None;
+                            let why=e.replace(" (not retried)",""); let why=why.strip_prefix(&format!("{}: ",current.label())).unwrap_or(&why).to_string();
+                            eprintln!("KiwiSDR {}: {why}{}",current.label(),if retry {format!("; trying again in {wait} s")} else {"; not retried: pick another KiwiSDR (ports stay open)".into()});
+                            let mut rx=dial.lock().unwrap(); rx.kiwi_error=Some(why); rx.kiwi_ended=!retry; rx.kiwi_now=None;
                             if retry { retries+=1; wait_until=Some(Instant::now()+Duration::from_secs(wait)); } else { gave_up=true; }
                         },
                     }
@@ -1539,10 +1665,11 @@ fn run(o:Options)->Result<()> {
             thread::sleep(Duration::from_millis(500));
         });
     }
+    if o.app { let (sh,st)=(shared.clone(),stop.clone()); thread::spawn(move||cw_receiver(&sh,&st)); }
     let status_shared=shared.clone(); let status_stop=stop.clone();
     let status_worker={ let meta=StatusMeta{listen:o.listen,simulate:o.simulate,kiwi:o.kiwi.as_ref().map(KiwiConfig::label),policy,max_tx:o.max_tx,dial:o.hz,wsjtx_port:o.wsjtx_port,wsjtx_seen:peer.clone(),rigctld:rigctld_port,kiss:kiss_port}; let app=o.app;
       thread::spawn(move|| {
-        let mut tick=0u32; let mut sent=0u64;
+        let mut tick=0u32; let mut sent=0u64; let mut armed=false;
         while !stopped(&status_stop) {
             // Lines are built under the lock and written after it, so a slow reader can never stall the radio worker.
             let mut lines=Vec::new();
@@ -1553,6 +1680,8 @@ fn run(o:Options)->Result<()> {
                   { let mut wf=rx.kiwi_wf.lock().unwrap();
                     for r in wf.rows.drain(..) { lines.push(format!("TRUSDX_WF {{\"start\":{:.1},\"span\":{:.1},\"bins\":\"{}\"}}",r.start_hz,r.span_hz,base64(&r.bins))); } }
                   if let Some(d)=rx.cw.as_mut() { let text=d.take_text(); if !text.is_empty() || tick.is_multiple_of(10) { lines.push(cw_json(d,&text)); } }
+                  lines.append(&mut rx.cwm_out);
+                  if rx.tx.cw.active() || rx.tx.unknown() || rx.tx.cw.armed!=armed || tick.is_multiple_of(5) { armed=rx.tx.cw.armed; lines.push(rx.tx.cw.json(rx.tx.unknown(),rx.tx.keyed)); }
               }
               if tick.is_multiple_of(10) { lines.push(if app { format!("TRUSDX_STATUS {}",status_json(&rx,&meta,started.elapsed())) } else { status_text(&rx) }); }
             }
@@ -1605,6 +1734,8 @@ fn main()->Result<()> {
         let stats=replay(input,output,rate,if args.get(4).is_some_and(|v|v=="--legacy") {Framing::Legacy}else{Framing::Strict})?;
         println!("{stats:?}"); return Ok(());
     }
+    // The CW practice room: no radio, no ports, nothing that can key. See cwlab.rs.
+    if args==["--cw-lab"] { cwlab::run(io::BufReader::new(io::stdin())); return Ok(()); }
     if args==["--list"] {
         let list=list_ports();
         for p in &list { println!("{}{}",p.name,if ports::is_ch340(p) {"  <- (tr)uSDX (CH340)"} else {""}); }
@@ -2379,8 +2510,12 @@ mod tx_end_to_end {
         let peer=Mutex::new(None);
         assert!(app_command("KIWI sdr.example.org:8074",&shared,None,&peer).contains("\"ok\":false"),"only for a Kiwi source");
         assert!(app_command("WF 6 14175000",&shared,None,&peer).contains("\"ok\":false"),"waterfall only for a Kiwi");
-        { let mut rx=shared.lock().unwrap(); rx.no_fw_check=true; rx.kiwi_ident="KB0NDD".into(); }
+        { let mut rx=shared.lock().unwrap(); rx.no_fw_check=true; rx.kiwi_ident="KB0NDD".into(); rx.kiwi_error=Some("the KiwiSDR closed the connection".into()); rx.kiwi_ended=true; }
+        let status=||status_json(&shared.lock().unwrap(),&StatusMeta{kiwi:Some("a:1".into()),..meta()},Duration::ZERO);
+        assert!(status().contains("\"kiwi\":\"a:1\""),"still a receiver, never offered as a transmitter");
+        assert!(status().contains("\"kiwi_error\":\"the KiwiSDR closed the connection\",\"kiwi_ended\":true"));
         assert!(app_command("KIWI sdr.example.org:8074",&shared,None,&peer).contains("\"ok\":true"));
+        assert!(status().contains("\"kiwi_error\":null,\"kiwi_ended\":false"),"the last one's trouble is not the next one's");
         // The wide waterfall: asked for, re-aimed without a new request, and closed.
         assert!(app_command("WF 6 14175000",&shared,None,&peer).is_empty());
         { let rx=shared.lock().unwrap(); let wf=rx.kiwi_wf.lock().unwrap(); assert_eq!((wf.want,wf.generation),(Some((6,14175.0)),1)); }
@@ -2658,4 +2793,127 @@ mod tx_end_to_end {
         assert!(line.contains("\"drift_hz_min\":-3.00"),"{line}");
     }
 
+
+    // -----------------------------------------------------------------------------------------------------------
+    // CW Messenger (simulated radio only)
+    fn cmd(st:&Station,line:&str)->String { app_command(line,&st.shared,None,&Mutex::new(None)) }
+    fn cw_state(st:&Station)->String { let rx=st.shared.lock().unwrap(); rx.tx.cw.state.name().to_string() }
+    fn cw_over(st:&Station)->bool { !st.shared.lock().unwrap().tx.cw.active() }
+    /// What a listener copies from transmit audio the simulated radio received.
+    fn copied(audio:&[u8])->(String,f64) {
+        use bierwave_engine::{cwrx::{Config,Receiver},cwdec::Item,cwsim};
+        let x:Vec<f64>=audio.iter().map(|&b|(f64::from(b)-128.0)/127.0).collect();
+        let mut y:Vec<u8>=cwsim::resample(&x,NG_TX_HZ).into_iter().map(cwsim::to_byte).collect(); y.extend(vec![128;4000]);
+        let mut r=Receiver::new(Config::default()); r.push(&y); r.flush();
+        let t=r.take().iter().map(|e|match &e.item { Item::Space=>" ".into(), Item::Char(c)=>c.text.unwrap_or("?").to_string() }).collect::<String>();
+        (t.split_whitespace().collect::<Vec<_>>().join(" "),r.selected().map_or(0.0,|v|v.hz))
+    }
+    #[test] fn cw_over_is_checked_sent_exactly_and_returns_to_receive() {
+        let st=Station::start(7_030_000,Some(License::General),Duration::from_secs(60));
+        assert!(cmd(&st,"CWX send wpm=30\tCQ").contains("not enabled"),"off until the operator enables it");
+        assert!(cmd(&st,"CWX arm on").contains("\"ok\":true"));
+        thread::sleep(Duration::from_millis(200)); assert!(st.log().transmissions.is_empty(),"enabling sends nothing");
+        assert!(cmd(&st,"CWX send wpm=30 tone=650 level=0.7\tcq de n0xyz <ar>").contains("\"ok\":true"));
+        assert!(st.wait(|s|cw_state(s)=="sending",1.0)); assert!(cmd(&st,"CWX send wpm=30\tK").contains("\"ok\":false"),"one over at a time");
+        assert!(st.wait(cw_over,15.0)); assert_eq!(cw_state(&st),"done");
+        let (log,r)=st.finish(); assert!(r.is_ok());
+        assert_eq!(log.transmissions.len(),1); let (text,hz)=copied(&log.transmissions[0]);
+        assert!(text=="CQ DE N0XYZ <AR>" || text=="CQ DE N0XYZ +","{text}"); assert!((hz-650.0).abs()<2.0,"{hz}");
+        assert!(log.starved_s<0.001 && !log.keyed && log.max_lead_s<0.09,"{} {}",log.starved_s,log.max_lead_s);
+        assert!(!log.transmissions[0].contains(&b';') && !log.transmissions[0].iter().any(|b|*b>=250 || *b<=5),"no delimiter, no clipping");
+    }
+    #[test] fn cw_turned_off_before_keying_never_keys() {
+        let st=Station::start(7_030_000,Some(License::Extra),Duration::from_secs(60));
+        for how in ["CWX arm off","TUNER on","CWX abort","HALT"] {
+            cmd(&st,"CWX arm on");
+            // The worker first asks the radio for its dial and mode, so this lands while the request is waiting.
+            assert!(cmd(&st,"CWX send wpm=20\tCQ").contains("\"ok\":true")); cmd(&st,how); if how=="TUNER on" { cmd(&st,"CWX arm off"); }
+            assert!(st.wait(cw_over,1.0),"{how}"); thread::sleep(Duration::from_millis(300));
+            assert!(st.log().transmissions.is_empty() && !st.log().keyed && !st.log().commands.iter().any(|c|c.starts_with("TX")),"{how}");
+            cmd(&st,"TUNER off");
+        }
+        st.finish().1.unwrap();
+    }
+    #[test] fn cw_abort_and_halt_stop_within_a_moment() {
+        for how in ["CWX abort","HALT"] {
+            let st=Station::start(14_060_000,Some(License::Extra),Duration::from_secs(60));
+            cmd(&st,"CWX arm on"); cmd(&st,"CWX send wpm=15\tCQ CQ CQ CQ CQ"); assert!(st.wait(|s|s.log().keyed,2.0));
+            thread::sleep(Duration::from_millis(700)); let t=Instant::now(); cmd(&st,how);
+            assert!(st.wait(|s|!s.log().keyed,1.0)); assert!(t.elapsed()<Duration::from_millis(250),"{how}: {:?}",t.elapsed());
+            assert!(st.wait(cw_over,2.0)); assert_eq!(cw_state(&st),"aborted");
+            thread::sleep(Duration::from_millis(400)); assert_eq!(st.log().transmissions.len(),1,"not repeated"); st.finish().1.unwrap();
+        }
+    }
+    #[test] fn cw_is_refused_where_it_may_not_go() {
+        // Outside the licence's segments, including a knob turned since; in another mode; too long for the limit.
+        let st=Station::start(7_010_000,Some(License::General),Duration::from_secs(20)); cmd(&st,"CWX arm on");
+        cmd(&st,"CWX send wpm=20\tCQ"); assert!(st.wait(|s|cw_state(s)=="refused",2.0));
+        assert!(cmd(&st,&format!("CWX send wpm=10\t{}","CQ ".repeat(20))).contains("limit"));
+        cmd(&st,"TUNE 7030000"); assert!(st.wait(|s|s.shared.lock().unwrap().radio_hz==Some(7_030_000),2.0));
+        st.radio.front_panel_tune(7_160_000); cmd(&st,"CWX send wpm=20\tCQ"); assert!(st.wait(|s|cw_state(s)=="refused",2.0));
+        st.radio.front_panel_tune(7_030_000); st.radio.front_panel_mode(3); cmd(&st,"CWX send wpm=20\tCQ"); assert!(st.wait(|s|cw_state(s)=="refused",2.0));
+        assert!(st.log().transmissions.is_empty()); st.finish().1.unwrap();
+        // CW may be sent where data may not (phone part of 20 m), and a receive-only engine can't be enabled at all.
+        let st=Station::start(14_250_000,Some(License::General),Duration::from_secs(20)); cmd(&st,"CWX arm on"); cmd(&st,"CWX send wpm=40\tE"); assert!(st.wait(|s|cw_state(s)=="done",3.0)); st.finish().1.unwrap();
+        let st=Station::start(7_030_000,None,Duration::from_secs(20)); assert!(cmd(&st,"CWX arm on").contains("receive only") && cmd(&st,"CWX send wpm=20\tCQ").contains("not enabled")); assert!(st.finish().0.transmissions.is_empty());
+    }
+    #[test] fn cw_and_other_programs_never_share_the_transmitter() {
+        let mut st=Station::start(7_074_000,Some(License::Extra),Duration::from_secs(60)); cmd(&st,"CWX arm on");
+        st.ws().send(Message::Text("trx:0,true,tci;".into())).unwrap(); thread::sleep(Duration::from_millis(400));
+        assert!(st.log().transmissions.is_empty(),"WSJT-X is refused while CW is enabled");
+        { let mut h=HamlibRig(&st.shared,"USB"); st.shared.lock().unwrap().tx.data_link=true; assert!(rigctl::Rig::set_ptt(&mut h,true).is_err()); }
+        cmd(&st,"CWX send wpm=20\tCQ CQ"); assert!(st.wait(|s|s.log().keyed,2.0));
+        // The TCI client keys, un-keys, then leaves: the over goes on.
+        st.ws().send(Message::Text("trx:0,false;".into())).unwrap(); let _=st.ws.take().unwrap().close(None);
+        thread::sleep(Duration::from_millis(500)); assert!(st.log().keyed,"another client's un-key or departure does not touch the over");
+        assert!(st.wait(cw_over,10.0)); assert_eq!(cw_state(&st),"done");
+        assert_eq!(copied(&st.log().transmissions[0]).0,"CQ CQ");
+        // Opening the Tuner turns CW transmit off.
+        cmd(&st,"TUNER on"); assert!(!st.shared.lock().unwrap().tx.cw.armed && cmd(&st,"CWX arm on").contains("Tuner")); st.finish().1.unwrap();
+    }
+    #[test] fn cw_cable_pulled_while_sending_reports_unknown_and_never_resumes() {
+        let st=Station::start(7_030_000,Some(License::Extra),Duration::from_secs(60)); cmd(&st,"CWX arm on"); cmd(&st,"CWX send wpm=15\tCQ CQ CQ"); assert!(st.wait(|s|s.log().keyed,2.0));
+        st.radio.unplug(); assert!(st.wait(|s|s.worker.as_ref().unwrap().is_finished(),3.0));
+        { let rx=st.shared.lock().unwrap(); assert_ne!(rx.tx.safety.state,RadioState::Receiving); }
+        // As `supervise` leaves it between connections.
+        let (shared,stop)=(st.shared.clone(),Arc::new(AtomicBool::new(false)));
+        { let mut rx=shared.lock().unwrap(); rx.tx.keyed=true; rx.connected=false; }
+        let second=SimRadio::new(7_030_000); let log=second.clone(); let mut opens=0;
+        let (s2,stop2)=(shared.clone(),stop.clone()); let cfg=WorkerCfg{rate:7812,framing:Framing::Strict,capture:None,engine_start:Instant::now()};
+        let broken=st.radio.clone();
+        let h=thread::spawn(move||supervise(|_,_|{ opens+=1; Ok(if opens==1 {broken.clone()} else {second.clone()}) },cfg,&s2,&stop2,true));
+        let t=Instant::now(); let mut unknown=false;
+        while t.elapsed()<Duration::from_secs(5) && !shared.lock().unwrap().connected { unknown|=shared.lock().unwrap().tx.unknown(); thread::sleep(Duration::from_millis(5)); }
+        assert!(unknown,"between the break and the reconnection nobody knows what the radio does");
+        thread::sleep(Duration::from_millis(1500));
+        { let rx=shared.lock().unwrap(); assert!(!rx.tx.cw.armed && !rx.tx.cw.req && !rx.tx.keyed); assert_eq!(rx.tx.cw.state.name(),"fault"); }
+        assert!(log.log().transmissions.is_empty(),"nothing is sent after a reconnection"); stop.store(true,Ordering::Relaxed); let _=h.join().unwrap(); let _=st.finish();
+    }
+    #[test] fn cw_time_limit_ends_the_over_and_locks_out() {
+        let st=Station::start(7_030_000,Some(License::Extra),Duration::from_secs(3)); cmd(&st,"CWX arm on");
+        assert!(cmd(&st,"CWX send wpm=10\tCQ CQ").contains("limit"));
+        cmd(&st,"CWX send wpm=40\tCQ"); assert!(st.wait(|s|s.log().keyed,1.0));
+        st.shared.lock().unwrap().tx.cw.append(&"CQ ".repeat(8),100.0).unwrap();    // as if the length check had been wrong
+        assert!(st.wait(|s|!s.log().keyed,4.0)); let rx=st.shared.lock().unwrap(); assert!(!rx.tx.cw.armed && rx.tx.safety.state!=RadioState::Receiving); drop(rx); st.finish().1.unwrap();
+    }
+    #[test] fn cw_audio_from_before_a_dial_change_is_kept_apart() {
+        let mut f=CwFeed::default();
+        f.push(&[1;1000],None,None); f.push(&[1;1000],Some(7_030_000),None); assert!(f.moved.is_none());
+        f.push(&[2;2000],Some(7_031_000),None); assert_eq!((f.moved,f.audio.len()),(Some((2000,Some(1000.0))),2400));
+        // Moved again before the first was dealt with: the sound in between is dropped, the distances add up.
+        f.push(&[3;2000],Some(7_030_500),None); assert_eq!((f.moved,f.audio.len()),(Some((2000,Some(500.0))),2400)); assert!(f.audio.iter().all(|b|*b!=2));
+        f.push(&[3;CW_BACKLOG],None,None); assert_eq!((f.moved,f.audio.len()),(Some((0,Some(500.0))),CW_BACKLOG));
+        let (a,b)=("a".to_string(),"b".to_string()); let mut f=CwFeed::default();
+        f.push(&[1;100],Some(1),Some(&a)); f.push(&[1;100],Some(1),None); f.push(&[1;100],Some(1),Some(&a)); assert!(f.moved.is_none());
+        f.push(&[1;100],Some(1),Some(&b)); assert_eq!((f.moved,f.audio.len()),(Some((300,None)),300));
+    }
+    #[test] fn cw_receiver_hears_the_radio_and_never_slows_it() {
+        let st=Station::start(7_030_000,None,Duration::from_secs(20)); let (sh,stop)=(st.shared.clone(),st.stop.clone()); let h=thread::spawn(move||cw_receiver(&sh,&stop));
+        assert!(cmd(&st,"CWM fall=1").contains("off")); cmd(&st,"CWM on"); cmd(&st,"CWM fall=1 lo=300 hi=1200 tone=auto"); cmd(&st,"CWM bw=5");
+        assert!(st.wait(|s|{ let o=&s.shared.lock().unwrap().cwm_out; o.iter().any(|l|l.starts_with("TRUSDX_CWF")) && o.iter().any(|l|l.contains("\"hz\":1000")) && o.iter().any(|l|l.contains("\"ok\":false")) },6.0),"the simulated radio's 1 kHz tone is found");
+        // A decoder that has stopped loses audio, not the radio worker.
+        { let mut rx=st.shared.lock().unwrap(); let f=rx.cwm.as_mut().unwrap(); f.audio.extend(vec![128;CW_BACKLOG]); }
+        thread::sleep(Duration::from_millis(300)); assert!(st.shared.lock().unwrap().cwm.as_ref().unwrap().audio.len()<=CW_BACKLOG);
+        cmd(&st,"CWM off"); thread::sleep(Duration::from_millis(100)); assert!(st.shared.lock().unwrap().cwm_out.is_empty()); st.finish().1.unwrap(); h.join().unwrap();
+    }
 }
