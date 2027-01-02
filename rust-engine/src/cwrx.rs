@@ -270,7 +270,7 @@ impl Receiver {
         for (_, c) in &mut self.others { c.n0 = self.finder.noise(c.hz); }
         let now = self.now();
         // Someone new after a pause: tune to them exactly, and read from where the pause began.
-        if self.cfg.track { if let Some((hz, quiet)) = self.main.as_ref().filter(|m| !m.dec.is_open()).and_then(|m| m.offset().filter(|o| o.abs() > 3.5 && o.abs() < 30.0 && self.cfg.tone.is_none_or(|t| (m.hz + o - t).abs() < 45.0)).map(|o| (m.hz + o, m.dec.quiet_for()))) {
+        if self.cfg.track { if let Some((hz, quiet)) = self.main.as_ref().filter(|m| m.dec.paused()).and_then(|m| m.offset().filter(|o| o.abs() > 3.5 && o.abs() < 30.0 && self.cfg.tone.is_none_or(|t| (m.hz + o - t).abs() < 45.0)).map(|o| (m.hz + o, m.dec.quiet_for()))) {
             let since = self.main.as_ref().map_or(now, |m| m.started);
             let spacing = self.main.as_ref().map(|m| m.dec.spacing()).unwrap_or_default();
             let mut c = self.make(hz, true); c.dec.expect_spacing(spacing); c.told = self.finish(); self.catch_up(&mut c, (quiet - 0.15).clamp(0.3, 4.0)); c.started = since; self.main = Some(c);

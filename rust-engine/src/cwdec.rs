@@ -26,6 +26,8 @@ const LOOK_BACK: usize = 170;
 const LOOK_AHEAD: usize = 30;
 /// More of the signal than this left in the gaps, and it is not Morse. Off the air: 0.00 for Morse, 0.4 to 0.9 for FT8.
 const FILLED: f64 = 0.25;
+const CONVINCING: f64 = 26.0;       // total margin of the first letters shown from a new signal
+const GUESSES: f64 = 1.2;           // median margin below which letters are only guesses
 const FASTEST: f64 = 64.0;        // WPM
 const POWER: usize = 16384;       // frames of power kept, 33 s
 
@@ -283,6 +285,7 @@ pub struct Decoder {
     held: Vec<Char>,                    // characters waiting for enough evidence
     evidence: f64, open: bool, last_end: f64, spaced: bool,
     recent: VecDeque<Option<f64>>,      // `filled` of the last characters shown
+    sureness: VecDeque<Option<f64>>,    // `margin` of the last characters shown
     gaps: VecDeque<f64>, lengths: VecDeque<f64>,
     out: VecDeque<Item>,
     last_open: f64, shown: u32,
@@ -298,7 +301,7 @@ impl Decoder {
         let members: Vec<Member> = match tuning.wpm { Some(w) => vec![Member::new(w.clamp(4.0, 60.0), nodes)], None => SPEEDS.iter().map(|w| Member::new(*w, nodes)).collect() };
         let active = members.len() / 2;
         Self { tree, members, active, tuning, frames: 0, power: VecDeque::new(), ahead: VecDeque::new(), window: VecDeque::new(), total: (0.0, 0.0), peaks: VecDeque::new(), barrier: 0.0, done_to: 0.0, held: Vec::new(), evidence: 0.0, open: false,
-            last_end: -1e9, spaced: true, recent: VecDeque::new(), gaps: VecDeque::new(), lengths: VecDeque::new(), out: VecDeque::new(), last_open: -1e9, shown: 0, level: 0.0, n0: 1.0, seen: 0.0, memory: 0.0, passed: 1.0, marks: Vec::new() }
+            last_end: -1e9, spaced: true, recent: VecDeque::new(), sureness: VecDeque::new(), gaps: VecDeque::new(), lengths: VecDeque::new(), out: VecDeque::new(), last_open: -1e9, shown: 0, level: 0.0, n0: 1.0, seen: 0.0, memory: 0.0, passed: 1.0, marks: Vec::new() }
     }
     pub fn set_sensitivity(&mut self, s: f64) { self.tuning.sensitivity = s.clamp(0.0, 10.0); }
     /// Time of the newest frame decoded.
@@ -310,6 +313,8 @@ impl Decoder {
     pub fn expect_spacing(&mut self, gaps: VecDeque<f64>) { self.gaps = gaps; }
     /// Text is being shown as it comes (false once the sender has paused for long enough to be someone else).
     pub fn is_open(&self) -> bool { self.open }
+    /// Nothing finished for 14 units: a pause, or a long letter. A tone that is off frequency by now is someone else.
+    pub fn paused(&self) -> bool { !self.open || self.quiet_for() > 14.0 * self.unit() }
     /// Text is being copied now. Not tied to `open`, which closes within a long character: this would flicker all through an over.
     pub fn copying(&self) -> bool { self.quiet_for() < (20.0 * self.unit()).max(2.0) }
     /// Dot length, measured from the elements of the shown text (or the bank's speed before there is any).
@@ -398,7 +403,9 @@ impl Decoder {
         if !self.open && (all || silent > 7.0 * unit) { self.release(unit); }
         // Nothing but noise followed: forget fragments that never amounted to anything.
         if silent > 14.0 * unit { self.held.clear(); self.evidence = 0.0; }
-        if self.open && now - self.last_end > 14.0 * self.unit() { self.open = false; self.evidence = 0.0; }
+        // (Not while a letter is under way: a zero and the space before it take 26 units.)
+        let idle = resting && newest.unwrap_or(0.0) < self.last_end + 0.5 * unit;
+        if self.open && now - self.last_end > if idle { 14.0 } else { 40.0 } * self.unit() { self.open = false; self.evidence = 0.0; }
         let word = self.word_gap();
         // Only when nothing is under way: the next letter may have begun and not yet be finished.
         if !self.spaced && self.held.is_empty() && resting && newest.unwrap_or(0.0) < self.last_end + 0.5 * unit && now - self.last_end > word + 0.7 * unit { self.spaced = true; self.out.push_back(Item::Space); }
@@ -435,6 +442,9 @@ impl Decoder {
             self.recent.push_back(c.filled); if self.recent.len() > 10 { self.recent.pop_front(); }
             // It has stopped being Morse (another mode came up on the frequency): say no more until it is again.
             if self.recent.len() >= 6 && (median(self.recent.iter()).is_some_and(|f| f > 0.4) || self.wpm() > FASTEST) { self.open = false; self.last_open = -1e9; self.shown = 0; self.evidence = 0.0; self.recent.clear(); return; }
+            // Or it is only guesses now: the station has gone, and this is noise or someone passing.
+            self.sureness.push_back(Some(c.margin)); if self.sureness.len() > 10 { self.sureness.pop_front(); }
+            if self.sureness.len() >= 8 && median(self.sureness.iter()).is_some_and(|m| m < GUESSES) { self.open = false; self.last_open = -1e9; self.shown = 0; self.evidence = 0.0; self.recent.clear(); return; }
             self.show(c, unit); return;
         }
         self.evidence += c.gain;
@@ -459,9 +469,21 @@ impl Decoder {
         let mut units: Vec<f64> = self.held.iter().flat_map(|h| periods(&h.marks)).collect(); units.sort_by(f64::total_cmp);
         if units.len() > 3 && units[units.len() / 2] < 1.2 / FASTEST { return; }
         if sure < least || median(self.held.iter().map(|h| &h.filled)).map_or(least > 0.0, |f| f > most) { return; }
-        if !self.trusted() && self.scraps(unit) { return; }
-        self.open = true; self.recent.clear();
+        if !self.trusted() && (self.scraps(unit) || !self.convincing()) { return; }
+        self.open = true; self.recent.clear(); self.sureness.clear();
         for c in std::mem::take(&mut self.held) { self.recent.push_back(c.filled); self.show(c, unit); }
+    }
+    /// Each letter is clearly better than the next best reading, and together they leave little doubt. Noise and digital
+    /// modes are forced into letters that are near-guesses; a weak station needs a few letters more than a strong one.
+    fn convincing(&self) -> bool {
+        let m: Vec<Option<f64>> = self.held.iter().map(|h| Some(h.margin.clamp(0.0, 12.0))).collect();
+        let (sum, middle) = (m.iter().flatten().sum::<f64>() - 2.0 * (5.0 - self.tuning.sensitivity), median(m.iter()).unwrap_or(0.0));
+        // Gaps as silent as the band itself, letter after letter, are proof enough by themselves.
+        let gaps: Vec<f64> = self.held.iter().filter_map(|h| h.filled).collect();
+        let span = self.held.last().map_or(0.0, |l| l.end) - self.held.first().map_or(0.0, |f| f.start);
+        let marks: usize = self.held.iter().map(|h| h.marks.len()).sum();
+        let silent = gaps.len() >= if span > 3.5 || marks >= 7 { 2 } else { 4 } && gaps.iter().all(|f| *f < 0.1) && gaps.iter().sum::<f64>() < 0.04 * gaps.len() as f64;
+        silent && self.snr_db() > -4.0 || sum >= if middle > 6.3 { 18.0 } else { CONVINCING } && middle >= 3.3
     }
     /// Short letters standing alone (E  T  T  M) are what noise and passing signals make. Words have longer letters, close together.
     fn scraps(&self, unit: f64) -> bool {

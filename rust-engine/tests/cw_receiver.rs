@@ -108,6 +108,13 @@ fn ft8(seed: u64, hz: f64, level: f64, secs: f64) -> Vec<f64> {
     for t in ["TEST TEST", "I AM AT A TEA", "TNX ES 73 TU E E"] { assert_eq!(say(t), t); }
     assert_eq!(say("E T T M CQ DE K0ABC").split_once("CQ").map(|x| x.1), Some(" DE K0ABC"));
 }
+/// A long letter after a word space is not a pause: once a station is being copied, each letter appears as it is finished.
+#[test] fn long_letters_are_not_held_back() {
+    let mut r = Receiver::new(Config::default());
+    let mut e = listen(&mut r, &render(&one(Signal { text: "UR RST 579 579 K0ABC".into(), snr_db: 15.0, ..Default::default() }), 1.0)); r.flush(); e.extend(r.take());
+    assert_eq!(text(&e, 0), "UR RST 579 579 K0ABC");
+    for c in e.iter().filter_map(|e| if let Item::Char(c) = &e.item { Some(c) } else { None }).skip(5) { assert!(c.delay < 1.0, "{:?} came {:.1} s late", c.text, c.delay); }
+}
 #[test] fn a_reply_a_little_off_frequency_is_printed_once() {
     for off in [8.0, 14.0, 20.0] {
         let c = Channel { signals: vec![Signal { text: "CQ CQ DE K8ABC K8ABC K".into(), tone_hz: 600.0, wpm: 22.0, snr_db: 18.0, ..Default::default() },
