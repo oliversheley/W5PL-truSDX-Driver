@@ -7,7 +7,7 @@ check it, and press Transmit. The same tab has a practice room that needs no rad
 
 | | Simulated | Dummy load | On the air |
 |---|---|---|---|
-| Decoding | Yes: benchmarks below | Not yet | Not yet |
+| Decoding | Yes: benchmarks below | Not yet | Yes, through KiwiSDRs, 2027-01-02: see below. Not yet with the (tr)uSDX |
 | Sending CW as a tone in USB | Yes: the real radio worker against the simulated nG radio | **Not yet** | **Not yet** |
 | Stop, time limit, cable pulled, other programs refused | Yes, same way | **Not yet** | No |
 | The transmit path it uses (USB audio, pacing, un-keying) | Yes | Yes, with WSJT-X audio, 2026-12-09 | See the field notes |
@@ -32,7 +32,9 @@ both name it.
   long message does not drift. The tone is phase-continuous with 6 ms raised-cosine edges. Text with no Morse code is
   refused and named, never dropped.
 - `cwdec.rs`: the decoder. It weighs whole dots, dashes and gaps at 14 speeds (5-48 WPM) together and prints text once
-  every surviving reading agrees (a maximum-likelihood search). It prints nothing until the signal is clearly Morse.
+  every surviving reading agrees (a maximum-likelihood search). It prints nothing until the signal is clearly Morse:
+  the gaps between key-downs must be silent, which they never are in FT8, and the first letters must agree on that.
+  So the first text from a new station comes about 1-2 s later than it could; after that there is no extra delay.
 - `cwrx.rs`: finds signals, follows drift, filters, and reads up to 8 others beside the chosen one. It never moves
   from a signal you clicked to a stronger neighbour.
 - `cwtx.rs` and the radio worker in `main.rs`: one message on the air. `cwlab.rs`: the practice room.
@@ -90,21 +92,32 @@ Signal strength is the tone's power while the key is down, over the noise in a 2
 | WPM | +30 to +10 dB | +5 dB | 0 dB | -5 dB | -10 dB |
 |---|---|---|---|---|---|
 | 5 | 0.0 | 0.0 | 3.3 | 3.3 | 3.3 |
-| 10 | 0.0 | 0.0 | 1.1 | 1.1 | 2.8 |
-| 15 | 0.0 | 0.0 | 0.0 | 1.7 | 10.4 |
-| 20 | 0.0 | 0.0 | 0.0 | 0.0 | 17.3 |
-| 25 | 0.0 | 0.0 | 0.0 | 0.0 | 28.8 |
-| 30 | 0.0 | 0.0 | 0.0 | 2.8 | 52.9 |
-| 35 | 0.0 | 0.0 | 0.9 | 6.0 | 91.3 |
-| 40 | 0.0 | 0.0 | 1.1 | 9.6 | 93.0 |
-| 50 | 0.0 | 1.5 | 6.2 | 22.2 | 95.5 |
+| 10 | 0.0 | 0.0 | 1.1 | 1.1 | 2.3 |
+| 15 | 0.0 | 0.0 | 0.0 | 1.3 | 9.8 |
+| 20 | 0.0 | 0.0 | 0.0 | 0.0 | 16.6 |
+| 25 | 0.0 | 0.0 | 0.0 | 0.0 | 27.9 |
+| 30 | 0.0 | 0.0 | 0.0 | 2.8 | 52.5 |
+| 35 | 0.0 | 0.0 | 0.9 | 6.0 | 98.3 |
+| 40 | 0.0 | 0.0 | 1.1 | 9.6 | 96.6 |
+| 50 | 0.0 | 1.5 | 6.0 | 22.4 | 97.9 |
 
-- False characters: 3 in 60 minutes of noise, all in the part with simulated static crashes; none in digital silence.
+- False characters: 2 in 60 minutes of noise; none in digital silence.
 - Three hours of simulated contacts at +10 dB, 12-32 WPM: 0.05% character errors in 14,220 characters, 2.9% of one
   core, memory 18.8 MB after 5 minutes and 19.9 MB at the end, text 0.25 s behind the sound on average.
 - Characters marked doubtful were wrong 14-37% of the time in noise and fading; the others about 2% at worst.
 
 The CPU figures are from a cloud Linux machine, not a Mac. Real signals have problems the simulator does not.
+
+## Off the air
+
+Recorded through KiwiSDRs on 2027-01-02 (UTC), 80, 40 and 20 m, with `--capture`, then run through the receiver with
+`cargo run --release --example cw_replay -- FILE lo=300 hi=1200 others=2`. There is no exact text to count errors
+against, except for the 14.100 MHz beacons, which send known callsigns.
+
+- Letters printed from 180 s of FT8 on 7.074 MHz: 2062 before the silent-gap check, 40 with it.
+- Contacts, a traffic net and CQ calls on 80 and 40 m read as plain text with a wrong or doubtful letter here and there.
+- Beacons KH6RS and LU4AA were read on 14.100 MHz near 0 to -7 dB; one pass of KH6RS at -12 dB had a wrong letter.
+- When two stations a few Hz apart answer each other very quickly, a last letter can still be lost.
 
 ## Limits
 

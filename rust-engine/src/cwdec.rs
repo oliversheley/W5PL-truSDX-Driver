@@ -24,6 +24,10 @@ const STRONG: f64 = 30.0;         // strongest a signal is believed to stand ove
 const REF_FRAMES: usize = 15;     // 30 ms
 const LOOK_BACK: usize = 170;
 const LOOK_AHEAD: usize = 30;
+/// More of the signal than this left in the gaps, and it is not Morse. Off the air: 0.00 for Morse, 0.4 to 0.9 for FT8.
+const FILLED: f64 = 0.25;
+const FASTEST: f64 = 64.0;        // WPM
+const POWER: usize = 16384;       // frames of power kept, 33 s
 
 /// The code tree. Node 0 is the root (no elements yet); the last node collects codes longer than any real one.
 struct Tree { parent: Vec<u8>, dash: Vec<bool>, text: Vec<Option<&'static str>>, code: Vec<String>, child: Vec<[u8; 2]> }
@@ -45,7 +49,12 @@ impl Tree {
         t
     }
 }
+/// Dot lengths by each key-down plus the gap after it, which is 2 or 4 units whatever the keying's rise time.
+fn periods(marks: &[(f64, f64, bool)]) -> Vec<f64> { marks.windows(2).map(|w| (w[1].0 - w[0].0) / if w[0].2 { 4.0 } else { 2.0 }).collect() }
 type C = (f64, f64);
+fn median<'a>(v: impl Iterator<Item = &'a Option<f64>>) -> Option<f64> {
+    let mut v: Vec<f64> = v.filter_map(|x| *x).collect(); v.sort_by(f64::total_cmp); v.get(v.len() / 2).copied()
+}
 fn sq(a: C) -> f64 { a.0 * a.0 + a.1 * a.1 }
 fn sub(a: C, b: C) -> C { (a.0 - b.0, a.1 - b.1) }
 
@@ -60,6 +69,9 @@ pub struct Char {
     pub delay: f64,
     /// Evidence that something was sent at all.
     gain: f64,
+    /// Power left in the gaps before and inside it, over the noise, as a part of the power of its key-downs: near 0 for
+    /// Morse, near 1 for a signal that never stops. None if no gap was long enough to tell.
+    pub filled: Option<f64>,
     marks: Vec<(f64, f64, bool)>,
 }
 /// A search at one speed.
@@ -234,7 +246,7 @@ impl Member {
                             // The leader among other readings that end about here, against this one.
                             let (mut mine, mut other) = (MINUS, MINUS);
                             for x in end.saturating_sub(w)..=(end + w).min(self.t) { for (k, v) in self.top[x % H] { if k as usize == node { mine = mine.max(v); } else { other = other.max(v); } } }
-                            out.push(Char { text: if node == unk { None } else { tree.text[node] }, code, start: self.seconds(t), end: self.seconds(end), margin: mine - other, delay: 0.0, gain: after - self.idle[t % H],
+                            out.push(Char { text: if node == unk { None } else { tree.text[node] }, code, start: self.seconds(t), end: self.seconds(end), margin: mine - other, delay: 0.0, gain: after - self.idle[t % H], filled: None,
                                 marks: marks.iter().map(|m| (self.seconds(m.0), self.seconds(m.1), m.2)).collect() });
                         }
                         state = 0;
@@ -264,14 +276,19 @@ pub enum Item { Char(Char), Space }
 pub struct Decoder {
     tree: Tree, members: Vec<Member>, active: usize, tuning: Tuning,
     frames: u64,
+    power: VecDeque<f64>,               // running total of power, per frame, for looking into the gaps
     ahead: VecDeque<C>, window: VecDeque<C>, total: C, peaks: VecDeque<(u64, f64)>,
+    barrier: f64,                       // the receiver was stopped here: nothing before it is read again
     done_to: f64,                       // everything before this time has been shown or dropped
     held: Vec<Char>,                    // characters waiting for enough evidence
     evidence: f64, open: bool, last_end: f64, spaced: bool,
+    recent: VecDeque<Option<f64>>,      // `filled` of the last characters shown
     gaps: VecDeque<f64>, lengths: VecDeque<f64>,
     out: VecDeque<Item>,
-    last_open: f64,
+    last_open: f64, shown: u32,
     level: f64, n0: f64, seen: f64, memory: f64,
+    /// Part of the noise that gets through the filter ahead of the decoder.
+    pub passed: f64,
     /// Key-down times of shown text, for the frequency tracker: start, end, dash.
     pub marks: Vec<(f64, f64, bool)>,
 }
@@ -280,8 +297,8 @@ impl Decoder {
         let tree = Tree::new(); let nodes = tree.parent.len() + 1;
         let members: Vec<Member> = match tuning.wpm { Some(w) => vec![Member::new(w.clamp(4.0, 60.0), nodes)], None => SPEEDS.iter().map(|w| Member::new(*w, nodes)).collect() };
         let active = members.len() / 2;
-        Self { tree, members, active, tuning, frames: 0, ahead: VecDeque::new(), window: VecDeque::new(), total: (0.0, 0.0), peaks: VecDeque::new(), done_to: 0.0, held: Vec::new(), evidence: 0.0, open: false,
-            last_end: -1e9, spaced: true, gaps: VecDeque::new(), lengths: VecDeque::new(), out: VecDeque::new(), last_open: -1e9, level: 0.0, n0: 1.0, seen: 0.0, memory: 0.0, marks: Vec::new() }
+        Self { tree, members, active, tuning, frames: 0, power: VecDeque::new(), ahead: VecDeque::new(), window: VecDeque::new(), total: (0.0, 0.0), peaks: VecDeque::new(), barrier: 0.0, done_to: 0.0, held: Vec::new(), evidence: 0.0, open: false,
+            last_end: -1e9, spaced: true, recent: VecDeque::new(), gaps: VecDeque::new(), lengths: VecDeque::new(), out: VecDeque::new(), last_open: -1e9, shown: 0, level: 0.0, n0: 1.0, seen: 0.0, memory: 0.0, passed: 1.0, marks: Vec::new() }
     }
     pub fn set_sensitivity(&mut self, s: f64) { self.tuning.sensitivity = s.clamp(0.0, 10.0); }
     /// Time of the newest frame decoded.
@@ -310,6 +327,7 @@ impl Decoder {
     pub fn push(&mut self, x: C, n0: f64) {
         self.frames += 1;
         self.n0 = n0;
+        self.power.push_back(self.power.back().copied().unwrap_or(0.0) + sq(x)); if self.power.len() > POWER { self.power.pop_front(); }
         // Signal level: the strongest 30 ms from 0.35 s before the frame being decoded to 0.06 s after it. Short enough to
         // follow fading; the look-ahead means the start of a key-down is judged at the level it is about to reach.
         self.window.push_back(x); self.total.0 += x.0; self.total.1 += x.1;
@@ -343,7 +361,7 @@ impl Decoder {
         for (i, m) in self.members.iter().enumerate() { let v = m.recent(span); if v > best.1 { best = (i, v); } }
         if best.0 != self.active && !self.open {
             // Nothing has been shown yet: read it all again at the new speed.
-            self.held.clear(); self.evidence = 0.0; self.done_to = self.last_end.max(0.0) + 0.3 * self.members[best.0].unit_s;
+            self.held.clear(); self.evidence = 0.0; self.done_to = (self.last_end.max(0.0) + 0.3 * self.members[best.0].unit_s).max(self.barrier);
         }
         self.active = best.0;
     }
@@ -374,33 +392,86 @@ impl Decoder {
             self.done_to = c.end + 0.3 * unit;
             self.accept(c, unit);
         }
+        // A short over is complete once silence follows it, or the receiver stops.
+        // (A long character takes longer than that to send, and is not silence.)
+        let silent = self.held.last().map_or(0.0, |l| if resting && newest.unwrap_or(0.0) < l.end + 0.5 * unit { now - l.end } else { 0.0 });
+        if !self.open && (all || silent > 7.0 * unit) { self.release(unit); }
         // Nothing but noise followed: forget fragments that never amounted to anything.
-        if let Some(l) = self.held.last() { if now - l.end > 14.0 * unit { self.held.clear(); self.evidence = 0.0; } }
+        if silent > 14.0 * unit { self.held.clear(); self.evidence = 0.0; }
         if self.open && now - self.last_end > 14.0 * self.unit() { self.open = false; self.evidence = 0.0; }
         let word = self.word_gap();
         // Only when nothing is under way: the next letter may have begun and not yet be finished.
-        if !self.spaced && resting && newest.unwrap_or(0.0) < self.last_end + 0.5 * unit && now - self.last_end > word + 0.7 * unit { self.spaced = true; self.out.push_back(Item::Space); }
+        if !self.spaced && self.held.is_empty() && resting && newest.unwrap_or(0.0) < self.last_end + 0.5 * unit && now - self.last_end > word + 0.7 * unit { self.spaced = true; self.out.push_back(Item::Space); }
     }
+    /// Letters are waiting to be confirmed.
+    pub fn waiting(&self) -> bool { !self.held.is_empty() && self.evidence > self.gate() }
+    /// Several characters of this station were shown, the last not long ago.
+    fn trusted(&self) -> bool { self.shown >= 6 && self.now() - self.last_open < 20.0 }
     /// Evidence needed before text is shown: less when this signal was being copied a moment ago.
-    fn gate(&self) -> f64 { (if self.now() - self.last_open < 20.0 { 13.0 } else { 20.0 }) + (5.0 - self.tuning.sensitivity) * 2.0 }
-    fn accept(&mut self, c: Char, unit: f64) {
+    fn gate(&self) -> f64 { (if self.trusted() { 13.0 } else { 20.0 }) + (5.0 - self.tuning.sensitivity) * 2.0 }
+    /// Mean power per frame between two times, leaving out `trim` seconds at each end.
+    fn mean_power(&self, a: f64, b: f64, trim: f64) -> Option<(f64, f64)> {
+        let first = self.frames + 1 - self.power.len() as u64;
+        let (a, b) = (((a + trim) / FRAME_S).ceil() as u64, ((b - trim) / FRAME_S).floor() as u64);
+        if b < a + 2 || a < first + 1 || b > self.frames { return None; }
+        Some(((self.power[(b - first) as usize] - self.power[(a - first) as usize]), (b - a) as f64))
+    }
+    /// How much of the signal is still there in the gaps of a character (see `Char::filled`).
+    fn filled(&self, c: &Char, before: f64) -> Option<f64> {
+        let sum = |v: Vec<(f64, f64)>| v.into_iter().fold((0.0, 0.0), |s: (f64, f64), x| (s.0 + x.0, s.1 + x.1));
+        let unit = self.members[self.active].unit_s; let trim = (0.3 * unit).clamp(0.006, 0.02);
+        let on = sum(c.marks.iter().filter_map(|m| self.mean_power(m.0, m.1, trim)).collect());
+        let mut gaps: Vec<(f64, f64)> = c.marks.windows(2).map(|w| (w[0].1, w[1].0)).collect();
+        gaps.push((before.max(c.start - 3.0 * unit), c.start));
+        let off = sum(gaps.into_iter().filter_map(|g| self.mean_power(g.0, g.1, trim)).collect());
+        if on.1 == 0.0 || off.1 == 0.0 { return None; }
+        let noise = self.n0 * self.passed;
+        Some((off.0 / off.1 - noise) / (on.0 / on.1 - noise).max(0.1 * noise))
+    }
+    fn accept(&mut self, mut c: Char, unit: f64) {
+        let before = self.held.last().map_or(self.last_end, |h| h.end);
+        c.filled = self.filled(&c, before);
+        if self.open {
+            self.recent.push_back(c.filled); if self.recent.len() > 10 { self.recent.pop_front(); }
+            // It has stopped being Morse (another mode came up on the frequency): say no more until it is again.
+            if self.recent.len() >= 6 && (median(self.recent.iter()).is_some_and(|f| f > 0.4) || self.wpm() > FASTEST) { self.open = false; self.last_open = -1e9; self.shown = 0; self.evidence = 0.0; self.recent.clear(); return; }
+            self.show(c, unit); return;
+        }
         self.evidence += c.gain;
         self.held.push(c);
-        if !self.open && self.evidence < self.gate() { return; }
-        self.open = true;
-        for c in std::mem::take(&mut self.held) { self.show(c, unit); }
+        // Text cannot begin with something that is not silent between its key-downs.
+        while self.held.first().is_some_and(|h| h.filled.is_some_and(|f| f > FILLED)) || self.held.len() > 24 { self.evidence -= self.held.remove(0).gain; }
+        // Digital modes and voices now and then look right for a letter, so a first few must agree.
+        let known = self.held.iter().filter(|h| h.filled.is_some()).count();
+        // At slow speeds four letters take ten seconds; two that last that long say as much.
+        let span = self.held.last().map_or(0.0, |l| l.end) - self.held.first().map_or(0.0, |f| f.start);
+        if known >= if self.trusted() { 1 } else if span > 3.5 { 2 } else { 4 } { self.release(unit); }
+    }
+    /// Show what is held if there is enough of it and it looks like Morse.
+    fn release(&mut self, unit: f64) {
+        if self.held.is_empty() || self.evidence < self.gate() { return; }
+        let known = self.held.iter().filter(|h| h.filled.is_some()).count();
+        let sure = self.held.iter().filter(|h| h.text.is_some() && h.margin >= 2.0).count() as f64 / self.held.len() as f64;
+        // From a station being copied a moment ago almost anything is believed; out of nowhere, a word or two must be
+        // perfect, and one letter is no word.
+        let (most, least) = if self.trusted() { (FILLED, 0.0) } else if known < 4 { if self.held.len() < 2 || self.evidence < 1.5 * self.gate() { return; } (0.12, 0.99) } else { (FILLED, 0.6) };
+        // Nobody sends this fast: the edges of a stronger signal's keying do.
+        let mut units: Vec<f64> = self.held.iter().flat_map(|h| periods(&h.marks)).collect(); units.sort_by(f64::total_cmp);
+        if units.len() > 3 && units[units.len() / 2] < 1.2 / FASTEST { return; }
+        if sure < least || median(self.held.iter().map(|h| &h.filled)).map_or(least > 0.0, |f| f > most) { return; }
+        self.open = true; self.recent.clear();
+        for c in std::mem::take(&mut self.held) { self.recent.push_back(c.filled); self.show(c, unit); }
     }
     fn show(&mut self, mut c: Char, unit: f64) {
         c.delay = self.frames as f64 * FRAME_S - c.end;
         let gap = c.start - self.last_end;
         if !self.spaced && gap > self.word_gap() { self.out.push_back(Item::Space); }
         if gap < 25.0 * unit && gap > 0.0 { self.gaps.push_back(gap); if self.gaps.len() > 12 { self.gaps.pop_front(); } }
-        // A key-down plus the gap after it is 2 or 4 units, whatever the keying's rise time.
-        for w in c.marks.windows(2) { self.lengths.push_back((w[1].0 - w[0].0) / if w[0].2 { 4.0 } else { 2.0 }); }
+        self.lengths.extend(periods(&c.marks));
         if c.marks.len() == 1 { let m = c.marks[0]; self.lengths.push_back((m.1 - m.0) / if m.2 { 3.0 } else { 1.0 }); }
         while self.lengths.len() > 40 { self.lengths.pop_front(); }
         self.marks.extend(c.marks.iter().copied()); if self.marks.len() > 64 { let n = self.marks.len() - 64; self.marks.drain(..n); }
-        self.last_end = c.end; self.last_open = c.end; self.spaced = false;
+        self.last_end = c.end; self.last_open = c.end; self.shown += 1; self.spaced = false;
         self.out.push_back(Item::Char(c));
     }
     /// Shortest gap taken as a word space. It follows the sender's own letter spacing, so Farnsworth sending is not
@@ -415,5 +486,7 @@ impl Decoder {
         let n = (8.0 * self.unit() / FRAME_S) as usize + LOOK_AHEAD;
         for _ in 0..n { self.push((0.0, 0.0), self.n0); }
         self.commit(true);
+        // What comes after the break is another over: nothing unproven may be carried into it.
+        self.held.clear(); self.evidence = 0.0; self.barrier = self.now(); self.done_to = self.barrier;
     }
 }

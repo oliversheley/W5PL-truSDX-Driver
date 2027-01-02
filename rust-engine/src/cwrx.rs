@@ -80,12 +80,21 @@ struct Channel {
     // Filtered frames and the tuning they were made with, for measuring the signal's true pitch.
     past: VecDeque<(f64, f64, f64)>, first: u64, pitch: VecDeque<(f64, f64)>,
     started: f64,
+    /// When its decoder began, and up to when its text has been shown, in the receiver's time.
+    origin: f64, told: f64,
+    /// When this decoder was made. Making one means reading seconds of audio again, so it must not happen all the time.
+    made: f64,
 }
 const PAST: usize = 4096;       // 8 s of frames
 impl Channel {
     fn new(hz: f64, bandwidth: f64, track: bool, tuning: Tuning) -> Self {
-        Self { hz, phase: 0.0, track, stage: [(0.0, 0.0); 2], n: 0, taps: lowpass(bandwidth), line: VecDeque::new(), dec: Decoder::new(tuning), n0: QUANT, past: VecDeque::new(), first: 0, pitch: VecDeque::new(), started: 0.0 }
+        let taps = lowpass(bandwidth); let mut dec = Decoder::new(tuning); dec.passed = taps.iter().map(|t| t * t).sum();
+        Self { hz, phase: 0.0, track, stage: [(0.0, 0.0); 2], n: 0, taps, line: VecDeque::new(), dec, n0: QUANT, past: VecDeque::new(), first: 0, pitch: VecDeque::new(), started: 0.0, origin: 0.0, told: -1e9, made: 0.0 }
     }
+    /// Up to when its text has been shown: a new decoder for the same signal must not read that again.
+    fn told(&self) -> f64 { self.told.max(self.origin + self.dec.now() - self.dec.quiet_for()) }
+    /// Seconds since its text last grew, whichever decoder read it.
+    fn quiet(&self, now: f64) -> f64 { now - self.told() }
     fn delay(&self) -> f64 { self.taps.len() as f64 / 2.0 }
     fn push(&mut self, x: f64) {
         let (s, c) = self.phase.sin_cos();
@@ -172,13 +181,13 @@ impl View { /** Something has been copied from it, so its speed is a measurement
 pub struct Receiver {
     cfg: Config, finder: Finder, hist: VecDeque<f32>, main: Option<Channel>, others: Vec<(u32, Channel)>, next_id: u32,
     block: (f64, usize), levels: VecDeque<f64>, last_blocks: (f64, f64), held: VecDeque<f64>, limit: f64,
-    peaks: Vec<Peak>, samples: u64, out: Vec<Event>,
+    peaks: Vec<Peak>, tried: Vec<(f64, f64)>, samples: u64, out: Vec<Event>,
     /// Samples clipped by the noise blanker.
     pub blanked: u64,
 }
 impl Receiver {
     pub fn new(cfg: Config) -> Self {
-        let mut r = Self { cfg, finder: Finder::new(), hist: VecDeque::with_capacity(HISTORY), main: None, others: Vec::new(), next_id: 1, block: (0.0, 0), levels: VecDeque::new(), last_blocks: (0.0, 0.0), held: VecDeque::new(), limit: f64::MAX, peaks: Vec::new(), samples: 0, out: Vec::new(), blanked: 0 };
+        let mut r = Self { cfg, finder: Finder::new(), hist: VecDeque::with_capacity(HISTORY), main: None, others: Vec::new(), next_id: 1, block: (0.0, 0), levels: VecDeque::new(), last_blocks: (0.0, 0.0), held: VecDeque::new(), limit: f64::MAX, peaks: Vec::new(), tried: Vec::new(), samples: 0, out: Vec::new(), blanked: 0 };
         if let Some(hz) = cfg.tone { r.tune(hz, 0.0); }
         r
     }
@@ -204,16 +213,17 @@ impl Receiver {
         let c = self.open(hz, back, self.cfg.track);
         self.main = Some(c);
     }
-    fn open(&self, hz: f64, back: f64, track: bool) -> Channel { let mut c = self.make(hz, track); self.catch_up(&mut c, back); c }
+    fn open(&self, hz: f64, back: f64, track: bool) -> Channel { let mut c = self.make(hz, track); if let Some(m) = self.main.as_ref().filter(|m| (m.hz - hz).abs() < 30.0) { c.told = m.told(); } self.catch_up(&mut c, back); c }
     fn make(&self, hz: f64, track: bool) -> Channel {
         let mut c = Channel::new(hz, self.cfg.bandwidth, track, self.tuning());
         c.n0 = if self.finder.rows.is_empty() { 0.01 } else { self.finder.noise(hz) };
-        c.started = self.now();
+        c.started = self.now(); c.origin = self.now(); c.made = self.now();
         c
     }
     /// Read the last `back` seconds already received.
     fn catch_up(&self, c: &mut Channel, back: f64) {
-        let n = ((back * RATE) as usize).min(self.hist.len());
+        let n = ((back.min(self.now() - c.told).max(0.0) * RATE) as usize).min(self.hist.len());
+        c.origin = self.now() - n as f64 / RATE;
         for i in self.hist.len() - n..self.hist.len() { c.push(f64::from(self.hist[i])); }
     }
     /// Forget everything about the current signal and start again.
@@ -263,16 +273,20 @@ impl Receiver {
         if self.cfg.track { if let Some((hz, quiet)) = self.main.as_ref().filter(|m| !m.dec.is_open()).and_then(|m| m.offset().filter(|o| o.abs() > 3.5 && o.abs() < 30.0 && self.cfg.tone.is_none_or(|t| (m.hz + o - t).abs() < 45.0)).map(|o| (m.hz + o, m.dec.quiet_for()))) {
             let since = self.main.as_ref().map_or(now, |m| m.started);
             let spacing = self.main.as_ref().map(|m| m.dec.spacing()).unwrap_or_default();
-            let mut c = self.make(hz, true); c.dec.expect_spacing(spacing); self.catch_up(&mut c, (quiet - 0.15).clamp(0.3, 4.0)); c.started = since; self.main = Some(c);
+            let mut c = self.make(hz, true); c.dec.expect_spacing(spacing); c.told = self.finish(); self.catch_up(&mut c, (quiet - 0.15).clamp(0.3, 4.0)); c.started = since; self.main = Some(c);
         } }
         if self.cfg.tone.is_none() {
             // Keep a signal while it is being copied and for a while after, however strong its neighbours are.
             // Until something has been copied the tuning is only a guess, and is improved as the signal becomes clearer.
-            let guess = self.main.as_ref().filter(|m| m.dec.quiet_for() > 1e6).map(|m| m.hz);
+            let guess = self.main.as_ref().filter(|m| m.quiet(now) > 1e6 && !(m.dec.waiting() && now - m.started < 15.0) && now - m.made > match now - m.started { t if t < 2.0 => 0.5, t if t < 8.0 => 2.0, _ => 8.0 }).map(|m| m.hz);
             if let Some(hz) = guess { if let Some(p) = self.peaks.iter().find(|p| (p.hz - hz).abs() < 20.0 && (p.hz - hz).abs() > 2.5).copied() { let since = self.main.as_ref().map_or(now, |m| m.started); self.main = Some(self.open(p.hz, 4.0, self.cfg.track)); if let Some(m) = self.main.as_mut() { m.started = since; } } }
-            let busy = self.main.as_ref().is_some_and(|m| m.dec.quiet_for() < 10.0 || (now - m.started < 6.0 && self.peaks.iter().any(|p| (p.hz - m.hz).abs() < 20.0)));
-            if !busy {
-                let pick = self.peaks.iter().find(|p| p.keyed).or(self.peaks.first()).copied();
+            let busy = self.main.as_ref().is_some_and(|m| m.quiet(now) < 10.0 || (m.dec.waiting() && now - m.started < 15.0) || (now - m.started < 6.0 && self.peaks.iter().any(|p| (p.hz - m.hz).abs() < 20.0)));
+            if !busy && self.main.as_ref().is_none_or(|m| now - m.made > 1.0) {
+                // Listened to for a while without a word: it may be another mode, so let the others have a turn.
+                self.tried.retain(|t| now - t.1 < 40.0);
+                if let Some(m) = self.main.as_ref().filter(|m| now - m.started > 7.0 && m.quiet(now) > 10.0) { let hz = m.hz; self.tried.retain(|t| (t.0 - hz).abs() > 20.0); self.tried.push((hz, now)); }
+                let fresh = |p: &&Peak| self.tried.iter().all(|t| (t.0 - p.hz).abs() > 20.0);
+                let pick = self.peaks.iter().filter(|p| p.keyed && !self.click(p)).find(fresh).or(self.peaks.iter().find(|p| p.keyed)).or(self.peaks.first()).copied();
                 if let Some(p) = pick { if self.main.as_ref().is_none_or(|m| (m.hz - p.hz).abs() > 20.0) { self.main = Some(self.open(p.hz, 4.0, self.cfg.track)); } }
             }
         }
@@ -280,25 +294,42 @@ impl Receiver {
             let main = self.main.as_ref().map(|m| m.hz);
             // Let go of stations that have stopped, drifted onto another, or were never CW.
             self.others.retain(|(_, c)| c.dec.quiet_for() < 30.0 || now - c.started < 8.0);
+            let clicks: Vec<f64> = self.peaks.iter().filter(|p| self.click(p)).map(|p| p.hz).collect();
+            self.others.retain(|(_, c)| !clicks.iter().any(|hz| (hz - c.hz).abs() < 12.0));
             self.others.retain(|(_, c)| main.is_none_or(|m| (m - c.hz).abs() > 30.0));
             let mut i = 0; while i < self.others.len() { let hz = self.others[i].1.hz; if self.others[..i].iter().any(|(_, c)| (c.hz - hz).abs() < 25.0) { self.others.remove(i); } else { i += 1; } }
             // At most one new decoder per survey, so the work is spread out and the main signal is never held up.
-            if self.others.len() < self.cfg.others.min(MAX_OTHERS) {
+            if self.others.len() < self.cfg.others.min(MAX_OTHERS) && self.others.last().is_none_or(|(_, c)| now - c.made > 0.5) {
                 let free = |hz: f64| main.is_none_or(|m| (m - hz).abs() > 40.0) && self.others.iter().all(|(_, c)| (c.hz - hz).abs() > 40.0);
-                if let Some(p) = self.peaks.iter().find(|p| p.keyed && p.ratio > 4.0 && free(p.hz)).copied() {
+                if let Some(p) = self.peaks.iter().find(|p| p.keyed && p.ratio > 4.0 && free(p.hz) && !self.click(p)).copied() {
                     let id = self.next_id; self.next_id += 1;
                     let c = self.open(p.hz, 2.0, true); self.others.push((id, c));
                 }
             }
         }
     }
+    /// Print the last letter of the station being left, which may still be waiting for the gap after it, but nothing of
+    /// the one that has just begun. Returns up to when its text has been shown.
+    fn finish(&mut self) -> f64 {
+        self.collect();
+        let Some(m) = self.main.as_mut() else { return -1e9 };
+        let (mut told, now) = (m.told(), m.dec.now());
+        m.dec.flush();
+        while let Some(item) = m.dec.next() {
+            if let Item::Char(c) = &item { if c.end > now - 0.1 { break; } told = m.origin + c.end; }
+            self.out.push(Event { id: 0, item });
+        }
+        told
+    }
+    /// The key clicks of a much stronger signal close by, rather than a station.
+    fn click(&self, p: &Peak) -> bool { self.peaks.iter().any(|q| (q.hz - p.hz).abs() < 120.0 && q.ratio > 30.0 * p.ratio) }
     fn collect(&mut self) {
         if let Some(m) = self.main.as_mut() { let wait = m.delay() * FRAME_S + HOLD as f64 / RATE; while let Some(mut item) = m.dec.next() { if let Item::Char(c) = &mut item { c.delay += wait; } self.out.push(Event { id: 0, item }); } }
         for (id, c) in &mut self.others { while let Some(item) = c.dec.next() { self.out.push(Event { id: *id, item }); } }
     }
     pub fn take(&mut self) -> Vec<Event> { std::mem::take(&mut self.out) }
     fn view(&self, id: u32, c: &Channel) -> View {
-        View { id, hz: c.hz, wpm: c.dec.wpm(), snr_db: c.dec.snr_db(), copying: c.dec.copying(), present: self.peaks.iter().any(|p| (p.hz - c.hz).abs() < 15.0), quiet_s: c.dec.quiet_for() }
+        View { id, hz: c.hz, wpm: c.dec.wpm(), snr_db: c.dec.snr_db(), copying: c.dec.copying(), present: self.peaks.iter().any(|p| (p.hz - c.hz).abs() < 15.0), quiet_s: c.quiet(self.now()).max(0.0) }
     }
     /// The selected signal, if there is one.
     pub fn selected(&self) -> Option<View> { self.main.as_ref().map(|m| self.view(0, m)) }

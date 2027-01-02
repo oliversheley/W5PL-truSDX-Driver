@@ -11,7 +11,7 @@ struct CwTab: View {
             CwStatus(e: e, c: c)
             HStack(alignment: .top, spacing: 12) {
                 VStack(spacing: 10) {
-                    CwWaterfall(c: c, fall: c.fall, dial: c.source == .radio ? e.status?.radioDialHz : nil).frame(height: 232)
+                    CwWaterfall(c: c, fall: c.fall, dial: c.source == .radio ? e.status?.radioDialHz : nil, e: e).frame(height: 232)
                     CwConversation(c: c)
                     CwComposer(e: e, c: c)
                 }
@@ -108,10 +108,22 @@ struct CwWaterfall: View {
     @Bindable var c: CwDesk
     var fall: CwFall
     let dial: UInt64?
+    let e: Engine
+    /// The digital mode that lives on this frequency, and where Morse is on the same band.
+    var digital: (mode: String, hz: Int)? {
+        guard c.source == .radio, e.running, let hz = dial.map({ Int($0) }), let band = Band.of(UInt64(hz))?.name,
+              let b = CwDesk.meeting.first(where: { $0.0.replacingOccurrences(of: " ", with: "") == band }),
+              let mode = Modes.plans.first(where: { m in Modes.dials[m]?[band].map { abs(Int($0) - hz) < 1200 } ?? false }) else { return nil }
+        return (mode, b.1)
+    }
     var body: some View {
         Panel(title: "", content: {
             HStack(spacing: 8) {
-                Text("Click a signal to read it").font(.system(size: 13, weight: .semibold))
+                if let d = digital {
+                    Label("\(d.mode) frequency: no Morse here", systemImage: "exclamationmark.triangle.fill").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.amber).lineLimit(1).fixedSize()
+                    Button("Go to \(String(format: "%.3f", Double(d.hz) / 1e6))") { e.tune(UInt64(Double(d.hz) - c.ownTone)) }.disabled(!e.running || c.busy || e.tuner.active)
+                        .help("Tunes to the usual Morse frequency on this band")
+                } else { Text("Click a signal to read it").font(.system(size: 13, weight: .semibold)) }
                 if let t = c.selectedTone { Text(String(format: "chosen: %.0f Hz", t)).font(.system(size: 11.5)).foregroundStyle(Theme.text2) }
                 Spacer(minLength: 4)
                 TextField("Hz", text: $c.toneEntry).textFieldStyle(.roundedBorder).frame(width: 58).onSubmit { c.applyToneEntry() }.accessibilityLabel("Audio frequency in hertz")

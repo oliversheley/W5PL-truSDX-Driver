@@ -80,3 +80,44 @@ fn clean(wpm: f64) {
     let c = Channel { signals: vec![Signal { text: "CQ DE K0ABC K0ABC K".into(), wpm: 13.0, ..Default::default() }, Signal { text: "K0ABC DE W1XYZ W1XYZ UR 599 599 BK".into(), wpm: 28.0, start_s: 23.0, tone_hz: 610.0, ..Default::default() }], ..Default::default() };
     assert_eq!(copy(Config::default(), &c).0, "CQ DE K0ABC K0ABC K K0ABC DE W1XYZ W1XYZ UR 599 599 BK");
 }
+
+/// Eight tones 6.25 Hz apart, one every 0.16 s without a break, for 12.64 s of every 15: an FT8 signal.
+fn ft8(seed: u64, hz: f64, level: f64, secs: f64) -> Vec<f64> {
+    let (mut x, mut phase, mut tone) = (seed, 0.0f64, 0.0);
+    (0..(secs * RATE) as usize).map(|i| {
+        let t = i as f64 / RATE;
+        if i % 1250 == 0 { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); tone = (x >> 61) as f64 * 6.25; }
+        phase += std::f64::consts::TAU * (hz + tone) / RATE;
+        if t % 15.0 < 12.64 { level * phase.sin() } else { 0.0 }
+    }).collect()
+}
+#[test] fn ft8_is_not_text() {
+    let noise = render(&Channel { signals: vec![], ..Default::default() }, 30.0);
+    for seed in 1..3u64 {
+        let (a, b) = (ft8(seed, 480.0 + 90.0 * seed as f64, 0.12, 30.0), ft8(seed + 9, 900.0 + 31.0 * seed as f64, 0.05, 30.0));
+        let audio: Vec<u8> = noise.iter().zip(a.iter().zip(&b)).map(|(n, (a, b))| (f64::from(*n) + 128.0 * (a + b)).round().clamp(0.0, 255.0) as u8).collect();
+        let mut r = Receiver::new(Config { others: 2, ..Default::default() }); let ev = listen(&mut r, &audio);
+        let n = ev.iter().filter(|e| matches!(e.item, Item::Char(_))).count();
+        assert!(n <= 6, "seed {seed}: {n} characters from FT8: {} / {} / {}", text(&ev, 0), text(&ev, 1), text(&ev, 2));
+    }
+}
+#[test] fn a_reply_a_little_off_frequency_is_printed_once() {
+    for off in [8.0, 14.0, 20.0] {
+        let c = Channel { signals: vec![Signal { text: "CQ CQ DE K8ABC K8ABC K".into(), tone_hz: 600.0, wpm: 22.0, snr_db: 18.0, ..Default::default() },
+            Signal { text: "K9XYZ K9XYZ".into(), tone_hz: 600.0 + off, wpm: 26.0, snr_db: 15.0, start_s: 20.0, ..Default::default() }], ..Default::default() };
+        let (t, _) = copy(Config::default(), &c);
+        assert_eq!(t.matches("9XYZ").count(), 2, "{off} Hz: {t}"); assert_eq!(t.matches("K8ABC").count(), 2, "{off} Hz: {t}");
+    }
+}
+/// Two stations 15 Hz apart, the second starting as soon as the first stops: the first one's last letter is not lost.
+#[test] fn a_quick_reply_does_not_cut_the_last_letter() {
+    let mut got = String::new();
+    for (i, wait) in [0.25, 0.4, 0.6, 0.9].into_iter().enumerate() {
+        let a = Signal { text: "CQ DE K9UIY K9UIY".into(), tone_hz: 615.0, wpm: 25.0, snr_db: 18.0, ..Default::default() };
+        let end = render(&one(a.clone()), 0.0).len() as f64 / RATE;
+        let b = Signal { text: "K9UIY DE K8ED K8ED".into(), tone_hz: 600.0, wpm: 22.0, snr_db: 18.0, start_s: end + wait, ..Default::default() };
+        let (t, _) = copy(Config::default(), &Channel { signals: vec![a, b], seed: 40 + i as u64, ..Default::default() });
+        got += &format!("{wait} s: {t}\n");
+    }
+    assert_eq!(got.matches("K9UIY").count(), 12, "\n{got}"); assert!(got.matches("K8ED").count() == 8, "\n{got}");
+}
