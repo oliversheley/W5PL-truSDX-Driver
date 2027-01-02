@@ -97,7 +97,7 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
     /// down...), the callsign we identify as, and the dial to resume on across a reconnect or switch.
     /// The Kiwi's wide waterfall for the Tuner (asked for with the WF command; rows go to the app).
     kiwi_wf:Arc<Mutex<kiwi::WfState>>,
-    kiwi_next:Option<KiwiConfig>, kiwi_now:Option<String>, kiwi_error:Option<String>, kiwi_ident:String, resume_hz:Option<u64>,
+    kiwi_next:Option<KiwiConfig>, kiwi_now:Option<String>, kiwi_error:Option<String>, kiwi_ended:bool, kiwi_ident:String, resume_hz:Option<u64>,
     /// Packet modem (KISS TNC): the demodulator, frames heard for KISS clients, frames from clients to send, the
     /// TNC parameters they set, and counts.
     packet:Option<packet::Demod>, kiss_out:Vec<Vec<u8>>, kiss_tx:VecDeque<Vec<u8>>, kiss:KissParams, kiss_clients:u32, packet_tx:u64, packet_dropped:u64,
@@ -134,7 +134,7 @@ struct Rx { tx:TxShared, queue:AudioQueue, last:Option<Instant>, samples:u64, ma
 impl Rx {
     #[cfg_attr(not(test),allow(dead_code))]
     fn new()->Self { Self::with_tx(None,Duration::from_secs(150)) }
-    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,cw:None,cwm:None,cwm_out:Vec::new(),no_fw_check:false,kiwi_wf:Arc::new(Mutex::new(kiwi::WfState::default())),kiwi_next:None,kiwi_now:None,kiwi_error:None,kiwi_ident:String::new(),resume_hz:None,packet:None,kiss_out:Vec::new(),kiss_tx:VecDeque::new(),kiss:KissParams::default(),kiss_clients:0,packet_tx:0,packet_dropped:0,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
+    fn with_tx(policy:Option<TxPolicy>,max_tx:Duration)->Self { Self {tx:TxShared::new(policy,max_tx),queue:AudioQueue::new(MAX_QUEUE),last:None,samples:0,malformed:0,connected:false,streaming:false,idle_samples:0,primed:false,epoch:0,source_epoch:0,rate_start:None,rate_samples:0,resample_clips:0,rate_ppm:0,queue_error:0.0,frames:0,radio_hz:None,tune:None,dial_at:None,analyzer:Analyzer::new(SPECTRUM_EVERY),spectrum:None,level:0.0,monitor:None,cw:None,cwm:None,cwm_out:Vec::new(),no_fw_check:false,kiwi_wf:Arc::new(Mutex::new(kiwi::WfState::default())),kiwi_next:None,kiwi_now:None,kiwi_error:None,kiwi_ended:false,kiwi_ident:String::new(),resume_hz:None,packet:None,kiss_out:Vec::new(),kiss_tx:VecDeque::new(),kiss:KissParams::default(),kiss_clients:0,packet_tx:0,packet_dropped:0,reconnects:0,reconnecting:false,tci_loops:0,tci_text:0,tci_binary:0,
         cat_out:Vec::new(),radio_mode:None,mode_unconfirmed:false,tuner:false,mode_touched:false,rate_restart:false,rx_restarts:0,firmware:Firmware::Unknown,radio_up:None,tune_target:None,drift:DriftTracker::new(),port_name:None,driver_warning:None,volume:None,agc:None,rigctl_clients:0,fa_pending:0,fw_samples:0,fw_secs:0.0,port_serial:None,trust_ng:None,fw_trusted:false} }
     fn set_streaming(&mut self, active:bool) {
         self.streaming=active; self.epoch=self.epoch.wrapping_add(1); self.primed=false; self.queue.clear(); self.frames=0;
@@ -1199,8 +1199,8 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         "\"firmware\":{},\"firmware_tx_block\":{},\"rx_restarts\":{},\"radio_up_s\":{},\"warming_up\":{},\"drift_hz_min\":{},\"drift_n\":{},",
         "\"tx_pitch_hz\":{},\"tx_pitch_max_hz\":{},\"tx_clip_pct\":{},\"tx_warnings\":{},\"radio_refused\":{},",
         "\"port\":{},\"driver_warning\":{},\"volume\":{},\"agc\":{},\"rigctld_port\":{},\"rigctld_clients\":{},",
-        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{},\"phone\":{},\"phone_keyed\":{},\"phone_block\":{},\"port_serial\":{},\"fw_trusted\":{},\"data_link\":{},\"data_keyed\":{},\"kiwi_error\":{},\"kiss_port\":{},\"kiss_clients\":{},\"packet_rx\":{},\"packet_tx\":{},\"packet_dropped\":{},\"packet_busy\":{},\"wf_error\":{}}}"),
-        uptime.as_secs_f64(),m.simulate,json_opt(rx.kiwi_now.clone().or_else(||if rx.kiwi_error.is_some() {None} else {m.kiwi.clone()}).as_deref().map(json_str)),m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
+        "\"radio_mode\":{},\"mode_unconfirmed\":{},\"tuner\":{},\"phone\":{},\"phone_keyed\":{},\"phone_block\":{},\"port_serial\":{},\"fw_trusted\":{},\"data_link\":{},\"data_keyed\":{},\"kiwi_error\":{},\"kiwi_ended\":{},\"kiss_port\":{},\"kiss_clients\":{},\"packet_rx\":{},\"packet_tx\":{},\"packet_dropped\":{},\"packet_busy\":{},\"wf_error\":{}}}"),
+        uptime.as_secs_f64(),m.simulate,json_opt(rx.kiwi_now.as_deref().or(m.kiwi.as_deref()).map(json_str)),m.listen,m.dial,rx.connected,fresh,rx.streaming,json_opt(rx.radio_hz),json_opt(rx.observed_rate().map(|v|format!("{v:.2}"))),
         rx.samples,rx.idle_samples,rx.malformed,rx.queue.len(),rx.queue.dropped,rx.queue.missing,rx.queue.waiting,rx.resample_clips,rx.rate_ppm,
         json_str(&policy),m.max_tx,json_str(&format!("{:?}",rx.tx.safety.state)),rx.tx.keyed,json_opt(rx.tx.safety.last_fault.map(|f|json_str(&format!("{f:?}")))),
         json_opt(rx.tx.refused.as_deref().map(json_str)),rx.tx.transmissions,rx.tx.underrun_bytes,rx.tx.dropped_bytes,rx.tx.client.is_some(),
@@ -1219,7 +1219,7 @@ fn status_json(rx:&Rx,m:&StatusMeta,uptime:Duration)->String {
         json_opt(m.rigctld),rx.rigctl_clients,
         json_opt(rx.radio_mode.map(|c|json_str(mode_name(c)))),rx.mode_unconfirmed,rx.tuner,
         rx.tx.phone,rx.tx.phone_req && rx.tx.keyed,json_opt(phone_allowed(rx.tx.policy,rx.radio_hz,rx.radio_mode).err().map(|e|json_str(&e))),
-        json_opt(rx.port_serial.as_deref().map(json_str)),rx.fw_trusted,rx.tx.data_link,rx.tx.data_req && rx.tx.keyed,json_opt(rx.kiwi_error.as_deref().map(json_str)),json_opt(m.kiss),rx.kiss_clients,rx.packet.as_ref().map_or(0,|d|d.frames),rx.packet_tx,rx.packet_dropped,rx.packet.as_ref().is_some_and(packet::Demod::busy),json_opt(rx.kiwi_wf.lock().unwrap().error.as_deref().map(json_str)))
+        json_opt(rx.port_serial.as_deref().map(json_str)),rx.fw_trusted,rx.tx.data_link,rx.tx.data_req && rx.tx.keyed,json_opt(rx.kiwi_error.as_deref().map(json_str)),rx.kiwi_ended,json_opt(m.kiss),rx.kiss_clients,rx.packet.as_ref().map_or(0,|d|d.frames),rx.packet_tx,rx.packet_dropped,rx.packet.as_ref().is_some_and(packet::Demod::busy),json_opt(rx.kiwi_wf.lock().unwrap().error.as_deref().map(json_str)))
 }
 /// The WSJT-X instance last heard on UDP: where to send replies, its id, and when it was heard.
 type WsjtxPeer=(SocketAddr,String,Instant);
@@ -1388,7 +1388,7 @@ fn app_command(line:&str,shared:&Mutex<Rx>,udp:Option<&UdpSocket>,peer:&Mutex<Op
             let mut parts=rest.trim().splitn(2,' ');
             let spec=parts.next().unwrap_or("");
             match KiwiConfig::parse(spec,&rx.kiwi_ident.clone(),parts.next().unwrap_or("").trim()) {
-                Ok(k)=>{ let l=k.label(); rx.kiwi_next=Some(k); rx.kiwi_wf.lock().unwrap().error=None; ack(cmd,true,&format!("switching to KiwiSDR {l}")) },
+                Ok(k)=>{ let l=k.label(); rx.kiwi_next=Some(k); rx.kiwi_error=None; rx.kiwi_ended=false; rx.kiwi_wf.lock().unwrap().error=None; ack(cmd,true,&format!("switching to KiwiSDR {l}")) },
                 Err(e)=>ack(cmd,false,&e),
             }
         },
@@ -1573,11 +1573,11 @@ fn run(o:Options)->Result<()> {
                 let mut wait_until:Option<Instant>=None;
                 loop {
                     if stopped(stop) { return Err("stopped".into()); }
-                    let next=dial.lock().unwrap().kiwi_next.take();
+                    let next={ let mut rx=dial.lock().unwrap(); let n=rx.kiwi_next.take(); if n.is_some() { rx.kiwi_error=None; rx.kiwi_ended=false; } n };
                     if let Some(n)=next { eprintln!("KiwiSDR: switching to {}",n.label()); current=n; gave_up=false; worked=false; retries=0; wait_until=None; ended.lock().unwrap().take(); }
                     if let Some(why)=ended.lock().unwrap().take() {
                         eprintln!("KiwiSDR {} ended: {why}; pick another KiwiSDR (ports stay open)",current.label());
-                        let mut rx=dial.lock().unwrap(); rx.kiwi_error=Some(why); rx.kiwi_now=None; gave_up=true;
+                        let mut rx=dial.lock().unwrap(); rx.kiwi_error=Some(why); rx.kiwi_ended=true; rx.kiwi_now=None; gave_up=true;
                     }
                     if gave_up || wait_until.is_some_and(|t|Instant::now()<t) { thread::sleep(Duration::from_millis(200)); continue; }
                     let hz=dial.lock().unwrap().resume_hz.unwrap_or(hz);
@@ -1586,15 +1586,16 @@ fn run(o:Options)->Result<()> {
                             r.report_end_to(ended.clone());
                             let wf=dial.lock().unwrap().kiwi_wf.clone();
                             r.attach_waterfall(wf);
-                            let mut rx=dial.lock().unwrap(); rx.kiwi_now=Some(current.label()); rx.kiwi_error=None;
+                            let mut rx=dial.lock().unwrap(); rx.kiwi_now=Some(current.label()); rx.kiwi_error=None; rx.kiwi_ended=false;
                             worked=true; retries=0;
                             return Ok(r);
                         },
                         Err(e)=>{
                             let retry=worked && !KiwiRadio::is_final(&e) && retries<3;
                             let wait=[10,30,60][retries.min(2) as usize];
-                            eprintln!("KiwiSDR {}: {e}{}",current.label(),if retry {format!("; trying again in {wait} s")} else {"; not retried: pick another KiwiSDR (ports stay open)".into()});
-                            let mut rx=dial.lock().unwrap(); rx.kiwi_error=Some(e.replace(" (not retried)","")); rx.kiwi_now=None;
+                            let why=e.replace(" (not retried)",""); let why=why.strip_prefix(&format!("{}: ",current.label())).unwrap_or(&why).to_string();
+                            eprintln!("KiwiSDR {}: {why}{}",current.label(),if retry {format!("; trying again in {wait} s")} else {"; not retried: pick another KiwiSDR (ports stay open)".into()});
+                            let mut rx=dial.lock().unwrap(); rx.kiwi_error=Some(why); rx.kiwi_ended=!retry; rx.kiwi_now=None;
                             if retry { retries+=1; wait_until=Some(Instant::now()+Duration::from_secs(wait)); } else { gave_up=true; }
                         },
                     }
@@ -2509,8 +2510,12 @@ mod tx_end_to_end {
         let peer=Mutex::new(None);
         assert!(app_command("KIWI sdr.example.org:8074",&shared,None,&peer).contains("\"ok\":false"),"only for a Kiwi source");
         assert!(app_command("WF 6 14175000",&shared,None,&peer).contains("\"ok\":false"),"waterfall only for a Kiwi");
-        { let mut rx=shared.lock().unwrap(); rx.no_fw_check=true; rx.kiwi_ident="KB0NDD".into(); }
+        { let mut rx=shared.lock().unwrap(); rx.no_fw_check=true; rx.kiwi_ident="KB0NDD".into(); rx.kiwi_error=Some("the KiwiSDR closed the connection".into()); rx.kiwi_ended=true; }
+        let status=||status_json(&shared.lock().unwrap(),&StatusMeta{kiwi:Some("a:1".into()),..meta()},Duration::ZERO);
+        assert!(status().contains("\"kiwi\":\"a:1\""),"still a receiver, never offered as a transmitter");
+        assert!(status().contains("\"kiwi_error\":\"the KiwiSDR closed the connection\",\"kiwi_ended\":true"));
         assert!(app_command("KIWI sdr.example.org:8074",&shared,None,&peer).contains("\"ok\":true"));
+        assert!(status().contains("\"kiwi_error\":null,\"kiwi_ended\":false"),"the last one's trouble is not the next one's");
         // The wide waterfall: asked for, re-aimed without a new request, and closed.
         assert!(app_command("WF 6 14175000",&shared,None,&peer).is_empty());
         { let rx=shared.lock().unwrap(); let wf=rx.kiwi_wf.lock().unwrap(); assert_eq!((wf.want,wf.generation),(Some((6,14175.0)),1)); }

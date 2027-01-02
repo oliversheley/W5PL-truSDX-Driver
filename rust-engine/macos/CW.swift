@@ -577,6 +577,7 @@ final class CwDesk {
         default: break
         }
         if e.transmitting { return ("Another program is transmitting", Theme.red) }
+        if let k = e.kiwiTrouble { return (k.ended ? "Receiver unavailable" : "Reconnecting", Theme.amber) }
         if e.phase == .starting || e.status?.connected != true { return ("Connecting", Theme.amber) }
         if e.lockedOut || tx?.state == "fault" { return ("Fault: " + (tx?.why ?? "transmit locked out"), Theme.red) }
         if !e.receiving || Date().timeIntervalSince(receiverAt) > 3 { return ("No receive audio", Theme.amber) }

@@ -490,6 +490,7 @@ struct TopBar: View {
         case .stopping: Pill(text: "Stopping…", color: Theme.amber)
         case .running:
             if e.transmitting { Pill(text: "TRANSMITTING", color: Theme.red, filled: true) }
+            else if e.kiwiTrouble?.ended == true { Pill(text: "Receiver unavailable", color: Theme.amber) }
             else if e.status?.reconnecting == true { Pill(text: "Reconnecting…", color: Theme.amber) }
             else if e.stale { Pill(text: "No status", color: Theme.amber) }
             else if e.receiving { Pill(text: e.status?.simulated == true ? "Simulated" : "Connected", color: Theme.green, filled: true) }
@@ -524,7 +525,8 @@ struct AlertStrip: View {
             if e.txState == "TxUncertain" { return ("exclamationmark.octagon.fill", "Transmit state uncertain. Check the radio now and switch it off if it is still transmitting.", Theme.red) }
             if e.transmitting { return ("dot.radiowaves.up.forward", "TRANSMITTING at \(e.dial) Hz · HALT TX (Esc) stops it", Theme.red) }
             if e.lockedOut { return ("lock.fill", "Transmit locked out after a safety trip (\(e.status?.txFault ?? "fault")). Check the radio is receiving, then Re-arm.", Theme.red) }
-            if e.status?.reconnecting == true { return ("cable.connector.slash", "Radio disconnected. Waiting for it to return; it will resume receiving only.", Theme.amber) }
+            if let k = e.kiwiTrouble, e.tab != .cw { return ("cable.connector.slash", "\(k.title). \(k.detail)", Theme.amber) }
+            if e.status?.reconnecting == true, e.kiwiTrouble == nil { return ("cable.connector.slash", "Radio disconnected. Waiting for it to return; it will resume receiving only.", Theme.amber) }
             if e.stale { return ("questionmark.circle.fill", "No status from the engine for over 4 seconds. Check the radio.", Theme.amber) }
             if let b = e.status?.firmwareTxBlock, e.policy != "receive_only" { return ("cpu", "Transmit is off: \(b).", Theme.red) }
             if let r = e.status?.radioRefused { return ("exclamationmark.triangle.fill", "Last transmission: \(r)", Theme.amber) }
@@ -625,6 +627,7 @@ struct StatusBar: View {
     }
     var radioText: String {
         if e.phase != .running { return e.phase == .stopped ? "Engine stopped" : "Engine starting" }
+        if let k = e.kiwiTrouble { return k.ended ? "KiwiSDR unavailable" : "KiwiSDR reconnecting" }
         if let k = e.status?.kiwi { return e.status?.reconnecting == true ? "KiwiSDR reconnecting" : ((e.status?.connected ?? false) ? "KiwiSDR \(k)" : "KiwiSDR not connected") }
         if e.status?.reconnecting == true { return "(tr)uSDX reconnecting" }
         return e.status?.simulated == true ? "Simulated (tr)uSDX" : ((e.status?.connected ?? false) ? "(tr)uSDX Connected" : "(tr)uSDX not connected")
@@ -984,7 +987,7 @@ struct BandScope: View {
                                 if let img = e.waterfall {
                                     Image(decorative: img, scale: 1).resizable().interpolation(.medium)
                                 } else {
-                                    Text(e.running ? "Waiting for receive audio…" : "Start the engine to see the band").foregroundStyle(Theme.text2)
+                                    Text(e.kiwiTrouble?.title ?? (e.running ? "Waiting for receive audio…" : "Start the engine to see the band")).foregroundStyle(Theme.text2)
                                 }
                             }
                             .clipShape(RoundedRectangle(cornerRadius: 4))

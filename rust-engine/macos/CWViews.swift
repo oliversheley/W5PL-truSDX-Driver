@@ -102,6 +102,27 @@ extension CwDesk {
     static let meeting: [(String, Int)] = [("160 m", 1_810_000), ("80 m", 3_560_000), ("40 m", 7_030_000), ("30 m", 10_106_000), ("20 m", 14_060_000), ("17 m", 18_096_000), ("15 m", 21_060_000), ("12 m", 24_906_000), ("10 m", 28_060_000)]
 }
 
+/// Over the waterfall when the KiwiSDR stopped: what happened, and the two things to do about it.
+struct KiwiTroubleView: View {
+    let e: Engine
+    var body: some View {
+        if let t = e.kiwiTrouble {
+            VStack(spacing: 7) {
+                Label(t.title, systemImage: "exclamationmark.triangle.fill").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.amber)
+                Text(t.detail).font(.system(size: 12)).foregroundStyle(Theme.text2).multilineTextAlignment(.center)
+                HStack(spacing: 8) {
+                    let others = e.kiwis.filter { $0.address != e.kiwi?.address }
+                    if !others.isEmpty {
+                        Menu("Choose another receiver") { ForEach(others) { k in Button(k.name) { e.kiwiSelected = k.address } } }.fixedSize()
+                    }
+                    Button("Try again") { e.retryKiwi() }
+                }.controlSize(.small)
+            }
+            .padding(10).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black.opacity(0.88))
+        }
+    }
+}
+
 // MARK: - Waterfall
 
 struct CwWaterfall: View {
@@ -143,6 +164,7 @@ struct CwWaterfall: View {
                     if let i = fall.image { Image(decorative: i, scale: 1).resizable().interpolation(.none).frame(width: g.size.width, height: g.size.height) }
                     else { Text(c.source == .practice ? "Start a practice to see it here" : "Waiting for receive audio").font(.system(size: 12)).foregroundStyle(Theme.text3).frame(maxWidth: .infinity, maxHeight: .infinity) }
                     Canvas { ctx, size in draw(ctx, size) }
+                    if c.source == .radio, e.kiwiTrouble != nil { KiwiTroubleView(e: e) }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())

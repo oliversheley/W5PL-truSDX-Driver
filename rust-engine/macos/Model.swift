@@ -10,6 +10,7 @@ struct EngineStatus: Decodable {
     var simulated: Bool
     var kiwi: String?
     var kiwiError: String?
+    var kiwiEnded: Bool?     // it will not be tried again by itself
     var wfError: String?
     // Packet modem / KISS TNC (engine 0.7)
     var kissPort: Int?
@@ -686,6 +687,15 @@ final class Engine {
         note("Switching to KiwiSDR \(k.name)", .app)
         tuner.wide.clear()
     }
+    /// Why the running KiwiSDR source is not receiving, in words for the person using it; nil while it works or is still connecting.
+    var kiwiTrouble: (title: String, detail: String, ended: Bool)? {
+        guard phase == .running, useKiwi, let err = status?.kiwiError else { return nil }
+        let name = kiwi?.name ?? "The receiver", ended = status?.kiwiEnded == true
+        let hungUp = err.contains("closed the connection")
+        let why = hungUp ? "Receivers do this when they are busy, or limit how long one person listens." : "Reason: \(err)."
+        return (hungUp ? "\(name) closed the connection" : "Can't receive from \(name)", why + (ended ? " Choose another receiver, or try this one later." : " BierWave will try again shortly."), ended)
+    }
+    func retryKiwi() { guard let k = kiwi else { return }; if kiwiSelected != k.address { kiwiSelected = k.address } else { switchKiwiLive() } }
     func removeKiwi(_ k: KiwiSite) { kiwis.removeAll { $0.address == k.address }; if kiwiSelected == k.address { kiwiSelected = kiwis.first?.address ?? "" } }
     var engineURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bierwave-engine") }
 
