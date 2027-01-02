@@ -101,6 +101,13 @@ fn ft8(seed: u64, hz: f64, level: f64, secs: f64) -> Vec<f64> {
         assert!(n <= 6, "seed {seed}: {n} characters from FT8: {} / {} / {}", text(&ev, 0), text(&ev, 1), text(&ev, 2));
     }
 }
+/// What noise and passing signals look like: one or two elements at a time, far apart. Short words are still words.
+#[test] fn lone_short_letters_are_not_text() {
+    let say = |t: &str| copy(Config::default(), &one(Signal { text: t.into(), snr_db: 10.0, ..Default::default() })).0;
+    for t in ["E T T M E", "T T T N", "E E I N M"] { assert_eq!(say(t), ""); }
+    for t in ["TEST TEST", "I AM AT A TEA", "TNX ES 73 TU E E"] { assert_eq!(say(t), t); }
+    assert_eq!(say("E T T M CQ DE K0ABC").split_once("CQ").map(|x| x.1), Some(" DE K0ABC"));
+}
 #[test] fn a_reply_a_little_off_frequency_is_printed_once() {
     for off in [8.0, 14.0, 20.0] {
         let c = Channel { signals: vec![Signal { text: "CQ CQ DE K8ABC K8ABC K".into(), tone_hz: 600.0, wpm: 22.0, snr_db: 18.0, ..Default::default() },

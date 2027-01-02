@@ -101,7 +101,7 @@ Signal strength is the tone's power while the key is down, over the noise in a 2
 | 40 | 0.0 | 0.0 | 1.1 | 9.6 | 96.6 |
 | 50 | 0.0 | 1.5 | 6.0 | 22.4 | 97.9 |
 
-- False characters: 2 in 60 minutes of noise; none in digital silence.
+- False characters: none in 60 minutes of noise or in digital silence. Text from a new signal is not shown while it is only short letters standing alone (`E T T M`), which is what noise makes.
 - Three hours of simulated contacts at +10 dB, 12-32 WPM: 0.05% character errors in 14,220 characters, 2.9% of one
   core, memory 18.8 MB after 5 minutes and 19.9 MB at the end, text 0.25 s behind the sound on average.
 - Characters marked doubtful were wrong 14-37% of the time in noise and fading; the others about 2% at worst.

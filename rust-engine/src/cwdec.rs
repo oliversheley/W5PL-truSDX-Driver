@@ -459,8 +459,16 @@ impl Decoder {
         let mut units: Vec<f64> = self.held.iter().flat_map(|h| periods(&h.marks)).collect(); units.sort_by(f64::total_cmp);
         if units.len() > 3 && units[units.len() / 2] < 1.2 / FASTEST { return; }
         if sure < least || median(self.held.iter().map(|h| &h.filled)).map_or(least > 0.0, |f| f > most) { return; }
+        if !self.trusted() && self.scraps(unit) { return; }
         self.open = true; self.recent.clear();
         for c in std::mem::take(&mut self.held) { self.recent.push_back(c.filled); self.show(c, unit); }
+    }
+    /// Short letters standing alone (E  T  T  M) are what noise and passing signals make. Words have longer letters, close together.
+    fn scraps(&self, unit: f64) -> bool {
+        let n = self.held.len(); if n < 2 { return true; }
+        let marks: usize = self.held.iter().map(|h| h.marks.len()).sum();
+        let alone = self.held.windows(2).filter(|w| w[1].start - w[0].end > 4.8 * unit).count();
+        marks < 2 * n && 2 * alone >= n - 1
     }
     fn show(&mut self, mut c: Char, unit: f64) {
         c.delay = self.frames as f64 * FRAME_S - c.end;
