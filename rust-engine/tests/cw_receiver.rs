@@ -115,6 +115,16 @@ fn ft8(seed: u64, hz: f64, level: f64, secs: f64) -> Vec<f64> {
     assert_eq!(text(&e, 0), "UR RST 579 579 K0ABC");
     for c in e.iter().filter_map(|e| if let Item::Char(c) = &e.item { Some(c) } else { None }).skip(5) { assert!(c.delay < 1.0, "{:?} came {:.1} s late", c.text, c.delay); }
 }
+/// Hum on a strong transmitter puts a weaker copy on either side. A real station there is still read.
+#[test] fn echoes_of_a_strong_signal_are_not_stations() {
+    let s = |text: &str, tone_hz: f64, snr_db: f64, wpm: f64| Signal { text: text.into(), tone_hz, snr_db, wpm, ..Default::default() };
+    let t = "CQ CQ DE K0ABC K0ABC K CQ CQ DE K0ABC K";
+    let c = Channel { signals: vec![s(t, 700.0, 22.0, 20.0), s(t, 580.0, 9.0, 20.0), s(t, 820.0, 9.0, 20.0), s("TEST DE G4XYZ G4XYZ TEST DE G4XYZ", 1000.0, 9.0, 24.0)], ..Default::default() };
+    let mut r = Receiver::new(Config { others: 4, ..Default::default() }); let mut e = listen(&mut r, &render(&c, 1.0)); r.flush(); e.extend(r.take());
+    assert_eq!(text(&e, 0), t);
+    let all: Vec<String> = (1..12).map(|i| text(&e, i)).filter(|t| !t.is_empty()).collect();
+    assert!(all.len() == 1 && all[0].contains("DE G4XYZ G4XYZ"), "{all:?}");
+}
 #[test] fn a_reply_a_little_off_frequency_is_printed_once() {
     for off in [8.0, 14.0, 20.0] {
         let c = Channel { signals: vec![Signal { text: "CQ CQ DE K8ABC K8ABC K".into(), tone_hz: 600.0, wpm: 22.0, snr_db: 18.0, ..Default::default() },
