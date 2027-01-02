@@ -157,7 +157,7 @@ struct CwWaterfall: View {
         func x(_ hz: Double) -> CGFloat { size.width * (hz - fall.lo) / (fall.hi - fall.lo) }
         if c.showTrace, fall.trace.count > 1 {
             var p = Path(); let h = size.height * 0.4
-            for (i, v) in fall.trace.enumerated() { let q = CGPoint(x: size.width * (Double(i) + 0.5) / Double(fall.trace.count), y: h * (1 - fall.height(v, range: c.range)) + 2); if i == 0 { p.move(to: q) } else { p.addLine(to: q) } }
+            for (i, v) in fall.trace.enumerated() { let px = size.width * (CGFloat(i) + 0.5) / CGFloat(fall.trace.count), up = CGFloat(fall.height(v, range: c.range)); let q = CGPoint(x: px, y: h * (1 - up) + 2); if i == 0 { p.move(to: q) } else { p.addLine(to: q) } }
             ctx.stroke(p, with: .color(.white.opacity(0.75)), lineWidth: 1)
         }
         for o in c.receiver?.others ?? [] {
