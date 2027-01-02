@@ -1668,7 +1668,7 @@ fn run(o:Options)->Result<()> {
     let status_shared=shared.clone(); let status_stop=stop.clone();
     let status_worker={ let meta=StatusMeta{listen:o.listen,simulate:o.simulate,kiwi:o.kiwi.as_ref().map(KiwiConfig::label),policy,max_tx:o.max_tx,dial:o.hz,wsjtx_port:o.wsjtx_port,wsjtx_seen:peer.clone(),rigctld:rigctld_port,kiss:kiss_port}; let app=o.app;
       thread::spawn(move|| {
-        let mut tick=0u32; let mut sent=0u64;
+        let mut tick=0u32; let mut sent=0u64; let mut armed=false;
         while !stopped(&status_stop) {
             // Lines are built under the lock and written after it, so a slow reader can never stall the radio worker.
             let mut lines=Vec::new();
@@ -1680,7 +1680,7 @@ fn run(o:Options)->Result<()> {
                     for r in wf.rows.drain(..) { lines.push(format!("TRUSDX_WF {{\"start\":{:.1},\"span\":{:.1},\"bins\":\"{}\"}}",r.start_hz,r.span_hz,base64(&r.bins))); } }
                   if let Some(d)=rx.cw.as_mut() { let text=d.take_text(); if !text.is_empty() || tick.is_multiple_of(10) { lines.push(cw_json(d,&text)); } }
                   lines.append(&mut rx.cwm_out);
-                  if rx.tx.cw.active() || rx.tx.unknown() || tick.is_multiple_of(5) { lines.push(rx.tx.cw.json(rx.tx.unknown(),rx.tx.keyed)); }
+                  if rx.tx.cw.active() || rx.tx.unknown() || rx.tx.cw.armed!=armed || tick.is_multiple_of(5) { armed=rx.tx.cw.armed; lines.push(rx.tx.cw.json(rx.tx.unknown(),rx.tx.keyed)); }
               }
               if tick.is_multiple_of(10) { lines.push(if app { format!("TRUSDX_STATUS {}",status_json(&rx,&meta,started.elapsed())) } else { status_text(&rx) }); }
             }

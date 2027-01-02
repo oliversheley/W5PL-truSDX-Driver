@@ -93,6 +93,9 @@ enum Snapshot {
         engine.listenPort = 50071; engine.wsjtxEnabled = true; engine.wsjtxPort = 2237; engine.dialHz = 14_074_000
         engine.myCall = ""; engine.myGrid = ""; engine.pskEnabled = false; engine.solarEnabled = true; engine.lookupEnabled = false; engine.notifyCalls = false
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        setvbuf(stdout, nil, _IOLBF, 0)
+        /// Steps that wait, for up to 20 s, until something is so: the key is the step's place in the list.
+        var hold: [Int: () -> Bool] = [:]
         var steps: [(Double, () -> Void)] = [(1, {
             // Anchored under the menu bar; on a small CI display the bottom extends off screen, which the captures still include.
             if let w = NSApp.windows.filter({ $0.isVisible && $0.frame.width > 400 }).first {
@@ -124,18 +127,30 @@ enum Snapshot {
         steps.append((2, { capture(dir, "tx-Operate") }))
         // CW on the simulated radio, once its firmware check is over: off until enabled, sends, returns to receive.
         steps.append((1, { engine.myCall = "N0XYZ"; engine.tune(7_030_000); engine.tab = .cw; check("CW transmit starts off", !engine.cw.armed) }))
+        hold[steps.count] = { engine.cw.armProblem == nil }
         steps.append((45, { engine.cw.zeroBeat = false; engine.cw.draft = "CQ CQ DE N0XYZ N0XYZ K"; engine.cw.arm() }))
+        hold[steps.count] = { engine.cw.sendProblem == nil }
         steps.append((1, { check("CW transmit enabled: \(engine.cw.sendProblem ?? "ready")", engine.cw.armed); engine.cw.send() }))
+        hold[steps.count] = { engine.cw.onAir }
         steps.append((5, { capture(dir, "tx-CW"); check("transmit was turned on", engine.policy != "receive_only"); check("the simulated radio is sending", engine.cw.onAir) }))
+        hold[steps.count] = { engine.cw.tx?.state == "done" && !engine.transmitting }
         steps.append((14, { check("back to receive: \(engine.cw.tx?.state ?? "?")", engine.cw.tx?.state == "done" && !engine.transmitting && engine.cw.lines.last?.text == "CQ CQ DE N0XYZ N0XYZ K") }))
         steps.append((0.2, { if let w = NSApp.windows.filter({ $0.isVisible && $0.frame.width > 400 }).first { w.setContentSize(NSSize(width: 1280, height: 800)) } }))
         steps.append((1.5, { capture(dir, "cw-smallest-window") }))
         steps.append((0.5, { engine.tab = .logbook }))
         steps.append((1, { check("leaving the tab turns CW transmit off", !engine.cw.armed) }))
         steps.append((0.5, { engine.stop { NSApp.terminate(nil) } }))
-        var delay = 0.0
-        for (wait, action) in steps { delay += wait; DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 15) { exit(2) }   // never hang CI
+        // One after another: timers all set at the start may run late, and then together.
+        func run(_ i: Int) {
+            guard i < steps.count else { return }
+            func go(_ tries: Int) {
+                if let ready = hold[i], !ready(), tries > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { go(tries - 1) }; return }
+                steps[i].1(); run(i + 1)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + steps[i].0) { go(100) }
+        }
+        run(0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + steps.reduce(0) { $0 + $1.0 } + 100) { exit(2) }   // never hang CI
     }
     static func check(_ what: String, _ ok: Bool) { print("SNAPSHOT CHECK \(ok ? "ok" : "FAILED"): \(what)") }
     /// Text logic that only exists in Swift.

@@ -395,7 +395,7 @@ struct BierWaveLogo: View {
 
 struct TopBar: View {
     @Bindable var e: Engine
-    /// In a narrow window, or with more to show while connected, it gives up the tagline and then some width per tab.
+    /// In a narrow window, or with more to show while connected, it gives up the tagline, then your grid and some width per tab.
     var body: some View {
         ViewThatFits(in: .horizontal) { bar(tagline: true, tab: 74); bar(tagline: false, tab: 74); bar(tagline: false, tab: 62) }
             .frame(height: 66)
@@ -434,7 +434,7 @@ struct TopBar: View {
                 if e.tuner.voiceArmed { Pill(text: e.tuner.onAir ? "ON AIR" : "Voice armed", color: e.tuner.onAir ? Theme.red : Theme.amber).help("Push-to-talk from the Tuner tab; WSJT-X is locked out") }
                 else { Pill(text: "RX only", color: Theme.amber).help("The Tuner has the radio: transmit is locked and the frequency stays put until you open Operate") }
             }
-            station
+            station(showGrid: width > 62)
             Button { e.running ? e.stop() : e.start() } label: {
                 Label(e.running ? "Stop" : "Start", systemImage: e.running ? "stop.fill" : "play.fill").frame(width: 66)
             }
@@ -445,7 +445,7 @@ struct TopBar: View {
         .padding(.leading, 84).padding(.trailing, 14)
     }
     /// Your station at a glance; click to set callsign, grid and licence. Amber until a callsign is set.
-    var station: some View {
+    func station(showGrid: Bool) -> some View {
         let call = e.myCall.trimmingCharacters(in: .whitespaces).uppercased()
         let grid = e.myGrid.trimmingCharacters(in: .whitespaces)
         return Button { e.stationEditing.toggle() } label: {
@@ -454,7 +454,7 @@ struct TopBar: View {
                 if call.isEmpty { Text("Set callsign") }
                 else {
                     Text(verbatim: call).font(.system(size: 12.5, weight: .semibold, design: .monospaced)).lineLimit(1).fixedSize()
-                    if !grid.isEmpty { Text(verbatim: String(grid.prefix(6)).uppercased()).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2) }
+                    if !grid.isEmpty, showGrid { Text(verbatim: String(grid.prefix(6)).uppercased()).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2).lineLimit(1).fixedSize() }
                     Text(e.license.short).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Theme.text3).lineLimit(1).fixedSize()
                 }
             }
